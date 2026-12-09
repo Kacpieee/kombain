@@ -15,6 +15,12 @@ export interface SourceRow {
   url: string;
   type: SourceType;
   link_selector: string | null;
+  priority: number;
+  language: string;
+  consecutive_errors: number;
+  last_error: string | null;
+  fetch_interval_minutes: number;
+  last_checked_at: Date | null;
 }
 
 export interface TagInput {
@@ -41,22 +47,142 @@ export interface InsertArticleInput {
   techSummary?: unknown;
   rejectionReason?: string | null;
   needsHumanCheck?: boolean;
+  externalRefs?: unknown;
 }
 
 const json = (value: unknown): string | null => (value === undefined || value === null ? null : JSON.stringify(value));
 
-// 1. Aktywne źródła (ingestion.ts)
+// 1. Aktywne źródła (ingestion.ts) — najdawniej sprawdzone najpierw, potem wg priorytetu.
 export async function fetchActiveSources(db: Queryable): Promise<SourceRow[]> {
   const { rows } = await db.query<SourceRow>(
-    `SELECT id, name, url, type, link_selector FROM sources WHERE is_active = true ORDER BY name`
+    `SELECT id, name, url, type, link_selector, priority, language, consecutive_errors, last_error,
+            fetch_interval_minutes, last_checked_at
+     FROM sources
+     WHERE is_active = true
+     ORDER BY last_checked_at ASC NULLS FIRST, priority DESC, name ASC`
   );
   return rows;
 }
 
+/** Healthcheck źródeł: udany przebieg zeruje licznik błędów. */
+export async function markSourceChecked(db: Queryable, sourceId: string): Promise<void> {
+  await db.query(
+    `UPDATE sources SET last_checked_at = NOW(), consecutive_errors = 0, last_error = NULL WHERE id = $1`,
+    [sourceId]
+  );
+}
+
+export interface RecordSourceErrorOptions {
+  /** Auto-pauza po tylu kolejnych błędach; brak/niepoprawna wartość = bez auto-pauzy. */
+  autoPauseAfter?: number;
+}
+
+const SECRET_QUERY_KEYS = ["x-api-key", "api_key", "apikey", "access_token", "token", "key"];
+const MAX_SOURCE_ERROR_LENGTH = 2000;
+
+/** Redakcja sekretów z query stringów (ScrapingAnt/RSS potrafią odbić URL z kluczem w błędzie). */
+function redactSecrets(text: string): string {
+  let out = text;
+  for (const key of SECRET_QUERY_KEYS) {
+    const escaped = key.replace(/-/g, "\\-");
+    out = out.replace(new RegExp("(" + escaped + "=)[^&\\s]*", "gi"), "$1***");
+  }
+  return out.slice(0, MAX_SOURCE_ERROR_LENGTH);
+}
+
+/**
+ * Healthcheck źródeł: inkrementuje licznik błędów w jednym atomowym UPDATE
+ * (brak wyścigu dwóch równoległych runów) i opcjonalnie pauzuje źródło po progu.
+ * Zwraca nowy stan albo `null` gdy źródło nie istnieje.
+ */
+export async function recordSourceError(
+  db: Queryable,
+  sourceId: string,
+  error: string,
+  options?: RecordSourceErrorOptions
+): Promise<{ consecutive_errors: number; is_active: boolean } | null> {
+  const rawThreshold = options?.autoPauseAfter;
+  const autoPauseAfter =
+    typeof rawThreshold === "number" && Number.isFinite(rawThreshold) ? Math.max(1, Math.trunc(rawThreshold)) : null;
+  const message = redactSecrets(typeof error === "string" ? error : String(error ?? ""));
+
+  const { rows } = await db.query<{ consecutive_errors: number; is_active: boolean }>(
+    `UPDATE sources SET
+       last_checked_at = NOW(),
+       consecutive_errors = consecutive_errors + 1,
+       last_error = $2,
+       is_active = CASE
+         WHEN $3::int IS NOT NULL AND consecutive_errors + 1 >= $3::int THEN false
+         ELSE is_active
+       END
+     WHERE id = $1
+     RETURNING consecutive_errors, is_active`,
+    [sourceId, message, autoPauseAfter]
+  );
+  return rows[0] ?? null;
+}
+
+export interface UrlDuplicateOptions {
+  /**
+   * Wariant A: `true` przepuszcza ponowną próbę `draft` (review/LLM fail),
+   * domyślnie `draft` blokuje — chroni crona przed pętlą kosztów.
+   */
+  allowDraftRetry?: boolean;
+}
+
 // 2. Deduplikacja URL przed scrapem (SELECT 1 ... LIMIT 1)
-export async function checkUrlDuplicate(db: Queryable, sourceUrl: string): Promise<boolean> {
-  const result = await db.query(`SELECT 1 AS found FROM articles WHERE source_url = $1 LIMIT 1`, [sourceUrl]);
+export async function checkUrlDuplicate(
+  db: Queryable,
+  sourceUrl: string,
+  options?: UrlDuplicateOptions
+): Promise<boolean> {
+  const sql =
+    options?.allowDraftRetry === true
+      ? `SELECT 1 AS found FROM articles WHERE source_url = $1 AND status IN ('published', 'rejected') LIMIT 1`
+      : `SELECT 1 AS found FROM articles WHERE source_url = $1 LIMIT 1`;
+  const result = await db.query(sql, [sourceUrl]);
   return result.rowCount !== null && result.rowCount > 0;
+}
+
+export interface BatchKnownUrlsOptions {
+  /** Domyślnie `true`: `draft` liczy się jako znany URL (oszczędza koszty LLM). */
+  includeDrafts?: boolean;
+}
+
+/** Deduplikacja paczki URL-i jednym zapytaniem (fan-out 15 URL × 30–50 źródeł). */
+export async function batchCheckKnownUrls(
+  db: Queryable,
+  urls: string[],
+  options?: BatchKnownUrlsOptions
+): Promise<Set<string>> {
+  const known = new Set<string>();
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const url of urls ?? []) {
+    if (typeof url !== "string") continue;
+    const candidate = url.trim();
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    unique.push(candidate);
+  }
+  if (unique.length === 0) return known;
+
+  const includeDrafts = options?.includeDrafts ?? true;
+  const sql = includeDrafts
+    ? `SELECT source_url FROM articles WHERE source_url = ANY($1::text[])`
+    : `SELECT source_url FROM articles WHERE source_url = ANY($1::text[]) AND status IN ('published', 'rejected')`;
+  const { rows } = await db.query<{ source_url: string }>(sql, [unique]);
+  for (const row of rows) known.add(row.source_url);
+  return known;
+}
+
+/** Dzienny cap publikacji (MAX_PUBLISHED_PER_RUN × liczba runów na dobę). */
+export async function countPublishedLast24h(db: Queryable): Promise<number> {
+  const { rows } = await db.query<{ count: number }>(
+    `SELECT COUNT(*)::int AS count FROM articles
+     WHERE status = 'published' AND published_at >= NOW() - INTERVAL '24 hours'`
+  );
+  return Number(rows[0]?.count ?? 0);
 }
 
 // 3. Kontekst historyczny Bramkarza (30 dni, tylko published, twardy limit wierszy)
@@ -106,12 +232,14 @@ export async function insertArticle(db: Queryable, p: InsertArticleInput): Promi
   const { rows } = await db.query<{ id: string }>(
     `INSERT INTO articles (
        source_id, category_id, status, title, slug, source_url,
-       image_url, text_content, tldr, tech_summary, rejection_reason, needs_human_check, published_at
+       image_url, text_content, tldr, tech_summary, rejection_reason, needs_human_check, published_at,
+       external_refs
      )
      VALUES (
        $1, $2, $3::varchar, $4, $5, $6,
        $7, $8, $9::jsonb, $10::jsonb, $11, $12,
-       CASE WHEN $3::varchar = 'published' THEN NOW() ELSE NULL END
+       CASE WHEN $3::varchar = 'published' THEN NOW() ELSE NULL END,
+       $13::jsonb
      )
      ON CONFLICT (source_url) DO UPDATE SET
        source_id = EXCLUDED.source_id,
@@ -125,6 +253,7 @@ export async function insertArticle(db: Queryable, p: InsertArticleInput): Promi
        tech_summary = EXCLUDED.tech_summary,
        rejection_reason = EXCLUDED.rejection_reason,
        needs_human_check = EXCLUDED.needs_human_check,
+       external_refs = EXCLUDED.external_refs,
        published_at = CASE WHEN EXCLUDED.status = 'published' THEN NOW() ELSE articles.published_at END
      WHERE articles.status <> 'rejected'
      RETURNING id`,
@@ -141,6 +270,7 @@ export async function insertArticle(db: Queryable, p: InsertArticleInput): Promi
       json(p.techSummary),
       p.rejectionReason ?? null,
       p.needsHumanCheck ?? false,
+      json(p.externalRefs),
     ]
   );
   return rows[0]?.id ?? null;

@@ -7,7 +7,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] F4-T2: Migracja DDL + `packages/db` pod 30–50 źródeł i kolejkę kandydatów (`sources`: `priority`/`language`/`consecutive_errors`/`last_error`/`fetch_interval_minutes`, tabela `candidates`, `articles.external_refs` JSONB, `batchCheckKnownUrls`, `countPublishedLast24h`, poprawka `checkUrlDuplicate` dla `draft`) — `[CORE]`
 - [ ] F4-T3: Etap 1 pipeline'u (ingestion 30–50 źródeł z `pubDate`/`snippet`, direct-`fetch`-first + łańcuch fallbacków dla `scraper`, auto-pauza martwych źródeł, alert `>=5`/`>=20%`, nowy `triage.ts` scoring 1–10 + klastrowanie na DeepSeek, naprawa głodzenia i dzienny cap `MAX_PUBLISHED_PER_DAY=3`) — `[CORE]`
 - [ ] F4-T4: Etap 2 pipeline'u (synteza wieloźródłowa z TOP klastrów dnia, EN kwerendy i dynamiczny rok w researchu/R3, fallback ScrapingAnt SERP w R3 tylko przy błędzie DeepSeek, dostrojenie R2 pod komentarz analityczny, zapis `external_refs` w `articles`) — `[CORE]`
 - [ ] F4-T5: Web (`apps/web`): sekcja „Źródła i materiały uzupełniające” z `external_refs` na `/artykul/[slug]` + paginacja SSR na `/` i `/kategoria/[slug]` (`canonical`, `rel=prev/next`, zachowany cache) — `[FAST]`

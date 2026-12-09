@@ -46,3 +46,12 @@
 - **Dlaczego to ryzyko (wpływ):** Przyszłe edycje regexów mogą niepostrzeżenie wprowadzić lukę w blokowaniu sekretów albo fałszywe blokady codziennych komend w panelu kodera.
 - **Proponowana naprawa:** Dodać skrypt testowy lub test `vitest` z macierzą przypadków `allow`/`deny` dla `bash`, `read_file`, `write_file` i `edit` wywołujący `herdr-vibe-guard.sh` przez `stdin`.
 - **Jak zweryfikować po naprawie:** Uruchomienie testu zwraca 100% pass dla całej macierzy i jest spięte z `npx vitest run` / `scripts/verify.sh`.
+
+### DR-3. `redactSecrets` w `recordSourceError` nie maskuje Basic Auth w URL ani nagłówków `Authorization` / `x-api-key:`
+- **Priorytet:** Niski | **Obszar:** Security / DB
+- **Wykryto:** 2026-12-09 (`F4-T2` — Reviewer Runda 1/3)
+- **Lokalizacja:** `packages/db/queries.ts:80-91`
+- **Opis problemu:** Helper `redactSecrets` redaguje parametry query string (`x-api-key=`, `api_key=`, `apikey=`, `access_token=`, `token=`, `key=`), ale nie maskuje poświadczeń Basic Auth w URL (`https://user:pass@host`) ani nagłówków z dwukropkiem (`Authorization: Bearer ...`, `x-api-key: ...`). Dodatkowo JSDoc w `packages/db/queries.ts:76` sugeruje, że niepoprawna wartość `autoPauseAfter` wyłącza auto-pauzę, podczas gdy `0`/liczby ujemne są klamrowane do `1`.
+- **Dlaczego to ryzyko (wpływ):** Przy dodaniu w przyszłości płatnego źródła RSS/scraper z autoryzacją w URL-u lub nagłówku sekret mógłby trafić do kolumny `sources.last_error` (widocznej w Directusie).
+- **Proponowana naprawa:** Rozszerzyć `redactSecrets` o redakcję `https?://[^/\s:@]+:[^/\s@]+@` oraz `Authorization:\s*(Bearer|Basic)\s+\S+` / `x-api-key:\s*\S+` i zsynchronizować JSDoc `recordSourceError`.
+- **Jak zweryfikować po naprawie:** Dodać w `packages/db/queries.test.ts` test `recordSourceError` z `https://user:tajne@feed.example/rss` oraz `Authorization: Bearer sk-secret` i potwierdzić brak przecieku w `values[1]`.

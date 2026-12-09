@@ -24,6 +24,8 @@ INSERT INTO categories (name, slug, description) VALUES
 ON CONFLICT (slug) DO NOTHING;
 
 -- 2. Tabela Źródeł (zastępuje tabelę z Master workflow.txt)
+-- Kolumny F4 (priority → fetch_interval_minutes) obsługują 30–50 źródeł:
+-- kolejność pobierania, język i healthcheck z auto-pauzą po serii błędów.
 CREATE TABLE sources (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     name VARCHAR(150) NOT NULL,
@@ -32,6 +34,11 @@ CREATE TABLE sources (
     link_selector VARCHAR(255),
     is_active BOOLEAN NOT NULL DEFAULT true,
     last_checked_at TIMESTAMPTZ,
+    priority INTEGER NOT NULL DEFAULT 5 CHECK (priority BETWEEN 1 AND 10),
+    language VARCHAR(10) NOT NULL DEFAULT 'en',
+    consecutive_errors INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_errors >= 0),
+    last_error TEXT,
+    fetch_interval_minutes INTEGER NOT NULL DEFAULT 360 CHECK (fetch_interval_minutes >= 15),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -50,6 +57,7 @@ CREATE TABLE articles (
     tech_summary JSONB,
     rejection_reason TEXT,
     needs_human_check BOOLEAN NOT NULL DEFAULT false,
+    external_refs JSONB,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     published_at TIMESTAMPTZ,
     CONSTRAINT chk_articles_category CHECK (status = 'rejected' OR category_id IS NOT NULL)
@@ -58,6 +66,8 @@ CREATE TABLE articles (
 CREATE INDEX idx_articles_status_created ON articles(status, created_at DESC);
 CREATE INDEX idx_articles_slug ON articles(slug);
 CREATE INDEX idx_articles_category ON articles(category_id);
+-- Partial index pod dzienny cap publikacji (MAX_PUBLISHED_PER_RUN/dzień) i listing web.
+CREATE INDEX IF NOT EXISTS idx_articles_published_at ON articles(published_at DESC) WHERE status = 'published';
 
 -- 4. Tabela Tagów
 CREATE TABLE tags (
@@ -87,3 +97,28 @@ CREATE TABLE IF NOT EXISTS article_failures (
 );
 
 CREATE INDEX IF NOT EXISTS idx_article_failures_last_seen ON article_failures(last_seen_at DESC);
+
+-- 7. Kolejka kandydatów F4 (wewnętrzna tabela workera — NIE jest kolekcją Directusa).
+-- Skalowanie na 30–50 źródeł: najpierw tanio zbieramy i oceniamy linki, dopiero najlepsze
+-- trafiają w kosztowny pipeline (scrape + LLM). Klaster (`cluster_key`) grupuje ten sam temat.
+CREATE TABLE IF NOT EXISTS candidates (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    source_id UUID REFERENCES sources(id) ON DELETE SET NULL,
+    source_url TEXT NOT NULL UNIQUE,
+    original_title VARCHAR(500) NOT NULL,
+    snippet TEXT,
+    pub_date TIMESTAMPTZ,
+    status VARCHAR(20) NOT NULL DEFAULT 'new'
+        CHECK (status IN ('new', 'scored', 'processing', 'done', 'skipped', 'rejected')),
+    score SMALLINT CHECK (score IS NULL OR score BETWEEN 1 AND 10),
+    score_reason TEXT,
+    category VARCHAR(100),
+    cluster_key VARCHAR(120),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_candidates_queue
+    ON candidates(status, score DESC NULLS LAST, pub_date DESC NULLS LAST, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_candidates_cluster ON candidates(cluster_key) WHERE cluster_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_candidates_status_updated ON candidates(status, updated_at);

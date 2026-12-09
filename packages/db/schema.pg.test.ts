@@ -2,15 +2,30 @@ import { readFileSync } from "node:fs";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client } from "pg";
 import {
+  batchCheckKnownUrls,
   checkUrlDuplicate,
+  countPublishedLast24h,
   fetchActiveSources,
   fetchHistoricalContext30d,
   getCategoryId,
   insertArticle,
   insertRejected,
   linkArticleTags,
+  markSourceChecked,
+  recordSourceError,
   syncTags,
 } from "./queries.js";
+import {
+  expireStaleCandidates,
+  fetchClusterCandidates,
+  fetchNewCandidates,
+  fetchTopScoredCandidates,
+  pruneTerminalCandidates,
+  resetStaleProcessingCandidates,
+  saveCandidateScores,
+  updateCandidateStatus,
+  upsertCandidates,
+} from "./candidates.js";
 import { createPool, withTransaction } from "./index.js";
 import { clearFailure, getFailure, recordFailure, shouldSkipFailure } from "./failures.js";
 import { rejectArticle, saveArticle } from "./persist.js";
@@ -52,7 +67,9 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
   });
 
   beforeEach(async () => {
-    await db.query("TRUNCATE article_tags, articles, tags, sources, article_failures RESTART IDENTITY CASCADE");
+    await db.query(
+      "TRUNCATE article_tags, articles, tags, sources, article_failures, candidates RESTART IDENTITY CASCADE"
+    );
     const { rows } = await db.query<{ id: string }>("SELECT id FROM categories WHERE slug = 'agroenergetyka'");
     categoryId = rows[0]!.id;
   });
@@ -705,5 +722,652 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     await db.query("UPDATE article_failures SET last_seen_at = NOW() - INTERVAL '8 days' WHERE source_url = 'https://a.pl/f3'");
 
     await expect(getFailure(db, "https://a.pl/f3")).resolves.toBeNull();
+  });
+
+  // ---- F4: źródła (priority/language/healthcheck) ----
+
+  async function insertSourceRow(input: {
+    name: string;
+    priority?: number;
+    lastCheckedSql?: string;
+    isActive?: boolean;
+  }): Promise<string> {
+    const { rows } = await db.query<{ id: string }>(
+      `INSERT INTO sources (name, url, type, is_active, priority) VALUES ($1, $2, 'rss', $3, $4) RETURNING id`,
+      [input.name, `https://example.com/${input.name}`, input.isActive ?? true, input.priority ?? 5]
+    );
+    const id = rows[0]!.id;
+    if (input.lastCheckedSql) {
+      await db.query("UPDATE sources SET last_checked_at = " + input.lastCheckedSql + " WHERE id = $1", [id]);
+    }
+    return id;
+  }
+
+  async function insertCandidateRow(input: {
+    sourceUrl: string;
+    originalTitle?: string;
+    sourceId?: string | null;
+    status?: string;
+    score?: number | null;
+    clusterKey?: string | null;
+    pubDate?: string | null;
+  }): Promise<string> {
+    const { rows } = await db.query<{ id: string }>(
+      `INSERT INTO candidates (source_id, source_url, original_title, status, score, cluster_key, pub_date)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      [
+        input.sourceId ?? null,
+        input.sourceUrl,
+        input.originalTitle ?? "Tytuł kandydata",
+        input.status ?? "new",
+        input.score ?? null,
+        input.clusterKey ?? null,
+        input.pubDate ?? null,
+      ]
+    );
+    return rows[0]!.id;
+  }
+
+  it("sources F4: domyślne wartości nowych kolumn (priority 5, en, 360 min, 0 błędów)", async () => {
+    const id = await insertSource("f4-defaults");
+    const { rows } = await db.query<{
+      priority: number;
+      language: string;
+      consecutive_errors: number;
+      last_error: string | null;
+      fetch_interval_minutes: number;
+    }>(
+      `SELECT priority, language, consecutive_errors, last_error, fetch_interval_minutes
+       FROM sources WHERE id = $1`,
+      [id]
+    );
+
+    expect(rows[0]).toMatchObject({
+      priority: 5,
+      language: "en",
+      consecutive_errors: 0,
+      last_error: null,
+      fetch_interval_minutes: 360,
+    });
+  });
+
+  it("sources F4: CHECK priority 1..10, fetch_interval_minutes >= 15, consecutive_errors >= 0", async () => {
+    const id = await insertSource("f4-checks");
+
+    await expect(db.query("UPDATE sources SET priority = 11 WHERE id = $1", [id])).rejects.toMatchObject({
+      code: "23514",
+    });
+    await expect(db.query("UPDATE sources SET priority = 0 WHERE id = $1", [id])).rejects.toMatchObject({
+      code: "23514",
+    });
+    await expect(
+      db.query("UPDATE sources SET fetch_interval_minutes = 14 WHERE id = $1", [id])
+    ).rejects.toMatchObject({ code: "23514" });
+    await expect(db.query("UPDATE sources SET consecutive_errors = -1 WHERE id = $1", [id])).rejects.toMatchObject({
+      code: "23514",
+    });
+
+    await expect(
+      db.query("UPDATE sources SET priority = 10, fetch_interval_minutes = 15 WHERE id = $1", [id])
+    ).resolves.toBeTruthy();
+  });
+
+  it("fetchActiveSources F4: last_checked_at NULLS FIRST, potem priority DESC, potem name", async () => {
+    await insertSourceRow({ name: "prio-9-null", priority: 9 });
+    await insertSourceRow({ name: "prio-1-null", priority: 1 });
+    await insertSourceRow({ name: "checked-now", priority: 10, lastCheckedSql: "NOW()" });
+    await insertSourceRow({ name: "checked-old", priority: 1, lastCheckedSql: "NOW() - INTERVAL '2 days'" });
+    await insertSourceRow({ name: "inactive-prio-10", priority: 10, isActive: false });
+
+    const rows = await fetchActiveSources(db as never);
+    // NULLS FIRST: świeżo dodane (niesprawdzone) źródła idą pierwsze, wewnątrz grupy priority DESC + name ASC;
+    // źródła już sprawdzone sortują się po last_checked_at (najstarsze pierwsze).
+    expect(rows.map((row) => row.name)).toEqual(["prio-9-null", "prio-1-null", "checked-old", "checked-now"]);
+    expect(rows.find((row) => row.name === "prio-9-null")?.priority).toBe(9);
+  });
+
+  it("markSourceChecked: zeruje consecutive_errors i last_error", async () => {
+    const id = await insertSource("f4-mark-checked");
+    await recordSourceError(db as never, id, "HTTP 503");
+    await db.query("UPDATE sources SET consecutive_errors = 3, last_error = 'stary błąd' WHERE id = $1", [id]);
+
+    await markSourceChecked(db as never, id);
+
+    const { rows } = await db.query<{
+      consecutive_errors: number;
+      last_error: string | null;
+      last_checked_at: Date | null;
+    }>("SELECT consecutive_errors, last_error, last_checked_at FROM sources WHERE id = $1", [id]);
+    expect(rows[0]!.consecutive_errors).toBe(0);
+    expect(rows[0]!.last_error).toBeNull();
+    expect(rows[0]!.last_checked_at).toBeInstanceOf(Date);
+  });
+
+  it("recordSourceError: atomowa inkrementacja, auto-pauza po progu i redakcja sekretu", async () => {
+    const id = await insertSource("f4-errors");
+
+    const first = await recordSourceError(db as never, id, "HTTP 429 Too Many Requests");
+    expect(first).toEqual({ consecutive_errors: 1, is_active: true });
+
+    const second = await recordSourceError(db as never, id, "https://api.scrapingant.com/v2?x-api-key=SEKRET123", {
+      autoPauseAfter: 2,
+    });
+    expect(second).toEqual({ consecutive_errors: 2, is_active: false });
+
+    const { rows } = await db.query<{ last_error: string | null; is_active: boolean; last_checked_at: Date | null }>(
+      "SELECT last_error, is_active, last_checked_at FROM sources WHERE id = $1",
+      [id]
+    );
+    expect(rows[0]!.is_active).toBe(false);
+    expect(rows[0]!.last_error).not.toContain("SEKRET123");
+    expect(rows[0]!.last_error).toContain("***");
+    expect(rows[0]!.last_checked_at).toBeInstanceOf(Date);
+  });
+
+  it("recordSourceError: bez autoPauseAfter nie pauzuje nawet po wielu błędach", async () => {
+    const id = await insertSource("f4-errors-nopause");
+    for (let i = 0; i < 5; i++) await recordSourceError(db as never, id, "boom");
+
+    const { rows } = await db.query<{ consecutive_errors: number; is_active: boolean }>(
+      "SELECT consecutive_errors, is_active FROM sources WHERE id = $1",
+      [id]
+    );
+    expect(rows[0]).toMatchObject({ consecutive_errors: 5, is_active: true });
+  });
+
+  // ---- F4: artykuły (external_refs, dedup draftów, dzienny cap) ----
+
+  it("saveArticle: external_refs JSONB zapisany i zaktualizowany przy retry", async () => {
+    const first = await saveArticle(txPool, {
+      status: "published",
+      sourceId: null,
+      sourceUrl: "https://a.pl/ext-refs",
+      categoryName: "Agroenergetyka",
+      title: "Z referencjami",
+      contentHtml: "<p>A</p>",
+      externalRefs: [{ url: "https://b.pl/1", title: "Źródło B" }],
+    });
+    expect(first.status).toBe("published");
+
+    const afterFirst = await db.query<{ external_refs: unknown }>(
+      "SELECT external_refs FROM articles WHERE source_url = 'https://a.pl/ext-refs'"
+    );
+    expect(afterFirst.rows[0]!.external_refs).toEqual([{ url: "https://b.pl/1", title: "Źródło B" }]);
+
+    const second = await saveArticle(txPool, {
+      status: "published",
+      sourceId: null,
+      sourceUrl: "https://a.pl/ext-refs",
+      categoryName: "Agroenergetyka",
+      title: "Z referencjami v2",
+      contentHtml: "<p>B</p>",
+      externalRefs: [{ url: "https://c.pl/2" }],
+    });
+    expect(second.status).toBe("published");
+
+    const afterRetry = await db.query<{ external_refs: unknown }>(
+      "SELECT external_refs FROM articles WHERE source_url = 'https://a.pl/ext-refs'"
+    );
+    expect(afterRetry.rows[0]!.external_refs).toEqual([{ url: "https://c.pl/2" }]);
+  });
+
+  it("checkUrlDuplicate: draft blokuje domyślnie, allowDraftRetry go przepuszcza", async () => {
+    await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Szkic retry",
+      slug: "szkic-retry",
+      sourceUrl: "https://a.pl/wariant-a",
+    });
+
+    await expect(checkUrlDuplicate(db, "https://a.pl/wariant-a")).resolves.toBe(true);
+    await expect(checkUrlDuplicate(db, "https://a.pl/wariant-a", { allowDraftRetry: true })).resolves.toBe(false);
+    await expect(checkUrlDuplicate(db, "https://a.pl/wariant-a", { allowDraftRetry: false })).resolves.toBe(true);
+
+    await insertArticle(db, {
+      ...BASE,
+      categoryId,
+      title: "Opublikowany",
+      slug: "opublikowany-va",
+      sourceUrl: "https://a.pl/wariant-a-pub",
+    });
+    await expect(checkUrlDuplicate(db, "https://a.pl/wariant-a-pub", { allowDraftRetry: true })).resolves.toBe(true);
+
+    await insertRejected(db, {
+      title: "Odrzucony",
+      sourceUrl: "https://a.pl/wariant-a-rej",
+      reason: "x",
+      sourceId: null,
+    });
+    await expect(checkUrlDuplicate(db, "https://a.pl/wariant-a-rej", { allowDraftRetry: true })).resolves.toBe(true);
+  });
+
+  it("batchCheckKnownUrls: includeDrafts true = wszystkie stany, false = published/rejected", async () => {
+    await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Szkic",
+      slug: "batch-draft",
+      sourceUrl: "https://a.pl/batch-draft",
+    });
+    await insertArticle(db, {
+      ...BASE,
+      categoryId,
+      title: "Publikacja",
+      slug: "batch-pub",
+      sourceUrl: "https://a.pl/batch-pub",
+    });
+    await insertRejected(db, {
+      title: "Odrzucony",
+      sourceUrl: "https://a.pl/batch-rej",
+      reason: "x",
+      sourceId: null,
+    });
+
+    const urls = ["https://a.pl/batch-draft", "https://a.pl/batch-pub", "https://a.pl/batch-rej", "https://a.pl/nowy"];
+    const withDrafts = await batchCheckKnownUrls(db as never, urls);
+    expect([...withDrafts].sort()).toEqual([
+      "https://a.pl/batch-draft",
+      "https://a.pl/batch-pub",
+      "https://a.pl/batch-rej",
+    ]);
+
+    const withoutDrafts = await batchCheckKnownUrls(db as never, urls, { includeDrafts: false });
+    expect([...withoutDrafts].sort()).toEqual(["https://a.pl/batch-pub", "https://a.pl/batch-rej"]);
+  });
+
+  it("countPublishedLast24h: liczy tylko publikacje z ostatnich 24h", async () => {
+    const draftId = await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Stary szkic",
+      slug: "cap-stary-szkic",
+      sourceUrl: "https://a.pl/cap-draft-today",
+    });
+    await db.query("UPDATE articles SET created_at = NOW() - INTERVAL '5 days' WHERE id = $1", [draftId]);
+    await insertArticle(db, {
+      ...BASE,
+      categoryId,
+      title: "Opublikowany dziś",
+      slug: "cap-pub-today",
+      sourceUrl: "https://a.pl/cap-draft-today",
+    });
+
+    const oldId = await insertArticle(db, {
+      ...BASE,
+      categoryId,
+      title: "Opublikowany wczoraj",
+      slug: "cap-pub-old",
+      sourceUrl: "https://a.pl/cap-pub-old",
+    });
+    await db.query("UPDATE articles SET published_at = NOW() - INTERVAL '25 hours' WHERE id = $1", [oldId]);
+
+    await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Szkic",
+      slug: "cap-szkic",
+      sourceUrl: "https://a.pl/cap-szkic",
+    });
+    await insertRejected(db, { title: "Odrzucony", sourceUrl: "https://a.pl/cap-rej", reason: "x", sourceId: null });
+
+    await expect(countPublishedLast24h(db as never)).resolves.toBe(1);
+  });
+
+  // ---- F4: kolejka kandydatów ----
+
+  it("upsertCandidates: idempotentny po source_url, nie nadpisuje ocenionych", async () => {
+    const inserted = await upsertCandidates(db as never, [
+      { sourceUrl: "https://a.pl/k1", originalTitle: "Kandydat 1" },
+      { sourceUrl: "https://a.pl/k2", originalTitle: "Kandydat 2" },
+    ]);
+    expect(inserted).toBe(2);
+
+    const again = await upsertCandidates(db as never, [
+      { sourceUrl: "https://a.pl/k1", originalTitle: "Kandydat 1 (inny tytuł)" },
+    ]);
+    expect(again).toBe(0);
+
+    await db.query("UPDATE candidates SET status = 'scored', score = 8 WHERE source_url = 'https://a.pl/k2'");
+    await upsertCandidates(db as never, [{ sourceUrl: "https://a.pl/k2", originalTitle: "Kandydat 2 nowy" }]);
+    await upsertCandidates(db as never, [{ sourceUrl: "https://a.pl/k2", originalTitle: "Kandydat 2 nowy" }]);
+
+    const { rows } = await db.query<{ original_title: string; status: string; score: number | null; count: string }>(
+      `SELECT original_title, status, score, (SELECT COUNT(*)::text FROM candidates) AS count
+       FROM candidates WHERE source_url = 'https://a.pl/k2'`
+    );
+    expect(rows[0]).toMatchObject({ original_title: "Kandydat 2", status: "scored", score: 8, count: "2" });
+  });
+
+  it("upsertCandidates: przycina tytuł do 500 znaków, Invalid Date = NULL, source_id NULL dozwolony", async () => {
+    await upsertCandidates(db as never, [
+      { sourceUrl: "https://a.pl/k-long", originalTitle: "T".repeat(900), pubDate: new Date(Number.NaN) },
+    ]);
+
+    const { rows } = await db.query<{
+      original_title: string;
+      pub_date: Date | null;
+      source_id: string | null;
+      snippet: string | null;
+    }>("SELECT original_title, pub_date, source_id, snippet FROM candidates WHERE source_url = 'https://a.pl/k-long'");
+    expect(rows[0]!.original_title).toHaveLength(500);
+    expect(rows[0]!.pub_date).toBeNull();
+    expect(rows[0]!.source_id).toBeNull();
+    expect(rows[0]!.snippet).toBeNull();
+  });
+
+  it("fetchNewCandidates: priorytet źródła DESC, kandydat bez źródła brany z COALESCE 5", async () => {
+    const highId = await insertSourceRow({ name: "kand-high", priority: 9 });
+    const lowId = await insertSourceRow({ name: "kand-low", priority: 2 });
+
+    await insertCandidateRow({ sourceUrl: "https://a.pl/new-high", sourceId: highId });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/new-low", sourceId: lowId });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/new-null" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/new-scored", status: "scored", score: 7 });
+
+    const rows = await fetchNewCandidates(db as never);
+    expect(rows.map((row) => row.source_url)).toEqual([
+      "https://a.pl/new-high",
+      "https://a.pl/new-null",
+      "https://a.pl/new-low",
+    ]);
+    expect(rows.map((row) => row.source_priority)).toEqual([9, 5, 2]);
+  });
+
+  it("saveCandidateScores: zapisuje ocenę, ale nie cofa 'done' ani 'processing'", async () => {
+    const scoredId = await insertCandidateRow({ sourceUrl: "https://a.pl/score-1" });
+    const doneId = await insertCandidateRow({ sourceUrl: "https://a.pl/score-done", status: "done" });
+    const processingId = await insertCandidateRow({ sourceUrl: "https://a.pl/score-processing", status: "processing" });
+
+    const updated = await saveCandidateScores(db as never, [
+      { id: scoredId, score: 9, scoreReason: "trafny temat", category: "Agroenergetyka", clusterKey: "Agri-PV" },
+      { id: doneId, score: 1 },
+      { id: processingId, score: 2, status: "skipped" },
+    ]);
+    expect(updated).toBe(1);
+
+    const { rows } = await db.query<{
+      source_url: string;
+      status: string;
+      score: number | null;
+      score_reason: string | null;
+      category: string | null;
+      cluster_key: string | null;
+    }>("SELECT source_url, status, score, score_reason, category, cluster_key FROM candidates ORDER BY source_url");
+
+    expect(rows[0]).toMatchObject({ source_url: "https://a.pl/score-1", status: "scored", score: 9, cluster_key: "agri-pv" });
+    expect(rows[0]!.score_reason).toBe("trafny temat");
+    expect(rows[0]!.category).toBe("Agroenergetyka");
+    expect(rows[1]).toMatchObject({ source_url: "https://a.pl/score-done", status: "done" });
+    expect(rows[1]!.score).toBeNull();
+    expect(rows[2]).toMatchObject({ source_url: "https://a.pl/score-processing", status: "processing" });
+  });
+
+  it("fetchTopScoredCandidates: 1 reprezentant na klaster, klastry done/processing wykluczone", async () => {
+    const best = await insertCandidateRow({
+      sourceUrl: "https://a.pl/top-best",
+      status: "scored",
+      score: 9,
+      clusterKey: "agri-pv",
+    });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/top-worse", status: "scored", score: 4, clusterKey: "agri-pv" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/top-worst", status: "scored", score: 2, clusterKey: "agri-pv" });
+
+    await insertCandidateRow({ sourceUrl: "https://a.pl/top-dry", status: "scored", score: 8, clusterKey: "drony" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/top-dry-done", status: "done", score: 10, clusterKey: "drony" });
+
+    await insertCandidateRow({ sourceUrl: "https://a.pl/top-bio", status: "scored", score: 7, clusterKey: "bio" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/top-bio-proc", status: "processing", score: 9, clusterKey: "bio" });
+
+    const solo = await insertCandidateRow({ sourceUrl: "https://a.pl/top-solo", status: "scored", score: 6 });
+
+    const rows = await fetchTopScoredCandidates(db as never);
+    const urls = rows.map((row) => row.source_url);
+
+    expect(urls).toEqual(["https://a.pl/top-best", "https://a.pl/top-solo"]);
+    expect(rows[0]!.id).toBe(best);
+    expect(rows[1]!.id).toBe(solo);
+    expect(rows[1]!.source_priority).toBe(5);
+
+    const limited = await fetchTopScoredCandidates(db as never, 1);
+    expect(limited.map((row) => row.source_url)).toEqual(["https://a.pl/top-best"]);
+  });
+
+  it("fetchClusterCandidates: tylko 'scored' z klastra, sortowanie po score, limit", async () => {
+    await insertCandidateRow({ sourceUrl: "https://a.pl/cl-1", status: "scored", score: 5, clusterKey: "agri-pv" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/cl-2", status: "scored", score: 9, clusterKey: "agri-pv" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/cl-3", status: "scored", score: 7, clusterKey: "agri-pv" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/cl-done", status: "done", score: 10, clusterKey: "agri-pv" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/cl-other", status: "scored", score: 10, clusterKey: "drony" });
+
+    const rows = await fetchClusterCandidates(db as never, "  Agri-PV  ");
+    expect(rows.map((row) => row.source_url)).toEqual(["https://a.pl/cl-2", "https://a.pl/cl-3", "https://a.pl/cl-1"]);
+
+    const limited = await fetchClusterCandidates(db as never, "agri-pv", 2);
+    expect(limited.map((row) => row.source_url)).toEqual(["https://a.pl/cl-2", "https://a.pl/cl-3"]);
+
+    await expect(fetchClusterCandidates(db as never, "   ")).resolves.toEqual([]);
+  });
+
+  it("updateCandidateStatus: po ids i po urls, pusta tablica nic nie zmienia", async () => {
+    const byIdUrl = "https://a.pl/st-by-id";
+    const byUrlUrl = "https://a.pl/st-by-url";
+    const id = await insertCandidateRow({ sourceUrl: byIdUrl, status: "scored", score: 6 });
+    await insertCandidateRow({ sourceUrl: byUrlUrl, status: "scored", score: 6 });
+
+    await expect(updateCandidateStatus(db as never, { ids: [id] }, "processing")).resolves.toBe(1);
+    await expect(updateCandidateStatus(db as never, { urls: [byUrlUrl] }, "done")).resolves.toBe(1);
+    await expect(updateCandidateStatus(db as never, { ids: [] }, "done")).resolves.toBe(0);
+
+    const { rows } = await db.query<{ source_url: string; status: string; updated_at: Date }>(
+      "SELECT source_url, status, updated_at FROM candidates ORDER BY source_url"
+    );
+    expect(rows[0]).toMatchObject({ source_url: byIdUrl, status: "processing" });
+    expect(rows[1]).toMatchObject({ source_url: byUrlUrl, status: "done" });
+  });
+
+  it("resetStaleProcessingCandidates: przywraca tylko stare 'processing'", async () => {
+    const staleId = await insertCandidateRow({ sourceUrl: "https://a.pl/stale", status: "processing" });
+    await db.query("UPDATE candidates SET updated_at = NOW() - INTERVAL '2 hours' WHERE id = $1", [staleId]);
+    await insertCandidateRow({ sourceUrl: "https://a.pl/fresh", status: "processing" });
+
+    await expect(resetStaleProcessingCandidates(db as never, 60)).resolves.toBe(1);
+
+    const { rows } = await db.query<{ source_url: string; status: string }>(
+      "SELECT source_url, status FROM candidates ORDER BY source_url"
+    );
+    expect(rows[0]).toMatchObject({ source_url: "https://a.pl/fresh", status: "processing" });
+    expect(rows[1]).toMatchObject({ source_url: "https://a.pl/stale", status: "scored" });
+  });
+
+  it("expireStaleCandidates: 'new'/'scored' starsze niż N dni → 'skipped'", async () => {
+    const oldNew = await insertCandidateRow({ sourceUrl: "https://a.pl/exp-new" });
+    const oldScored = await insertCandidateRow({ sourceUrl: "https://a.pl/exp-scored", status: "scored", score: 4 });
+    await db.query("UPDATE candidates SET created_at = NOW() - INTERVAL '20 days' WHERE id = ANY($1::uuid[])", [
+      [oldNew, oldScored],
+    ]);
+    await insertCandidateRow({ sourceUrl: "https://a.pl/exp-fresh" });
+
+    await expect(expireStaleCandidates(db as never, 14)).resolves.toBe(2);
+
+    const { rows } = await db.query<{ source_url: string; status: string }>(
+      "SELECT source_url, status FROM candidates ORDER BY source_url"
+    );
+    expect(rows.map((row) => row.source_url)).toEqual([
+      "https://a.pl/exp-fresh",
+      "https://a.pl/exp-new",
+      "https://a.pl/exp-scored",
+    ]);
+    expect(rows.map((row) => row.status)).toEqual(["new", "skipped", "skipped"]);
+  });
+
+  it("pruneTerminalCandidates: usuwa tylko terminalne starsze niż N dni", async () => {
+    const oldDone = await insertCandidateRow({ sourceUrl: "https://a.pl/prune-done", status: "done" });
+    const oldSkipped = await insertCandidateRow({ sourceUrl: "https://a.pl/prune-skipped", status: "skipped" });
+    await db.query("UPDATE candidates SET updated_at = NOW() - INTERVAL '40 days' WHERE id = ANY($1::uuid[])", [
+      [oldDone, oldSkipped],
+    ]);
+    const freshDone = await insertCandidateRow({ sourceUrl: "https://a.pl/prune-fresh-done", status: "done" });
+    const oldScored = await insertCandidateRow({ sourceUrl: "https://a.pl/prune-old-scored", status: "scored", score: 3 });
+    await db.query("UPDATE candidates SET updated_at = NOW() - INTERVAL '40 days' WHERE id = $1", [oldScored]);
+
+    await expect(pruneTerminalCandidates(db as never, 30)).resolves.toBe(2);
+
+    const { rows } = await db.query<{ source_url: string; status: string }>(
+      "SELECT source_url, status FROM candidates ORDER BY source_url"
+    );
+    expect(rows.map((row) => row.source_url)).toEqual(["https://a.pl/prune-fresh-done", "https://a.pl/prune-old-scored"]);
+    expect(rows[0]!.status).toBe("done");
+    expect(rows[1]!.status).toBe("scored");
+    expect(freshDone).toBeTruthy();
+  });
+
+  // ---- F4: migracja produkcyjna jest idempotentna i nic nie traci ----
+
+  it("migrate-f4-scaling.sql: 2× z rzędu na schemacie pre-F4 bez błędu i bez utraty danych", async () => {
+    const migration = readFileSync(new URL("../../deploy/sql/migrate-f4-scaling.sql", import.meta.url), "utf8");
+    const schema = "mig_f4_test";
+
+    await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    await db.query("CREATE SCHEMA " + schema);
+    await db.query("SET search_path TO " + schema + ", public");
+
+    try {
+      // Schemat pre-F4: brak nowych kolumn `sources`, brak `articles.external_refs`, brak `candidates`.
+      await db.query(
+        `CREATE TABLE sources (
+           id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+           name VARCHAR(150) NOT NULL,
+           url TEXT NOT NULL UNIQUE,
+           type VARCHAR(20) NOT NULL CHECK (type IN ('rss', 'scraper')),
+           link_selector VARCHAR(255),
+           is_active BOOLEAN NOT NULL DEFAULT true,
+           last_checked_at TIMESTAMPTZ,
+           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+         );
+         CREATE TABLE articles (
+           id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+           source_id UUID REFERENCES sources(id) ON DELETE SET NULL,
+           category_id UUID,
+           status VARCHAR(20) NOT NULL CHECK (status IN ('published', 'rejected', 'draft')),
+           title VARCHAR(255) NOT NULL,
+           slug VARCHAR(255) UNIQUE,
+           source_url TEXT NOT NULL UNIQUE,
+           image_url TEXT,
+           text_content TEXT,
+           tldr JSONB,
+           tech_summary JSONB,
+           rejection_reason TEXT,
+           needs_human_check BOOLEAN NOT NULL DEFAULT false,
+           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+           published_at TIMESTAMPTZ
+         );`
+      );
+
+      const { rows: sourceRows } = await db.query<{ id: string }>(
+        `INSERT INTO sources (name, url, type, is_active) VALUES ('Migrowane źródło', 'https://mig.example/feed', 'rss', true) RETURNING id`
+      );
+      const migratedSourceId = sourceRows[0]!.id;
+      await db.query(
+        `INSERT INTO articles (source_id, status, title, slug, source_url, needs_human_check)
+         VALUES ($1, 'published', 'Artykuł przed migracją', 'artykul-przed-migracja', 'https://mig.example/a1', false)`,
+        [migratedSourceId]
+      );
+
+      await db.query(migration);
+      await db.query(migration);
+
+      const { rows: columns } = await db.query<{ table_name: string; column_name: string }>(
+        `SELECT table_name, column_name FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name IN ('sources', 'articles')
+         ORDER BY table_name, column_name`,
+        [schema]
+      );
+      const sourceColumns = columns.filter((row) => row.table_name === "sources").map((row) => row.column_name);
+      expect(sourceColumns).toEqual(
+        expect.arrayContaining([
+          "priority",
+          "language",
+          "consecutive_errors",
+          "last_error",
+          "fetch_interval_minutes",
+        ])
+      );
+      const articleColumns = columns.filter((row) => row.table_name === "articles").map((row) => row.column_name);
+      expect(articleColumns).toContain("external_refs");
+
+      const { rows: candidateColumns } = await db.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = 'candidates' ORDER BY column_name`,
+        [schema]
+      );
+      const { rows: publicCandidateColumns } = await db.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'candidates' ORDER BY column_name`
+      );
+      expect(candidateColumns.map((row) => row.column_name)).toEqual(
+        publicCandidateColumns.map((row) => row.column_name)
+      );
+
+      const { rows: indexes } = await db.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = $1 ORDER BY indexname`,
+        [schema]
+      );
+      const indexNames = indexes.map((row) => row.indexname);
+      expect(indexNames).toEqual(
+        expect.arrayContaining([
+          "idx_articles_published_at",
+          "idx_candidates_queue",
+          "idx_candidates_cluster",
+          "idx_candidates_status_updated",
+        ])
+      );
+
+      const { rows: constraints } = await db.query<{ conname: string }>(
+        `SELECT c.conname FROM pg_constraint c
+         JOIN pg_class t ON t.oid = c.conrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE n.nspname = $1 AND t.relname = 'sources' AND c.contype = 'c'
+         ORDER BY c.conname`,
+        [schema]
+      );
+      expect(constraints.map((row) => row.conname)).toEqual(
+        expect.arrayContaining([
+          "sources_priority_check",
+          "sources_consecutive_errors_check",
+          "sources_fetch_interval_minutes_check",
+        ])
+      );
+
+      const { rows: keptSources } = await db.query<{ name: string; priority: number; language: string }>(
+        "SELECT name, priority, language FROM sources WHERE id = $1",
+        [migratedSourceId]
+      );
+      expect(keptSources[0]).toMatchObject({ name: "Migrowane źródło", priority: 5, language: "en" });
+
+      const { rows: keptArticles } = await db.query<{ title: string; status: string; needs_human_check: boolean }>(
+        "SELECT title, status, needs_human_check FROM articles WHERE source_url = 'https://mig.example/a1'"
+      );
+      expect(keptArticles[0]).toMatchObject({
+        title: "Artykuł przed migracją",
+        status: "published",
+        needs_human_check: false,
+      });
+
+      const { rows: createdCandidate } = await db.query<{ id: string; status: string }>(
+        `INSERT INTO candidates (source_id, source_url, original_title)
+         VALUES ($1, 'https://mig.example/a2', 'Kandydat po migracji') RETURNING id, status`,
+        [migratedSourceId]
+      );
+      expect(createdCandidate[0]).toMatchObject({ status: "new" });
+      expect(createdCandidate[0]!.id).toMatch(/^[0-9a-f-]{36}$/);
+    } finally {
+      await db.query("RESET search_path");
+      await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    }
   });
 });

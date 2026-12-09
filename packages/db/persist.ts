@@ -19,6 +19,7 @@ export interface PersistInput {
   tags?: string[];
   rejectionReason?: string | null;
   needsHumanCheck?: boolean;
+  externalRefs?: unknown;
 }
 
 export type PersistOutcome =
@@ -56,6 +57,7 @@ export async function saveArticle(pool: Pool, input: PersistInput): Promise<Pers
           techSummary: input.techSummary,
           rejectionReason: input.rejectionReason ?? null,
           needsHumanCheck: input.needsHumanCheck ?? false,
+          externalRefs: input.externalRefs,
         });
 
         if (!articleId) return { status: "dropped", reason: "source_url istnieje jako rejected" };

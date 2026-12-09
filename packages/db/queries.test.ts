@@ -2,13 +2,17 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { QueryResult, QueryResultRow } from "pg";
 import {
+  batchCheckKnownUrls,
   checkUrlDuplicate,
+  countPublishedLast24h,
   fetchActiveSources,
   fetchHistoricalContext30d,
   getCategoryId,
   insertArticle,
   insertRejected,
   linkArticleTags,
+  markSourceChecked,
+  recordSourceError,
   syncTags,
   type Queryable,
 } from "./queries.js";
@@ -166,6 +170,204 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
 
     expect(calls[0]?.sql).toContain("ON CONFLICT (article_id, tag_id) DO NOTHING");
     expect(calls[0]?.values).toEqual(["a1", "t1"]);
+  });
+
+  it("fetchActiveSources: nowe kolumny F4 i kolejność (last_checked_at, priority, name)", async () => {
+    const { db, calls } = makeDb([
+      {
+        id: "s1",
+        name: "AgFunder",
+        url: "https://x",
+        type: "rss",
+        link_selector: null,
+        priority: 9,
+        language: "en",
+        consecutive_errors: 0,
+        last_error: null,
+        fetch_interval_minutes: 360,
+        last_checked_at: null,
+      },
+    ]);
+    const rows = await fetchActiveSources(db);
+
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("priority");
+    expect(sql).toContain("language");
+    expect(sql).toContain("consecutive_errors");
+    expect(sql).toContain("last_error");
+    expect(sql).toContain("fetch_interval_minutes");
+    expect(sql).toContain("ORDER BY last_checked_at ASC NULLS FIRST, priority DESC, name ASC");
+    expect(rows[0]?.priority).toBe(9);
+    expect(calls[0]?.values).toBeUndefined();
+  });
+
+  it("markSourceChecked: zeruje consecutive_errors i last_error, tylko dla $1", async () => {
+    const { db, calls } = makeDb();
+    await markSourceChecked(db, "s1");
+
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("last_checked_at = NOW()");
+    expect(sql).toContain("consecutive_errors = 0");
+    expect(sql).toContain("last_error = NULL");
+    expect(sql).toContain("WHERE id = $1");
+    expect(calls[0]?.values).toEqual(["s1"]);
+  });
+
+  it("recordSourceError: bez autoPauseAfter przekazuje NULL (brak pauzy)", async () => {
+    const { db, calls } = makeDb([{ consecutive_errors: 1, is_active: true }]);
+    const state = await recordSourceError(db, "s1", "HTTP 429");
+
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("consecutive_errors = consecutive_errors + 1");
+    expect(sql).toContain("$2");
+    expect(sql).toContain("$3::int IS NOT NULL");
+    expect(sql).toContain("RETURNING consecutive_errors, is_active");
+    expect(calls[0]?.values).toEqual(["s1", "HTTP 429", null]);
+    expect(state).toEqual({ consecutive_errors: 1, is_active: true });
+  });
+
+  it("recordSourceError: autoPauseAfter klamrowany do liczby całkowitej >= 1", async () => {
+    const cases: Array<[number, number | null]> = [
+      [3, 3],
+      [0, 1],
+      [-5, 1],
+      [2.9, 2],
+      [Number.NaN, null],
+      [Number.POSITIVE_INFINITY, null],
+    ];
+    for (const [input, expected] of cases) {
+      const { db, calls } = makeDb([]);
+      await recordSourceError(db, "s1", "boom", { autoPauseAfter: input });
+      expect(calls[0]?.values?.[2]).toBe(expected);
+    }
+  });
+
+  it("recordSourceError: brak źródła zwraca null (nie rzuca)", async () => {
+    const { db } = makeDb([]);
+    await expect(recordSourceError(db, "nie-ma", "boom")).resolves.toBeNull();
+  });
+
+  it("recordSourceError: redaguje sekrety z query stringa i przycina do 2000 znaków", async () => {
+    const { db, calls } = makeDb([]);
+    await recordSourceError(
+      db,
+      "s1",
+      "fetch failed: https://api.scrapingant.com/v2/general?url=https://a.pl&x-api-key=SEKRET1&api_key=SEKRET2&apikey=SEKRET3&access_token=SEKRET4&token=SEKRET5&key=SEKRET6"
+    );
+
+    const message = String(calls[0]?.values?.[1] ?? "");
+    for (const secret of ["SEKRET1", "SEKRET2", "SEKRET3", "SEKRET4", "SEKRET5", "SEKRET6"]) {
+      expect(message).not.toContain(secret);
+    }
+    expect(message).toContain("x-api-key=***");
+    expect(message).toContain("api_key=***");
+    expect(message).toContain("key=***");
+    expect(message).toContain("url=https://a.pl");
+
+    const long = makeDb([]);
+    await recordSourceError(long.db, "s1", "x".repeat(5000));
+    expect(String(long.calls[0]?.values?.[1] ?? "")).toHaveLength(2000);
+  });
+
+  it("checkUrlDuplicate: domyślnie blokuje też draft (ochrona kosztów crona)", async () => {
+    const { db, calls } = makeDb([{ found: 1 }]);
+    await expect(checkUrlDuplicate(db, "https://a.pl/draft")).resolves.toBe(true);
+
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("FROM articles WHERE source_url = $1 LIMIT 1");
+    expect(sql).not.toContain("published");
+    expect(calls[0]?.values).toEqual(["https://a.pl/draft"]);
+  });
+
+  it("checkUrlDuplicate: allowDraftRetry pomija draft, zostawia published/rejected", async () => {
+    const { db, calls } = makeDb([{ found: 1 }]);
+    const duplicate = await checkUrlDuplicate(db, "https://a.pl/draft", { allowDraftRetry: true });
+
+    expect(duplicate).toBe(true);
+    expect(calls[0]?.sql).toContain("status IN ('published', 'rejected')");
+    expect(calls[0]?.values).toEqual(["https://a.pl/draft"]);
+  });
+
+  it("batchCheckKnownUrls: pusta tablica nie odpytuje bazy", async () => {
+    const { db, calls } = makeDb();
+    const known = await batchCheckKnownUrls(db, []);
+
+    expect(known.size).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("batchCheckKnownUrls: deduplikuje URL-e i używa ANY($1::text[])", async () => {
+    const { db, calls } = makeDb([{ source_url: "https://a.pl/1" }]);
+    const known = await batchCheckKnownUrls(db, ["https://a.pl/1", "https://a.pl/1", "https://a.pl/2"]);
+
+    expect(known).toEqual(new Set(["https://a.pl/1"]));
+    expect(calls[0]?.sql).toContain("WHERE source_url = ANY($1::text[])");
+    expect(calls[0]?.values).toEqual([["https://a.pl/1", "https://a.pl/2"]]);
+  });
+
+  it("batchCheckKnownUrls: includeDrafts=false zawęża do published/rejected", async () => {
+    const { db, calls } = makeDb([{ source_url: "https://a.pl/pub" }]);
+    const known = await batchCheckKnownUrls(db, ["https://a.pl/pub", "https://a.pl/draft"], { includeDrafts: false });
+
+    expect(known).toEqual(new Set(["https://a.pl/pub"]));
+    expect(calls[0]?.sql).toContain("AND status IN ('published', 'rejected')");
+    expect(calls[0]?.values).toEqual([["https://a.pl/pub", "https://a.pl/draft"]]);
+  });
+
+  it("countPublishedLast24h: COUNT(*)::int z okna 24h po published_at", async () => {
+    const { db, calls } = makeDb([{ count: 3 }]);
+    await expect(countPublishedLast24h(db)).resolves.toBe(3);
+
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("COUNT(*)::int AS count");
+    expect(sql).toContain("status = 'published'");
+    expect(sql).toContain("published_at >= NOW() - INTERVAL '24 hours'");
+    expect(calls[0]?.values).toBeUndefined();
+  });
+
+  it("countPublishedLast24h: brak wiersza daje 0", async () => {
+    const { db } = makeDb([]);
+    await expect(countPublishedLast24h(db)).resolves.toBe(0);
+  });
+
+  it("insertArticle: externalRefs jako $13::jsonb na końcu parametrów (indeks 12)", async () => {
+    const { db, calls } = makeDb([{ id: "a3" }]);
+    const externalRefs = [{ url: "https://a.pl/inne", title: "Inne źródło" }];
+    await insertArticle(db, {
+      status: "published",
+      sourceId: "s1",
+      categoryId: "c1",
+      title: "Tytuł",
+      slug: "tytul",
+      sourceUrl: "https://a.pl/3",
+      tldr: ["a"],
+      techSummary: { podmiot: "P", technologia: "T", cel_wdrozenia: "C" },
+      externalRefs,
+    });
+
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("external_refs");
+    expect(sql).toContain("$13::jsonb");
+    expect(sql).toContain("external_refs = EXCLUDED.external_refs");
+    const values = calls[0]?.values ?? [];
+    expect(values).toHaveLength(13);
+    expect(values[12]).toBe(JSON.stringify(externalRefs));
+    expect(values[2]).toBe("published");
+    expect(values[11]).toBe(false);
+  });
+
+  it("insertArticle: brak externalRefs zapisuje NULL (nie znika z VALUES)", async () => {
+    const { db, calls } = makeDb([{ id: "a4" }]);
+    await insertArticle(db, {
+      status: "draft",
+      sourceId: null,
+      categoryId: "c1",
+      title: "Tytuł",
+      slug: "tytul-2",
+      sourceUrl: "https://a.pl/4",
+    });
+
+    expect(calls[0]?.values?.[12]).toBeNull();
   });
 
   it("źródło queries.ts nie zawiera interpolacji SQL", () => {
