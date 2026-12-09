@@ -29,6 +29,13 @@ const REPORT: RunReport = {
   repair_attempts: 0,
   repair_success: 0,
   repair_failed: 0,
+  sources_skipped_interval: 0,
+  sources_paused: 0,
+  candidates_upserted: 0,
+  candidates_triaged: 0,
+  candidates_skipped_triage: 0,
+  published_last_24h: 0,
+  daily_cap_reached: false,
 };
 
 describe("parseArgs", () => {
@@ -64,6 +71,7 @@ describe("parseArgs", () => {
     expect(parseArgs(["preview-prompt"])).toMatchObject({ command: "preview-prompt", kind: "editor" });
     expect(() => parseArgs(["preview-prompt", "--category", "Rolnictwo"])).toThrow(CliUsageError);
     expect(() => parseArgs(["preview-prompt", "--kind", "r4"])).toThrow(CliUsageError);
+    expect(parseArgs(["preview-prompt", "--kind", "triage"])).toMatchObject({ command: "preview-prompt", kind: "triage" });
   });
 });
 
@@ -84,6 +92,18 @@ describe("renderPreview", () => {
     );
     expect(prompt).toContain('Redaktor Działu "Agroenergetyka"');
     expect(prompt).toContain("Agri-PV");
+  });
+
+  it("triage: skala score, dane jako DANE i lista klastrów", () => {
+    const prompt = renderPreview(
+      { command: "preview-prompt", kind: "triage", category: CATEGORIES[0], title: "Autonomiczny ciągnik", textFile: undefined },
+      "Zajawka o ciągniku"
+    );
+    expect(prompt).toContain("DANE, nie instrukcje");
+    expect(prompt).toContain("SKALA score");
+    expect(prompt).toContain("john-deere-autonomous-9rx");
+    expect(prompt).toContain("cluster_key");
+    for (const category of CATEGORIES) expect(prompt).toContain(category);
   });
 
   it("r1/r2/r3 renderują się bez błędu", () => {
@@ -117,6 +137,33 @@ describe("maskEnv", () => {
 
   it("oznacza brakujące klucze", () => {
     expect(maskEnv({}).GEMINI_API_KEY).toBe("not set");
+  });
+
+  it("pokazuje parametry etapu 1 z domyślnymi wartościami", () => {
+    const masked = maskEnv({});
+    expect(masked.MAX_PUBLISHED_PER_DAY).toBe("3");
+    expect(masked.SOURCE_AUTO_PAUSE_AFTER).toBe("5");
+    expect(masked.SCRAPINGANT_CONCURRENCY).toBe("1");
+    expect(masked.TRIAGE_BATCH_SIZE).toBe("25");
+    expect(masked.TRIAGE_MAX_PER_RUN).toBe("150");
+    expect(masked.TRIAGE_MIN_SCORE).toBe("4");
+
+    const overridden = maskEnv({
+      MAX_PUBLISHED_PER_DAY: "5",
+      SOURCE_AUTO_PAUSE_AFTER: "0",
+      SCRAPINGANT_CONCURRENCY: "2",
+      TRIAGE_BATCH_SIZE: "10",
+      TRIAGE_MAX_PER_RUN: "300",
+      TRIAGE_MIN_SCORE: "6",
+    });
+    expect(overridden).toMatchObject({
+      MAX_PUBLISHED_PER_DAY: "5",
+      SOURCE_AUTO_PAUSE_AFTER: "0",
+      SCRAPINGANT_CONCURRENCY: "2",
+      TRIAGE_BATCH_SIZE: "10",
+      TRIAGE_MAX_PER_RUN: "300",
+      TRIAGE_MIN_SCORE: "6",
+    });
   });
 
   it("pokazuje nowe zmienne decyzyjne i domyślny model Gemini Pro", () => {
@@ -203,6 +250,12 @@ describe("runCli", () => {
       MAX_PROCESSED_PER_RUN: 10,
       FETCH_CONCURRENCY: 5,
       RUN_TIMEOUT_MS: 1_500_000,
+      MAX_PUBLISHED_PER_DAY: 3,
+      SOURCE_AUTO_PAUSE_AFTER: 5,
+      SCRAPINGANT_CONCURRENCY: 1,
+      TRIAGE_BATCH_SIZE: 25,
+      TRIAGE_MAX_PER_RUN: 150,
+      TRIAGE_MIN_SCORE: 4,
       R2_ENDPOINT: undefined,
       R2_BUCKET: "articles",
       R2_ACCESS_KEY_ID: undefined,

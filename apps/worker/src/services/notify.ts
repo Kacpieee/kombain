@@ -10,6 +10,13 @@ export interface SummaryReport {
   source_errors: number;
   fallback_used: number;
   image_fallback_used: number;
+  /** Etap 1 (F4) — opcjonalne, żeby stare raporty dalej się formatowały. */
+  sources_skipped_interval?: number;
+  sources_paused?: number;
+  candidates_upserted?: number;
+  candidates_triaged?: number;
+  published_last_24h?: number;
+  daily_cap_reached?: boolean;
 }
 
 export interface NotifyDeps {
@@ -56,25 +63,44 @@ export function resetNotifyRateLimit(): void {
 
 export function formatRunSummary(report: SummaryReport, durationMs: number, dryRun = false): string {
   const seconds = Math.round(durationMs / 1000);
+  const skippedInterval = report.sources_skipped_interval ?? 0;
+  const paused = report.sources_paused ?? 0;
+  const sourceSuffix = [
+    skippedInterval > 0 ? `interwał: ${skippedInterval}` : "",
+    paused > 0 ? `auto-pauza: ${paused}` : "",
+  ].filter(Boolean);
+
   const lines = [
     `${dryRun ? "DRY-RUN" : "Worker"} zakończony w ${seconds}s`,
-    `źródła: ${report.sources} (błędy: ${report.source_errors})`,
+    `źródła: ${report.sources} (błędy: ${report.source_errors})${sourceSuffix.length ? ` | ${sourceSuffix.join(" | ")}` : ""}`,
     `przetworzone: ${report.processed}`,
     `published: ${report.published} | draft: ${report.draft} | rejected: ${report.rejected}`,
     `pominięte: ${report.dropped_silent}${report.dry_run > 0 ? ` | dry-run: ${report.dry_run}` : ""}`,
     `fallback scrape: ${report.fallback_used} | fallback obraz: ${report.image_fallback_used}`,
   ];
+
+  const upserted = report.candidates_upserted ?? 0;
+  const triaged = report.candidates_triaged ?? 0;
+  if (upserted > 0 || triaged > 0) {
+    lines.push(`kandydaci: nowe ${upserted} | ocenione ${triaged}`);
+  }
+  if (report.daily_cap_reached) {
+    lines.push(`dzienny cap publikacji osiągnięty (24h: ${report.published_last_24h ?? 0})`);
+  }
   if (report.errors.length > 0) lines.push(`błędy: ${report.errors.slice(0, 3).join("; ")}`);
   return lines.join("\n");
 }
 
+/** Alert tylko przy realnym ryzyku: lawina błędów, padnięte źródła albo auto-pauzy. */
 export function shouldAlert(report: SummaryReport): boolean {
   if (report.errors.length >= 3) return true;
   if (report.sources > 0 && report.source_errors === report.sources) return true;
+  if (report.source_errors >= 5) return true;
+  if (report.source_errors >= 2 && report.sources > 0 && report.source_errors / report.sources >= 0.2) return true;
+  if ((report.sources_paused ?? 0) > 0) return true;
   return false;
 }
 
-/** Telegram; bez tokenu/chat_id = no-op. Rate-limit 1 wiadomość/min. */
 export async function notify(text: string, deps: NotifyDeps = {}): Promise<boolean> {
   const token = deps.token ?? process.env.TELEGRAM_BOT_TOKEN ?? "";
   const chatId = deps.chatId ?? process.env.TELEGRAM_CHAT_ID ?? "";

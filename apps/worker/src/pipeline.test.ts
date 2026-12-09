@@ -537,6 +537,12 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
     MAX_PROCESSED_PER_RUN: 10,
     FETCH_CONCURRENCY: 5,
     RUN_TIMEOUT_MS: 1_500_000,
+    MAX_PUBLISHED_PER_DAY: 3,
+    SOURCE_AUTO_PAUSE_AFTER: 5,
+    SCRAPINGANT_CONCURRENCY: 1,
+    TRIAGE_BATCH_SIZE: 25,
+    TRIAGE_MAX_PER_RUN: 150,
+    TRIAGE_MIN_SCORE: 4,
     TELEGRAM_BOT_TOKEN: undefined,
     TELEGRAM_CHAT_ID: undefined,
     HEALTHCHECKS_PING_URL: undefined,
@@ -709,7 +715,38 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
     const { deps } = depsFor(CONFIG);
     await processArticle(POOL, CANDIDATE, deps);
 
-    expect(deps.scrape).toHaveBeenCalledWith(CANDIDATE.sourceUrl, { scrapingAntKey: "sa-key" });
+    expect(deps.scrape).toHaveBeenCalledWith(
+      CANDIDATE.sourceUrl,
+      expect.objectContaining({ scrapingAntKey: "sa-key", scrapingAntConcurrency: 1 })
+    );
+  });
+
+  it("przekazuje wspólne htmlProviders do scrape (jeden łańcuch fallbacków na run)", async () => {
+    const { deps } = depsFor(CONFIG);
+    const providers = [
+      { name: "scrapingant", isAvailable: () => true, fetch: async () => ({ status: 200, html: "<html></html>" }) },
+    ];
+
+    await processArticle(POOL, CANDIDATE, { ...deps, htmlProviders: providers });
+
+    expect(deps.scrape).toHaveBeenCalledWith(CANDIDATE.sourceUrl, expect.objectContaining({ providers }));
+  });
+
+  it("jawne htmlProviders: [] trafia do scrape jako providers: [] (bez fallbacku z env)", async () => {
+    const { deps } = depsFor(CONFIG);
+    await processArticle(POOL, CANDIDATE, { ...deps, htmlProviders: [] });
+
+    expect(deps.scrape).toHaveBeenCalledWith(CANDIDATE.sourceUrl, expect.objectContaining({ providers: [] }));
+  });
+
+  it("bez htmlProviders scrape dostaje tylko klucz i limiter (kompatybilność)", async () => {
+    const { deps } = depsFor(CONFIG);
+    await processArticle(POOL, CANDIDATE, deps);
+
+    expect(deps.scrape).toHaveBeenCalledWith(
+      CANDIDATE.sourceUrl,
+      expect.not.objectContaining({ providers: expect.anything() })
+    );
   });
 
   it("bez config nie czyta nowych zmiennych i nie przekazuje deps do LLM", async () => {

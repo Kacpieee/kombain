@@ -7,7 +7,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] F4-T3: Etap 1 pipeline'u (ingestion 30–50 źródeł z `pubDate`/`snippet`, direct-`fetch`-first + łańcuch fallbacków dla `scraper`, auto-pauza martwych źródeł, alert `>=5`/`>=20%`, nowy `triage.ts` scoring 1–10 + klastrowanie na DeepSeek, naprawa głodzenia i dzienny cap `MAX_PUBLISHED_PER_DAY=3`) — `[CORE]`
 - [ ] F4-T4: Etap 2 pipeline'u (synteza wieloźródłowa z TOP klastrów dnia, EN kwerendy i dynamiczny rok w researchu/R3, fallback ScrapingAnt SERP w R3 tylko przy błędzie DeepSeek, dostrojenie R2 pod komentarz analityczny, zapis `external_refs` w `articles`) — `[CORE]`
 - [ ] F4-T5: Web (`apps/web`): sekcja „Źródła i materiały uzupełniające” z `external_refs` na `/artykul/[slug]` + paginacja SSR na `/` i `/kategoria/[slug]` (`canonical`, `rel=prev/next`, zachowany cache) — `[FAST]`
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)

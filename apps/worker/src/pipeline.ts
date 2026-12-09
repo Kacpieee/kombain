@@ -14,6 +14,7 @@ import { researchTopic } from "./services/research.js";
 import type { ResearchDeps } from "./services/research.js";
 import { reviewArticle } from "./services/review.js";
 import { scrapeArticle } from "./services/scraper.js";
+import type { HtmlFetchProvider } from "./services/html-fetcher.js";
 import type { ReviewOutcome, ReviewDeps } from "./services/review.js";
 import type { VerifyStats } from "./services/factcheck.js";
 import type { EditorFeedback, EditorOut } from "./prompts.js";
@@ -27,7 +28,7 @@ export type ArticleOutcome =
       status: "published";
       articleId: string;
       slug: string;
-      via: "direct" | "scrapingant" | null;
+      via: string | null;
       imageVia: "r2" | "default";
       verify?: VerifyStats;
       repairAttempts?: number;
@@ -38,14 +39,14 @@ export type ArticleOutcome =
       status: "draft";
       articleId: string;
       slug: string;
-      via: "direct" | "scrapingant" | null;
+      via: string | null;
       imageVia?: "r2" | "default";
       verify?: VerifyStats;
       repairAttempts?: number;
       repaired?: boolean;
       repairedClaims?: string[];
     }
-  | { status: "rejected"; articleId: string | null; via: "direct" | "scrapingant" | null }
+  | { status: "rejected"; articleId: string | null; via: string | null }
   | { status: "dropped"; reason: "url_duplicate" | "semantic_duplicate" | "rejected_exists" }
   | { status: "error"; stage: "scrape" | "gate" | "editor" | "review" | "persist" | "pipeline"; error: string }
   | {
@@ -54,7 +55,7 @@ export type ArticleOutcome =
       article?: EditorOut;
       review?: ReviewOutcome;
       reason?: string;
-      via: "direct" | "scrapingant" | null;
+      via: string | null;
     };
 
 export interface PipelineOverrides {
@@ -72,6 +73,8 @@ export interface PipelineOverrides {
   /** Limit napraw Redaktora z AppConfig (0 wyłącza). */
   maxRepairAttempts?: number;
   scrape?: typeof scrapeArticle;
+  /** Wspólny łańcuch fallbacków HTML z orchestratora (ScrapingAnt + przyszły 2. dostawca). */
+  htmlProviders?: HtmlFetchProvider[];
   history?: typeof fetchHistoricalContext30d;
   classify?: typeof classifyArticle;
   synthesize?: typeof synthesizeArticle;
@@ -126,9 +129,7 @@ export async function processArticle(
     return { status: "dropped", reason: "url_duplicate" };
   }
 
-  const scraped = config
-    ? await scrape(candidate.sourceUrl, { scrapingAntKey: config.SCRAPINGANT_API_KEY })
-    : await scrape(candidate.sourceUrl);
+  const scraped = await scrape(candidate.sourceUrl, scrapeDeps(overrides, config));
   const via =
     scraped.status === "error" ? null : scraped.status === "ok" ? scraped.article.fetchedVia : scraped.fetchedVia;
   const persist = overrides.persist ?? true;
@@ -430,4 +431,16 @@ function fallbackTitle(title: string): string {
 
 function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Deps scrapera z runu: klucz/limiter z configu + wspólne providery (jeśli podano). */
+function scrapeDeps(
+  overrides: PipelineOverrides,
+  config: AppConfig | undefined
+): Parameters<typeof scrapeArticle>[1] {
+  return {
+    ...(config && config.SCRAPINGANT_API_KEY ? { scrapingAntKey: config.SCRAPINGANT_API_KEY } : {}),
+    ...(config ? { scrapingAntConcurrency: config.SCRAPINGANT_CONCURRENCY } : {}),
+    ...(overrides.htmlProviders ? { providers: overrides.htmlProviders } : {}),
+  };
 }

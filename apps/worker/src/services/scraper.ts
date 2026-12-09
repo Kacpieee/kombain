@@ -1,30 +1,19 @@
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom";
-import { buildScrapingAntUrl, normalizeUrl } from "./ingestion.js";
+import { normalizeUrl } from "./ingestion.js";
+import {
+  createScrapingAntProvider,
+  fetchHtmlWithFallbacks,
+  isBlockedResponse,
+  redactApiKey,
+} from "./html-fetcher.js";
+import type { HtmlFetchProvider, HttpResponse } from "./html-fetcher.js";
+
+export { buildScrapingAntUrl, isBlockedResponse } from "./html-fetcher.js";
+export type { HttpResponse } from "./html-fetcher.js";
 
 export const MIN_TEXT_LENGTH = 800;
 export const REJECTION_REASON_SHORT = "Tekst zbyt krótki (<800 znaków)";
-
-const DIRECT_TIMEOUT_MS = 10_000;
-const SCRAPINGANT_TIMEOUT_MS = 30_000;
-const CHROME_UA =
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-
-const CLOUDFLARE_MARKERS = [
-  "just a moment",
-  "cf-browser-verification",
-  "cf_chl_opt",
-  "cf-challenge",
-  "checking your browser",
-  "enable javascript and cookies",
-  "verify you are human",
-  "attention required",
-];
-
-export interface HttpResponse {
-  status: number;
-  html: string;
-}
 
 export interface ScraperDeps {
   /** Wstrzykiwane w testach; domyślnie fetch UA Chrome + timeout 10 s. */
@@ -33,6 +22,9 @@ export interface ScraperDeps {
   fetchScrapingAnt?: (url: string) => Promise<HttpResponse>;
   scrapingAntKey?: string;
   scrapingAntEndpoint?: string;
+  /** Rozszerzalny łańcuch fallbacków (nadpisuje `fetchScrapingAnt`/klucz). */
+  providers?: HtmlFetchProvider[];
+  scrapingAntConcurrency?: number;
 }
 
 export interface ScrapedArticle {
@@ -42,7 +34,7 @@ export interface ScrapedArticle {
   contentHtml: string;
   ogImage: string | null;
   charCount: number;
-  fetchedVia: "direct" | "scrapingant";
+  fetchedVia: string | null;
 }
 
 export type ScrapeOutcome =
@@ -54,16 +46,9 @@ export type ScrapeOutcome =
       reason: string;
       charCount: number;
       text: string;
-      fetchedVia: "direct" | "scrapingant";
+      fetchedVia: string | null;
     }
-  | { status: "error"; sourceUrl: string; error: string; fetchedVia: "direct" | "scrapingant" | null };
-
-/** 403/429/503 albo sygnatura Cloudflare = trzeba iść przez ScrapingAnt. */
-export function isBlockedResponse(status: number, html: string): boolean {
-  if (status === 403 || status === 429 || status === 503) return true;
-  const lower = html.toLowerCase();
-  return CLOUDFLARE_MARKERS.some((marker) => lower.includes(marker));
-}
+  | { status: "error"; sourceUrl: string; error: string; fetchedVia: string | null };
 
 /** og:image (meta), a gdy brak — pierwszy obraz z artykułu; zawsze rozwiązywany do absolutu. */
 export function extractOgImage(html: string, baseUrl: string): string | null {
@@ -88,50 +73,50 @@ export function extractOgImage(html: string, baseUrl: string): string | null {
  */
 export async function scrapeArticle(sourceUrl: string, deps: ScraperDeps = {}): Promise<ScrapeOutcome> {
   const key = deps.scrapingAntKey ?? process.env.SCRAPINGANT_API_KEY ?? "";
-  const fetchDirect = deps.fetchDirect ?? defaultFetchDirect;
-  const fetchFallback =
-    deps.fetchScrapingAnt ??
-    ((target: string) => defaultFetchScrapingAnt(target, key, deps.scrapingAntEndpoint));
-  let via: "direct" | "scrapingant" | null = null;
+  const providers = deps.providers ?? defaultProviders(deps, key);
+  let via: string | null = null;
 
   try {
-    const first = await fetchDirect(sourceUrl);
-    via = "direct";
-    let html = first.html;
+    const fetched = await fetchHtmlWithFallbacks(sourceUrl, {
+      ...(deps.fetchDirect ? { directFetch: deps.fetchDirect } : {}),
+      providers,
+    });
+    via = fetched.via;
 
-    if (isBlockedResponse(first.status, html)) {
-      if (!key) {
-        return {
-          status: "error",
-          sourceUrl,
-          error: "Brak SCRAPINGANT_API_KEY (fallback wymagany przy blokadzie)",
-          fetchedVia: via,
-        };
-      }
-
-      const fallback = await fetchFallback(sourceUrl);
-      via = "scrapingant";
-      if (fallback.status >= 400 || !fallback.html) {
-        return { status: "error", sourceUrl, error: `ScrapingAnt HTTP ${fallback.status}`, fetchedVia: via };
-      }
-      html = fallback.html;
-
-      if (isBlockedResponse(fallback.status, html)) {
-        return { status: "error", sourceUrl, error: "Strona nadal zablokowana po fallbacku (Cloudflare)", fetchedVia: via };
-      }
-    } else if (first.status < 200 || first.status >= 300) {
-      // 404/410/500 bez sygnatury blokady: to błąd pobrania, nie artykuł i nie permanentny odrzut.
-      return { status: "error", sourceUrl, error: `HTTP ${first.status}`, fetchedVia: via };
+    if (!fetched.ok) {
+      return { status: "error", sourceUrl, error: redactApiKey(fetched.error, key), fetchedVia: via };
     }
 
-    return extractArticle(sourceUrl, html, via);
+    return extractArticle(sourceUrl, fetched.html, via);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return { status: "error", sourceUrl, error: redact(message, key), fetchedVia: via };
+    return { status: "error", sourceUrl, error: redactApiKey(message, key), fetchedVia: via };
   }
 }
 
-function extractArticle(sourceUrl: string, html: string, via: "direct" | "scrapingant"): ScrapeOutcome {
+/** `providers` > `fetchScrapingAnt` > klucz z env/configu; brak klucza = brak fallbacku. */
+function defaultProviders(deps: ScraperDeps, key: string): HtmlFetchProvider[] {
+  if (deps.fetchScrapingAnt) {
+    return [
+      createScrapingAntProvider({
+        apiKey: key,
+        ...(deps.scrapingAntEndpoint ? { endpoint: deps.scrapingAntEndpoint } : {}),
+        ...(deps.scrapingAntConcurrency !== undefined ? { concurrency: deps.scrapingAntConcurrency } : {}),
+        fetchImpl: deps.fetchScrapingAnt,
+      }),
+    ];
+  }
+  if (!key) return [];
+  return [
+    createScrapingAntProvider({
+      apiKey: key,
+      ...(deps.scrapingAntEndpoint ? { endpoint: deps.scrapingAntEndpoint } : {}),
+      ...(deps.scrapingAntConcurrency !== undefined ? { concurrency: deps.scrapingAntConcurrency } : {}),
+    }),
+  ];
+}
+
+function extractArticle(sourceUrl: string, html: string, via: string | null): ScrapeOutcome {
   const { document } = parseHTML(html);
   const article = new Readability(document as unknown as Document).parse();
 
@@ -152,26 +137,4 @@ function extractArticle(sourceUrl: string, html: string, via: "direct" | "scrapi
     status: "ok",
     article: { sourceUrl, title, text, contentHtml: article.content, ogImage, charCount, fetchedVia: via },
   };
-}
-
-async function defaultFetchDirect(url: string): Promise<HttpResponse> {
-  const response = await fetch(url, {
-    headers: { "User-Agent": CHROME_UA, Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8" },
-    redirect: "follow",
-    signal: AbortSignal.timeout(DIRECT_TIMEOUT_MS),
-  });
-  return { status: response.status, html: await response.text() };
-}
-
-async function defaultFetchScrapingAnt(target: string, key: string, endpoint?: string): Promise<HttpResponse> {
-  const response = await fetch(buildScrapingAntUrl(target, key, endpoint), {
-    headers: { "User-Agent": CHROME_UA, Accept: "text/html,*/*;q=0.8" },
-    signal: AbortSignal.timeout(SCRAPINGANT_TIMEOUT_MS),
-  });
-  return { status: response.status, html: await response.text() };
-}
-
-function redact(message: string, secret: string): string {
-  if (!secret) return message;
-  return message.split(secret).join("[redacted]").split(encodeURIComponent(secret)).join("[redacted]");
 }

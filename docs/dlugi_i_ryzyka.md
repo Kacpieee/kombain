@@ -55,3 +55,12 @@
 - **Dlaczego to ryzyko (wpływ):** Przy dodaniu w przyszłości płatnego źródła RSS/scraper z autoryzacją w URL-u lub nagłówku sekret mógłby trafić do kolumny `sources.last_error` (widocznej w Directusie).
 - **Proponowana naprawa:** Rozszerzyć `redactSecrets` o redakcję `https?://[^/\s:@]+:[^/\s@]+@` oraz `Authorization:\s*(Bearer|Basic)\s+\S+` / `x-api-key:\s*\S+` i zsynchronizować JSDoc `recordSourceError`.
 - **Jak zweryfikować po naprawie:** Dodać w `packages/db/queries.test.ts` test `recordSourceError` z `https://user:tajne@feed.example/rss` oraz `Authorization: Bearer sk-secret` i potwierdzić brak przecieku w `values[1]`.
+
+### DR-4. Filtrowanie `--source-id` dla `candidates` działa w JS dopiero po `LIMIT` w SQL
+- **Priorytet:** Niski | **Obszar:** Worker / DB
+- **Wykryto:** 2026-12-09 (`F4-T3` — Reviewer Runda 1/3 i 2/3)
+- **Lokalizacja:** `apps/worker/src/orchestrator.ts:590-595,642-647`, `packages/db/candidates.ts:149-163,214-248`
+- **Opis problemu:** W trybie diagnostycznym `--source-id <UUID>` orchestrator pobiera najpierw limitowaną paczkę kandydatów (`fetchNewCandidates(pool, TRIAGE_MAX_PER_RUN)` i `fetchTopScoredCandidates(pool, queueLimit)`) ze wszystkich źródeł, a dopiero później filtruje wynik w JS po `c.source_id === deps.sourceId`.
+- **Dlaczego to ryzyko (wpływ):** Przy 30–50 źródłach i dużej kolejce (`> TRIAGE_MAX_PER_RUN` rekordów `new` albo `> 20` wyżej ocenionych rekordów `scored` z innych źródeł) diagnostyczny run `--source-id <UUID>` może zwrócić 0 kandydatów w triage lub Etapie 2, mimo że wskazane źródło ma ocenionych kandydatów w DB.
+- **Proponowana naprawa:** Dodać opcjonalny parametr `sourceId?: string` z predykatem SQL (`($N::uuid IS NULL OR c.source_id = $N::uuid)`) w `fetchNewCandidates` i `fetchTopScoredCandidates` w `packages/db/candidates.ts` oraz przekazywać `deps.sourceId` z `apps/worker/src/orchestrator.ts`.
+- **Jak zweryfikować po naprawie:** Dodać test PG w `packages/db/schema.pg.test.ts` (2 źródła, `limit=1`, wyższy `score` drugiego źródła + filtr `sourceId` zwraca kandydata pierwszego źródła) oraz test unit w `apps/worker/src/orchestrator.test.ts` weryfikujący przekazanie `sourceId` do obu zapytań.

@@ -83,6 +83,57 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...BASE, DECISION_PROVIDER: "openai" } as NodeJS.ProcessEnv)).toThrow();
   });
 
+  it("ustawia domyślne parametry etapu 1 (F4)", () => {
+    const config = loadConfig(BASE as NodeJS.ProcessEnv);
+
+    expect(config.MAX_PUBLISHED_PER_DAY).toBe(3);
+    expect(config.SOURCE_AUTO_PAUSE_AFTER).toBe(5);
+    expect(config.SCRAPINGANT_CONCURRENCY).toBe(1);
+    expect(config.TRIAGE_BATCH_SIZE).toBe(25);
+    expect(config.TRIAGE_MAX_PER_RUN).toBe(150);
+    expect(config.TRIAGE_MIN_SCORE).toBe(4);
+  });
+
+  it("puste stringi nowych zmiennych etapu 1 wracają do domyślnych (nie 0!)", () => {
+    const config = loadConfig({
+      ...BASE,
+      MAX_PUBLISHED_PER_DAY: "",
+      SOURCE_AUTO_PAUSE_AFTER: "",
+      SCRAPINGANT_CONCURRENCY: "",
+      TRIAGE_BATCH_SIZE: "",
+      TRIAGE_MAX_PER_RUN: "",
+      TRIAGE_MIN_SCORE: "",
+    } as NodeJS.ProcessEnv);
+
+    expect(config.MAX_PUBLISHED_PER_DAY).toBe(3);
+    expect(config.SOURCE_AUTO_PAUSE_AFTER).toBe(5);
+    expect(config.SCRAPINGANT_CONCURRENCY).toBe(1);
+    expect(config.TRIAGE_BATCH_SIZE).toBe(25);
+    expect(config.TRIAGE_MAX_PER_RUN).toBe(150);
+    expect(config.TRIAGE_MIN_SCORE).toBe(4);
+  });
+
+  it("SOURCE_AUTO_PAUSE_AFTER=0 wyłącza auto-pauzę (dozwolone)", () => {
+    expect(loadConfig({ ...BASE, SOURCE_AUTO_PAUSE_AFTER: "0" } as NodeJS.ProcessEnv).SOURCE_AUTO_PAUSE_AFTER).toBe(0);
+    expect(loadConfig({ ...BASE, SOURCE_AUTO_PAUSE_AFTER: "50" } as NodeJS.ProcessEnv).SOURCE_AUTO_PAUSE_AFTER).toBe(50);
+    expect(() => loadConfig({ ...BASE, SOURCE_AUTO_PAUSE_AFTER: "51" } as NodeJS.ProcessEnv)).toThrow();
+    expect(() => loadConfig({ ...BASE, SOURCE_AUTO_PAUSE_AFTER: "-1" } as NodeJS.ProcessEnv)).toThrow();
+  });
+
+  it("waliduje granice nowych zmiennych etapu 1", () => {
+    expect(loadConfig({ ...BASE, MAX_PUBLISHED_PER_DAY: "10" } as NodeJS.ProcessEnv).MAX_PUBLISHED_PER_DAY).toBe(10);
+    expect(() => loadConfig({ ...BASE, MAX_PUBLISHED_PER_DAY: "11" } as NodeJS.ProcessEnv)).toThrow();
+    expect(() => loadConfig({ ...BASE, MAX_PUBLISHED_PER_DAY: "0" } as NodeJS.ProcessEnv)).toThrow();
+    expect(loadConfig({ ...BASE, SCRAPINGANT_CONCURRENCY: "2" } as NodeJS.ProcessEnv).SCRAPINGANT_CONCURRENCY).toBe(2);
+    expect(() => loadConfig({ ...BASE, SCRAPINGANT_CONCURRENCY: "3" } as NodeJS.ProcessEnv)).toThrow();
+    expect(loadConfig({ ...BASE, TRIAGE_BATCH_SIZE: "50" } as NodeJS.ProcessEnv).TRIAGE_BATCH_SIZE).toBe(50);
+    expect(() => loadConfig({ ...BASE, TRIAGE_BATCH_SIZE: "4" } as NodeJS.ProcessEnv)).toThrow();
+    expect(() => loadConfig({ ...BASE, TRIAGE_MAX_PER_RUN: "9" } as NodeJS.ProcessEnv)).toThrow();
+    expect(loadConfig({ ...BASE, TRIAGE_MAX_PER_RUN: "500" } as NodeJS.ProcessEnv).TRIAGE_MAX_PER_RUN).toBe(500);
+    expect(() => loadConfig({ ...BASE, TRIAGE_MIN_SCORE: "0" } as NodeJS.ProcessEnv)).toThrow();
+    expect(() => loadConfig({ ...BASE, TRIAGE_MIN_SCORE: "11" } as NodeJS.ProcessEnv)).toThrow();
+  });
+
   it("DEEPSEEK_API_KEY jest opcjonalny (błąd dopiero przy wywołaniu API)", () => {
     expect(loadConfig(BASE as NodeJS.ProcessEnv).DEEPSEEK_API_KEY).toBeUndefined();
   });

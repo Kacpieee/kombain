@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { AppConfig } from "./config.js";
-import type { SourceForIngestion, RawArticleCandidate } from "./services/ingestion.js";
-import { runOnce } from "./orchestrator.js";
-import type { ArticleOutcome } from "./pipeline.js";
+import type { IngestionDeps, SourceForIngestion, RawArticleCandidate } from "./services/ingestion.js";
+import { isSourceDue, runOnce as runOnceRaw } from "./orchestrator.js";
+import type { OrchestratorDeps } from "./orchestrator.js";
+import type { CandidateScoreInput, CandidateStatus, ScoredCandidateRow } from "@kombain/db";
+import type { TriageCandidateInput } from "./services/triage.js";
+import type { ArticleOutcome, PipelineOverrides } from "./pipeline.js";
 
 const POOL = {} as Pool;
 const CONFIG: AppConfig = {
@@ -28,12 +31,190 @@ const CONFIG: AppConfig = {
   MAX_PROCESSED_PER_RUN: 10,
   FETCH_CONCURRENCY: 5,
   RUN_TIMEOUT_MS: 1_500_000,
+  MAX_PUBLISHED_PER_DAY: 3,
+  SOURCE_AUTO_PAUSE_AFTER: 5,
+  SCRAPINGANT_CONCURRENCY: 1,
+  TRIAGE_BATCH_SIZE: 25,
+  TRIAGE_MAX_PER_RUN: 150,
+  TRIAGE_MIN_SCORE: 4,
   R2_ENDPOINT: undefined,
   R2_BUCKET: "articles",
   R2_ACCESS_KEY_ID: undefined,
   R2_SECRET_ACCESS_KEY: undefined,
   R2_PUBLIC_BASE_URL: "https://media.kombain.pl",
 };
+
+
+type Dep<T extends keyof OrchestratorDeps> = NonNullable<OrchestratorDeps[T]>;
+
+interface FakeCandidateRow extends ScoredCandidateRow {
+  order: number;
+}
+
+/**
+ * In-memory magazyn kandydatów: odwzorowuje kontrakt `packages/db/candidates.ts`
+ * (upsert → triage → TOP klastrów) bez bazy i bez sieci.
+ */
+function fakeStore(options: { publishedLast24h?: number; triageScore?: number } = {}) {
+  const rows: FakeCandidateRow[] = [];
+  const byUrl = new Map<string, FakeCandidateRow>();
+  let seq = 0;
+
+  const upsertCandidates: Dep<"upsertCandidates"> = async (_db, items) => {
+    let inserted = 0;
+    for (const item of items) {
+      if (!item?.sourceUrl || byUrl.has(item.sourceUrl)) continue;
+      seq += 1;
+      const stamp = new Date();
+      const row: FakeCandidateRow = {
+        id: `cand-${seq}`,
+        source_id: item.sourceId ?? null,
+        source_url: item.sourceUrl,
+        original_title: item.originalTitle,
+        snippet: item.snippet ?? null,
+        pub_date: item.pubDate ? new Date(item.pubDate) : null,
+        status: "new",
+        score: null,
+        score_reason: null,
+        category: null,
+        cluster_key: null,
+        created_at: stamp,
+        updated_at: stamp,
+        source_priority: 5,
+        order: seq,
+      };
+      rows.push(row);
+      byUrl.set(row.source_url, row);
+      inserted += 1;
+    }
+    return inserted;
+  };
+
+  const strip = ({ order: _order, ...row }: FakeCandidateRow): ScoredCandidateRow => row;
+
+  const fetchNewCandidates: Dep<"fetchNewCandidates"> = async (_db, limit = 100) =>
+    rows
+      .filter((row) => row.status === "new")
+      .slice(0, limit)
+      .map(strip);
+
+  const saveCandidateScores: Dep<"saveCandidateScores"> = async (_db, scores) => {
+    let updated = 0;
+    for (const score of scores) {
+      const row = rows.find((entry) => entry.id === score.id);
+      if (!row || (row.status !== "new" && row.status !== "scored")) continue;
+      row.score = score.score ?? null;
+      row.score_reason = score.scoreReason ?? null;
+      row.category = score.category ?? null;
+      row.cluster_key = score.clusterKey ?? null;
+      row.status = score.status === "skipped" ? "skipped" : "scored";
+      updated += 1;
+    }
+    return updated;
+  };
+
+  const fetchTopScoredCandidates: Dep<"fetchTopScoredCandidates"> = async (_db, limit = 10) => {
+    const clusters = new Set<string>();
+    const ranked = rows
+      .filter((row) => row.status === "scored")
+      .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.order - b.order);
+    const out: ScoredCandidateRow[] = [];
+    for (const row of ranked) {
+      const key = row.cluster_key ?? row.id;
+      if (clusters.has(key)) continue;
+      clusters.add(key);
+      out.push(strip(row));
+    }
+    return out.slice(0, limit);
+  };
+
+  const updateCandidateStatus: Dep<"updateCandidateStatus"> = async (_db, selector, status) => {
+    const targets =
+      "ids" in selector
+        ? rows.filter((row) => selector.ids.includes(row.id))
+        : rows.filter((row) => selector.urls.includes(row.source_url));
+    for (const row of targets) row.status = status as CandidateStatus;
+    return targets.length;
+  };
+
+  const seed = (input: {
+    sourceId: string | null;
+    sourceUrl: string;
+    status: CandidateStatus;
+    score?: number;
+    originalTitle?: string;
+  }): FakeCandidateRow => {
+    seq += 1;
+    const stamp = new Date();
+    const row: FakeCandidateRow = {
+      id: `cand-${seq}`,
+      source_id: input.sourceId,
+      source_url: input.sourceUrl,
+      original_title: input.originalTitle ?? `T ${input.sourceUrl}`,
+      snippet: null,
+      pub_date: null,
+      status: input.status,
+      score: input.score ?? null,
+      score_reason: "seed",
+      category: null,
+      cluster_key: null,
+      created_at: stamp,
+      updated_at: stamp,
+      source_priority: 5,
+      order: seq,
+    };
+    rows.push(row);
+    byUrl.set(row.source_url, row);
+    return row;
+  };
+
+  return {
+    rows,
+    seed,
+    publishedLast24h: options.publishedLast24h ?? 0,
+    triageScore: options.triageScore ?? 7,
+    deps: {
+      upsertCandidates,
+      fetchNewCandidates,
+      saveCandidateScores,
+      fetchTopScoredCandidates,
+      updateCandidateStatus,
+    },
+  };
+}
+
+/** Domyślna infrastruktura testowa: zero DB, zero LLM, zero sieci. */
+function defaultInfra(store = fakeStore()): OrchestratorDeps {
+  return {
+    ...store.deps,
+    countPublishedLast24h: async () => store.publishedLast24h,
+    batchCheckKnownUrls: async () => new Set<string>(),
+    markSourceChecked: async () => {},
+    recordSourceError: async () => ({ consecutive_errors: 1, is_active: true }),
+    resetStaleProcessingCandidates: async () => 0,
+    expireStaleCandidates: async () => 0,
+    pruneTerminalCandidates: async () => 0,
+    triage: async (items: TriageCandidateInput[]) => ({
+      scores: items.map<CandidateScoreInput>((item) => ({
+        id: item.id,
+        score: store.triageScore,
+        scoreReason: "fake",
+        category: null,
+        clusterKey: null,
+        status: "scored",
+      })),
+      scoredCount: items.length,
+      skippedCount: 0,
+      missingCount: 0,
+      clusters: [],
+      errors: [],
+    }),
+  };
+}
+
+/** Każde wywołanie dostaje świeży magazyn — stare testy zachowują semantykę „jednego runu”. */
+const runOnce: typeof runOnceRaw = (pool, config, deps = {}) =>
+  runOnceRaw(pool, config, { ...defaultInfra(), ...deps });
 
 const SOURCES: SourceForIngestion[] = [
   { id: "s1", name: "A", url: "https://a.example/feed", type: "rss", link_selector: null },
@@ -178,7 +359,10 @@ describe("runOnce", () => {
       log: () => {},
     });
 
-    expect(ingest).toHaveBeenCalledWith(expect.objectContaining({ id: "s1" }), { maxLinks: 5 });
+    expect(ingest).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "s1" }),
+      expect.objectContaining({ maxLinks: 5, scrapingAntConcurrency: 1 })
+    );
   });
 
   it("loguje ciche porzucenia (JSONL) z powodem", async () => {
@@ -1029,5 +1213,639 @@ describe("runOnce — lazy cache historii 30d", () => {
     expect(fetchHistory).toHaveBeenCalledTimes(2);
     expect(errors.join(" ")).toContain("permission denied");
     expect(report.draft).toBe(1);
+  });
+});
+
+function failureRow(attempts: number) {
+  return {
+    source_url: "https://x/1",
+    attempts,
+    last_stage: "gate",
+    last_error: "429",
+    first_seen_at: new Date(),
+    last_seen_at: new Date(),
+  };
+}
+
+function ingestUrls(urls: string[]) {
+  return vi.fn(async (_source: SourceForIngestion, _deps?: IngestionDeps) => ({
+    sourceId: "s1",
+    type: "rss" as const,
+    candidates: urls.map((url) => candidate("s1", url)),
+    error: null,
+  }));
+}
+
+describe("runOnce — Etap 1 (F4-T3): brak głodzenia kolejki", () => {
+  it("Etap 1 działa mimo wyczerpanego dziennego capu, Etap 2 ma zero wywołań", async () => {
+    const store = fakeStore({ publishedLast24h: 3 });
+    const ingest = ingestUrls(["https://x/1", "https://x/2"]);
+    const process = vi.fn(async () => published());
+    const events: Array<Record<string, unknown>> = [];
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      loadSources: async () => [SOURCES[0]!],
+      ingest,
+      process,
+      log: (event) => events.push(event),
+    });
+
+    expect(ingest).toHaveBeenCalledTimes(1);
+    expect(report.candidates_upserted).toBe(2);
+    expect(report.candidates_triaged).toBe(2);
+    expect(process).not.toHaveBeenCalled();
+    expect(report.daily_cap_reached).toBe(true);
+    expect(report.published_last_24h).toBe(3);
+    expect(events.some((event) => event.event === "daily_cap_reached")).toBe(true);
+  });
+
+  it("efektywny budżet = min(MAX_PUBLISHED_PER_RUN, MAX_PUBLISHED_PER_DAY - last24h)", async () => {
+    const store = fakeStore({ publishedLast24h: 2 });
+    const process = vi.fn(async () => published());
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1", "https://x/2", "https://x/3"]),
+      process,
+      log: () => {},
+    });
+
+    // per_day 3 - 2 = 1 < per_run 2
+    expect(process).toHaveBeenCalledTimes(1);
+    expect(report.published).toBe(1);
+    expect(report.daily_cap_reached).toBe(false);
+  });
+
+  it("błąd countPublishedLast24h → fail-safe: brak publikacji i błąd w raporcie", async () => {
+    const process = vi.fn(async () => published());
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      countPublishedLast24h: async () => {
+        throw new Error("permission denied for table articles");
+      },
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process,
+      log: () => {},
+    });
+
+    expect(process).not.toHaveBeenCalled();
+    expect(report.errors.join(" ")).toContain("permission denied");
+    expect(report.candidates_upserted).toBe(1);
+  });
+
+  it("url_duplicate nie pali slotu processed — kolejny kandydat jest przetwarzany", async () => {
+    let call = 0;
+    const process = vi.fn(async (): Promise<ArticleOutcome> => {
+      call += 1;
+      return call === 1 ? { status: "dropped", reason: "url_duplicate" } : published();
+    });
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1", "https://x/2"]),
+      process,
+      log: () => {},
+    });
+
+    expect(report.processed).toBe(1);
+    expect(report.published).toBe(1);
+    expect(report.dropped_silent).toBe(1);
+  });
+
+  it("znany URL z articles nie trafia do kolejki (dropped url_duplicate przed Etapem 2)", async () => {
+    const store = fakeStore();
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      batchCheckKnownUrls: async () => new Set(["https://x/1"]),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1", "https://x/2"]),
+      process: vi.fn(async () => published()),
+      log: () => {},
+    });
+
+    expect(report.links).toBe(1);
+    expect(report.dropped_silent).toBe(1);
+    expect(report.candidates_upserted).toBe(1);
+  });
+
+  it("błąd batchCheckKnownUrls nie wyłącza Etapu 1 (fail-open)", async () => {
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      batchCheckKnownUrls: async () => {
+        throw new Error("permission denied for table articles");
+      },
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process: vi.fn(async () => published()),
+      log: () => {},
+    });
+
+    expect(report.candidates_upserted).toBe(1);
+    expect(report.published).toBe(1);
+    expect(report.errors).toEqual([]);
+  });
+
+  it("błędy triage lądują w raporcie, a kandydaci zostają w kolejce", async () => {
+    const store = fakeStore();
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      triage: async () => ({
+        scores: [],
+        scoredCount: 0,
+        skippedCount: 0,
+        missingCount: 2,
+        clusters: [],
+        errors: ["Walidacja odpowiedzi triage: items: Required"],
+      }),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1", "https://x/2"]),
+      process: vi.fn(async () => published()),
+      log: () => {},
+    });
+
+    expect(report.errors.some((error) => error.startsWith("triage: "))).toBe(true);
+    expect(report.candidates_upserted).toBe(2);
+    expect(report.candidates_triaged).toBe(0);
+  });
+
+  it("triagedCount i skippedCount trafiają do raportu", async () => {
+    const store = fakeStore();
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      triage: async (items) => ({
+        scores: items.map((item, index) => ({
+          id: item.id,
+          score: index === 0 ? 8 : 2,
+          status: index === 0 ? ("scored" as const) : ("skipped" as const),
+        })),
+        scoredCount: 1,
+        skippedCount: items.length - 1,
+        missingCount: 0,
+        clusters: [],
+        errors: [],
+      }),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1", "https://x/2"]),
+      process: vi.fn(async () => published()),
+      log: () => {},
+    });
+
+    expect(report.candidates_triaged).toBe(2);
+    expect(report.candidates_skipped_triage).toBe(1);
+    expect(store.rows.filter((row) => row.status === "skipped")).toHaveLength(1);
+  });
+});
+
+describe("runOnce — maszyna stanów kandydatów (F4-T3)", () => {
+  const cases: Array<{ name: string; outcome: () => ArticleOutcome; status: CandidateStatus }> = [
+    { name: "published → done", outcome: published, status: "done" },
+    { name: "draft → done (Wariant A)", outcome: draft, status: "done" },
+    {
+      name: "rejected → rejected (nie blokuje klastra)",
+      outcome: () => ({ status: "rejected", articleId: "r", via: "direct" }),
+      status: "rejected",
+    },
+    {
+      name: "dropped semantic_duplicate → done",
+      outcome: () => ({ status: "dropped", reason: "semantic_duplicate" }),
+      status: "done",
+    },
+    {
+      name: "dropped url_duplicate → skipped",
+      outcome: () => ({ status: "dropped", reason: "url_duplicate" }),
+      status: "skipped",
+    },
+  ];
+
+  for (const testCase of cases) {
+    it(testCase.name, async () => {
+      const store = fakeStore();
+      await runOnce(POOL, CONFIG, {
+        ...defaultInfra(store),
+        loadSources: async () => [SOURCES[0]!],
+        ingest: ingestUrls(["https://x/1"]),
+        process: vi.fn(async () => testCase.outcome()),
+        log: () => {},
+      });
+
+      expect(store.rows[0]?.status).toBe(testCase.status);
+    });
+  }
+
+  it("error 1. próba → scored (temat nie ginie)", async () => {
+    const store = fakeStore();
+    let attempts = 0;
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process: vi.fn(async (): Promise<ArticleOutcome> => ({ status: "error", stage: "gate", error: "429" })),
+      getFailure: async () => (attempts > 0 ? failureRow(attempts) : null),
+      recordFailure: async () => {
+        attempts += 1;
+      },
+      log: () => {},
+    });
+
+    expect(attempts).toBe(1);
+    expect(store.rows[0]?.status).toBe("scored");
+  });
+
+  it("error 3. próba → skipped (backoff bez blokowania kolejki na 7 dni)", async () => {
+    const store = fakeStore();
+    let attempts = 2;
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process: vi.fn(async (): Promise<ArticleOutcome> => ({ status: "error", stage: "gate", error: "429" })),
+      getFailure: async () => (attempts >= 3 ? failureRow(attempts) : null),
+      recordFailure: async () => {
+        attempts += 1;
+      },
+      log: () => {},
+    });
+
+    expect(attempts).toBe(3);
+    expect(store.rows[0]?.status).toBe("skipped");
+  });
+
+  it("backoff przed pipeline oznacza kandydata jako skipped", async () => {
+    const store = fakeStore();
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/backoff"]),
+      process: vi.fn(async () => published()),
+      getFailure: async () => failureRow(3),
+      log: () => {},
+    });
+
+    expect(report.dropped_silent).toBe(1);
+    expect(store.rows[0]?.status).toBe("skipped");
+  });
+
+  it("błąd updateCandidateStatus nie przerywa runu", async () => {
+    const store = fakeStore();
+    const events: Array<Record<string, unknown>> = [];
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      updateCandidateStatus: async () => {
+        throw new Error("permission denied for table candidates");
+      },
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process: vi.fn(async () => published()),
+      log: (event) => events.push(event),
+    });
+
+    expect(report.published).toBe(1);
+    expect(events.some((event) => event.event === "candidate_status_error")).toBe(true);
+  });
+});
+
+describe("isSourceDue — interwał źródeł (F4-T3)", () => {
+  const nowDate = new Date("2026-05-01T12:00:00.000Z");
+  const minutesAgo = (minutes: number) => new Date(nowDate.getTime() - minutes * 60_000);
+
+  it("brak last_checked_at lub brak/zerowy interwał → zawsze due", () => {
+    expect(isSourceDue({ last_checked_at: null, fetch_interval_minutes: 60 }, nowDate)).toBe(true);
+    expect(isSourceDue({ last_checked_at: minutesAgo(1), fetch_interval_minutes: 0 }, nowDate)).toBe(true);
+    expect(isSourceDue({ last_checked_at: minutesAgo(1) }, nowDate)).toBe(true);
+    expect(isSourceDue({ last_checked_at: "nie-data", fetch_interval_minutes: 60 }, nowDate)).toBe(true);
+  });
+
+  it("grace 5 min: 54 min temu → nie sprawdzaj, 56 min temu → sprawdź", () => {
+    expect(isSourceDue({ last_checked_at: minutesAgo(54), fetch_interval_minutes: 60 }, nowDate)).toBe(false);
+    expect(isSourceDue({ last_checked_at: minutesAgo(56), fetch_interval_minutes: 60 }, nowDate)).toBe(true);
+    expect(isSourceDue({ last_checked_at: minutesAgo(55), fetch_interval_minutes: 60 }, nowDate)).toBe(true);
+  });
+
+  it("akceptuje datę jako string ISO", () => {
+    expect(isSourceDue({ last_checked_at: minutesAgo(30).toISOString(), fetch_interval_minutes: 60 }, nowDate)).toBe(false);
+  });
+});
+
+describe("runOnce — filtr interwału i zdrowie źródeł (F4-T3)", () => {
+  const notDue = { ...SOURCES[0]!, last_checked_at: new Date(), fetch_interval_minutes: 120 };
+  const due = { ...SOURCES[1]!, last_checked_at: new Date(Date.now() - 5 * 60 * 60_000), fetch_interval_minutes: 60 };
+
+  it("pomija źródła poza interwałem i liczy je w raporcie", async () => {
+    const ingest = vi.fn(async (_source: SourceForIngestion) => ({
+      sourceId: "s2",
+      type: "rss" as const,
+      candidates: [],
+      error: null,
+    }));
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [notDue, due],
+      ingest,
+      process: vi.fn(async () => published()),
+      log: () => {},
+    });
+
+    expect(ingest).toHaveBeenCalledTimes(1);
+    expect(ingest.mock.calls[0]?.[0]).toMatchObject({ id: "s2" });
+    expect(report.sources).toBe(1);
+    expect(report.sources_skipped_interval).toBe(1);
+  });
+
+  it("--source-id pomija filtr interwału i sprawdza wskazane źródło", async () => {
+    const ingest = vi.fn(async () => ({ sourceId: "s1", type: "rss" as const, candidates: [], error: null }));
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [notDue, due],
+      ingest,
+      process: vi.fn(async () => published()),
+      sourceId: "s1",
+      log: () => {},
+    });
+
+    expect(ingest).toHaveBeenCalledTimes(1);
+    expect(report.sources_skipped_interval).toBe(0);
+  });
+
+  it("--source-id filtruje triage i kolejkę Etapu 2 po source_id", async () => {
+    const store = fakeStore();
+    // s2 ma już ocenionego kandydata z WYŻSZYM score — musiałby wygrać Etap 2, gdyby filtr nie działał.
+    const s2Scored = store.seed({ sourceId: "s2", sourceUrl: "https://x/seed-s2-scored", status: "scored", score: 10 });
+    const s2New = store.seed({ sourceId: "s2", sourceUrl: "https://x/seed-s2-new", status: "new" });
+    const saveCandidateScores = vi.fn(store.deps.saveCandidateScores);
+    const process = vi.fn(async (_pool: Pool, _candidate: RawArticleCandidate) => published());
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      saveCandidateScores,
+      loadSources: async () => [SOURCES[0]!, SOURCES[1]!],
+      ingest: vi.fn(async (source: SourceForIngestion) => ({
+        sourceId: source.id,
+        type: "rss" as const,
+        candidates: [candidate(source.id, `https://x/${source.id}`)],
+        error: null,
+      })),
+      process,
+      sourceId: "s1",
+      log: () => {},
+    });
+
+    const s1Row = store.rows.find((row) => row.source_url === "https://x/s1")!;
+    const triagedIds = saveCandidateScores.mock.calls.flatMap(([, scores]) => scores.map((score) => score.id));
+    expect(triagedIds).toContain(s1Row.id);
+    expect(triagedIds).not.toContain(s2New.id);
+
+    expect(process).toHaveBeenCalledTimes(1);
+    expect(process.mock.calls[0]?.[1]).toMatchObject({ sourceId: "s1" });
+    expect(report.published).toBe(1);
+    expect(s2Scored.status).toBe("scored");
+  });
+
+  it("sukces → markSourceChecked, błąd → recordSourceError bez autoPauseAfter (SOURCE_AUTO_PAUSE_AFTER=0)", async () => {
+    const markSourceChecked = vi.fn(async () => {});
+    const recordSourceError = vi.fn(async () => ({ consecutive_errors: 5, is_active: false }));
+
+    const report = await runOnce(POOL, { ...CONFIG, SOURCE_AUTO_PAUSE_AFTER: 0 }, {
+      ...defaultInfra(),
+      loadSources: async () => SOURCES,
+      ingest: vi.fn(async (source: SourceForIngestion) =>
+        source.id === "s1"
+          ? { sourceId: "s1", type: "rss" as const, candidates: [], error: "ECONNRESET" }
+          : { sourceId: "s2", type: "rss" as const, candidates: [], error: null }
+      ),
+      process: vi.fn(async () => published()),
+      markSourceChecked,
+      recordSourceError,
+      log: () => {},
+    });
+
+    expect(recordSourceError).toHaveBeenCalledWith(POOL, "s1", "ECONNRESET", {});
+    expect(markSourceChecked).toHaveBeenCalledWith(POOL, "s2");
+    expect(report.sources_paused).toBe(1);
+  });
+
+  it("SOURCE_AUTO_PAUSE_AFTER > 0 przekazuje próg do recordSourceError", async () => {
+    const recordSourceError = vi.fn(async () => ({ consecutive_errors: 1, is_active: true }));
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: vi.fn(async () => ({ sourceId: "s1", type: "rss" as const, candidates: [], error: "HTTP 500" })),
+      process: vi.fn(async () => published()),
+      recordSourceError,
+      log: () => {},
+    });
+
+    expect(recordSourceError).toHaveBeenCalledWith(POOL, "s1", "HTTP 500", { autoPauseAfter: 5 });
+  });
+
+  it("fallback źródła (via=scrapingant) podbija fallback_used", async () => {
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: vi.fn(async () => ({
+        sourceId: "s1",
+        type: "scraper" as const,
+        candidates: [candidate("s1", "https://x/1")],
+        error: null,
+        via: "scrapingant",
+      })),
+      process: vi.fn(async () => published()),
+      log: () => {},
+    });
+
+    expect(report.fallback_used).toBe(1);
+  });
+});
+
+describe("runOnce — wspólny łańcuch htmlProviders (F4-T3)", () => {
+  const ENV_KEY = "SCRAPINGANT_API_KEY";
+
+  it("brak klucza w config → do Etapu 2 trafia jawne htmlProviders: []", async () => {
+    const previous = process.env[ENV_KEY];
+    process.env[ENV_KEY] = "env-key-nie-do-uzycia";
+    try {
+      const process = vi.fn(async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) =>
+        published()
+      );
+      const ingest = ingestUrls(["https://x/1"]);
+
+      await runOnce(POOL, CONFIG, {
+        ...defaultInfra(),
+        loadSources: async () => [SOURCES[0]!],
+        ingest,
+        process,
+        log: () => {},
+      });
+
+      expect(process.mock.calls[0]?.[2]).toHaveProperty("htmlProviders");
+      expect(process.mock.calls[0]?.[2]?.htmlProviders).toEqual([]);
+      // Etap 1 nie może zbudować providera z process.env — klucz pochodzi wyłącznie z AppConfig.
+      const ingestDeps = ingest.mock.calls[0]?.[1];
+      expect(ingestDeps?.providers).toEqual([]);
+      expect(ingestDeps?.scrapingAntKey).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env[ENV_KEY];
+      else process.env[ENV_KEY] = previous;
+    }
+  });
+
+  it("jawne deps.htmlProviders: [] jest przekazywane bez zmian (także gdy config ma klucz)", async () => {
+    const process = vi.fn(async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) =>
+      published()
+    );
+
+    await runOnce(POOL, { ...CONFIG, SCRAPINGANT_API_KEY: "config-key" }, {
+      ...defaultInfra(),
+      htmlProviders: [],
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process,
+      log: () => {},
+    });
+
+    expect(process.mock.calls[0]?.[2]?.htmlProviders).toEqual([]);
+  });
+
+  it("klucz w config buduje jeden provider ScrapingAnt dla obu etapów", async () => {
+    const process = vi.fn(async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) =>
+      published()
+    );
+    const ingest = ingestUrls(["https://x/1"]);
+
+    await runOnce(POOL, { ...CONFIG, SCRAPINGANT_API_KEY: "config-key", SCRAPINGANT_CONCURRENCY: 2 }, {
+      ...defaultInfra(),
+      loadSources: async () => [SOURCES[0]!],
+      ingest,
+      process,
+      log: () => {},
+    });
+
+    const pipelineProviders = process.mock.calls[0]?.[2]?.htmlProviders ?? [];
+    const ingestProviders = ingest.mock.calls[0]?.[1]?.providers ?? [];
+    for (const list of [pipelineProviders, ingestProviders]) {
+      expect(list).toHaveLength(1);
+      expect(list[0]?.name).toBe("scrapingant");
+    }
+  });
+});
+
+describe("runOnce — soft deadline przy dziennym capie (F4-T3)", () => {
+  it("timeout zapisany w raporcie także gdy publishBudget === 0", async () => {
+    let tick = 0;
+    const base = 1_700_000_000_000;
+    const events: Array<Record<string, unknown>> = [];
+    const process = vi.fn(async () => published());
+
+    const report = await runOnce(POOL, { ...CONFIG, RUN_TIMEOUT_MS: 60_000 }, {
+      ...defaultInfra(fakeStore({ publishedLast24h: 3 })),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process,
+      now: () => new Date(base + tick++ * 120_000),
+      log: (event) => events.push(event),
+    });
+
+    expect(process).not.toHaveBeenCalled();
+    expect(report.daily_cap_reached).toBe(true);
+    expect(report.errors.some((error) => error.startsWith("timeout: soft deadline"))).toBe(true);
+    expect(events.some((event) => event.event === "run_timeout_soft")).toBe(true);
+  });
+});
+
+describe("runOnce — dry-run i --url (F4-T3)", () => {
+  it("--dry-run: zero zapisów do DB, cap dzienny nie blokuje diagnostyki", async () => {
+    const store = fakeStore({ publishedLast24h: 99 });
+    const upsert = vi.fn(store.deps.upsertCandidates);
+    const saveScores = vi.fn(store.deps.saveCandidateScores);
+    const updateStatus = vi.fn(store.deps.updateCandidateStatus);
+    const markSourceChecked = vi.fn(async () => {});
+    const recordSourceError = vi.fn(async () => ({ consecutive_errors: 1, is_active: true }));
+    const process = vi.fn(
+      async (): Promise<ArticleOutcome> => ({ status: "dry_run", wouldBe: "published", via: "direct" })
+    );
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      upsertCandidates: upsert,
+      saveCandidateScores: saveScores,
+      updateCandidateStatus: updateStatus,
+      markSourceChecked,
+      recordSourceError,
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1", "https://x/2"]),
+      process,
+      dryRun: true,
+      log: () => {},
+    });
+
+    expect(upsert).not.toHaveBeenCalled();
+    expect(saveScores).not.toHaveBeenCalled();
+    expect(updateStatus).not.toHaveBeenCalled();
+    expect(markSourceChecked).not.toHaveBeenCalled();
+    expect(recordSourceError).not.toHaveBeenCalled();
+    expect(report.daily_cap_reached).toBe(false);
+    expect(report.dry_run).toBe(2);
+    expect(process).toHaveBeenCalledTimes(2);
+    expect(store.rows).toHaveLength(0);
+  });
+
+  it("--dry-run: max 1 kandydat na klaster w kolejce diagnostycznej", async () => {
+    const process = vi.fn(
+      async (): Promise<ArticleOutcome> => ({ status: "dry_run", wouldBe: "published", via: "direct" })
+    );
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      triage: async (items) => ({
+        scores: items.map((item, index) => ({
+          id: item.id,
+          score: 8 - index,
+          clusterKey: "ten-sam-klaster",
+          status: "scored" as const,
+        })),
+        scoredCount: items.length,
+        skippedCount: 0,
+        missingCount: 0,
+        clusters: ["ten-sam-klaster"],
+        errors: [],
+      }),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1", "https://x/2"]),
+      process,
+      dryRun: true,
+      log: () => {},
+    });
+
+    expect(process).toHaveBeenCalledTimes(1);
+  });
+
+  it("--url pomija Etap 1 i dzienny cap", async () => {
+    const loadSources = vi.fn(async () => SOURCES);
+    const countPublishedLast24h = vi.fn(async () => 99);
+    const process = vi.fn(async () => published());
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources,
+      countPublishedLast24h,
+      url: "https://example.com/jeden",
+      process,
+      log: () => {},
+    });
+
+    expect(loadSources).not.toHaveBeenCalled();
+    expect(countPublishedLast24h).not.toHaveBeenCalled();
+    expect(process).toHaveBeenCalledTimes(1);
+    expect(report.published).toBe(1);
+    expect(report.links).toBe(1);
   });
 });

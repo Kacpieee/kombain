@@ -50,6 +50,56 @@ describe("shouldAlert", () => {
   });
 });
 
+
+describe("shouldAlert — macierz Etapu 1 (F4)", () => {
+  it.each([
+    { sources: 1, source_errors: 1, expected: true, label: "1 źródło / 1 błąd → padły wszystkie" },
+    { sources: 2, source_errors: 1, expected: false, label: "2 źródła / 1 błąd → 50% ale <2 błędy" },
+    { sources: 2, source_errors: 2, expected: true, label: "2/2 → padły wszystkie" },
+    { sources: 5, source_errors: 1, expected: false, label: "5/1 → 20% ale <2 błędy" },
+    { sources: 10, source_errors: 2, expected: true, label: "10/2 → 20% i >=2" },
+    { sources: 20, source_errors: 3, expected: false, label: "20/3 → 15%" },
+    { sources: 20, source_errors: 4, expected: true, label: "20/4 → 20% i >=2" },
+    { sources: 30, source_errors: 4, expected: false, label: "30/4 → 13,3% i <5" },
+    { sources: 30, source_errors: 5, expected: true, label: "30/5 → >=5 błędów" },
+    { sources: 50, source_errors: 5, expected: true, label: "50/5 → >=5 błędów" },
+    { sources: 10, source_errors: 0, sources_paused: 1, expected: true, label: "10/0 + auto-pauza" },
+  ])("$label → alert=$expected", ({ sources, source_errors, sources_paused, expected }) => {
+    expect(shouldAlert({ ...REPORT, sources, source_errors, sources_paused: sources_paused ?? 0 })).toBe(expected);
+  });
+});
+
+describe("formatRunSummary — nowe liczniki", () => {
+  it("dopisuje pominięte interwałem i auto-pauzy przy źródłach", () => {
+    const text = formatRunSummary({ ...REPORT, sources_skipped_interval: 7, sources_paused: 2 }, 1000);
+    expect(text).toContain("interwał: 7");
+    expect(text).toContain("auto-pauza: 2");
+  });
+
+  it("nie zaśmieca linii źródeł, gdy liczniki są zerowe", () => {
+    const text = formatRunSummary({ ...REPORT, sources_skipped_interval: 0, sources_paused: 0 }, 1000);
+    expect(text).not.toContain("interwał");
+    expect(text).not.toContain("auto-pauza");
+  });
+
+  it("dodaje linię kandydatów tylko przy niezerowych licznikach", () => {
+    expect(formatRunSummary({ ...REPORT, candidates_upserted: 12, candidates_triaged: 30 }, 1000)).toContain(
+      "kandydaci: nowe 12 | ocenione 30"
+    );
+    expect(formatRunSummary(REPORT, 1000)).not.toContain("kandydaci:");
+  });
+
+  it("adnotuje osiągnięty dzienny cap", () => {
+    const text = formatRunSummary({ ...REPORT, daily_cap_reached: true, published_last_24h: 3 }, 1000);
+    expect(text).toContain("dzienny cap publikacji osiągnięty (24h: 3)");
+  });
+
+  it("stary raport (bez nowych pól) formatuje się bez zmian", () => {
+    const text = formatRunSummary(REPORT, 1000);
+    expect(text).toContain("fallback scrape: 2 | fallback obraz: 1");
+  });
+});
+
 describe("notify (Telegram)", () => {
   it("bez tokenu/chat_id = no-op (bez sieci)", async () => {
     const send = vi.fn(async () => {});

@@ -1,13 +1,23 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createPool } from "@kombain/db";
-import { CATEGORIES, buildEditorPrompt, buildGatekeeperPrompt, buildR1Prompt, buildR2Prompt, buildR3Prompt } from "./prompts.js";
+import {
+  CATEGORIES,
+  buildEditorPrompt,
+  buildGatekeeperPrompt,
+  buildR1Prompt,
+  buildR2Prompt,
+  buildR3Prompt,
+  buildTriagePrompt,
+} from "./prompts.js";
 import type { Category, EditorOut } from "./prompts.js";
 import { loadConfig } from "./config.js";
 import { runOnce } from "./orchestrator.js";
 import { notify, notifyDepsFromConfig, pingHealthcheck } from "./services/notify.js";
 
-type PreviewKind = "gate" | "editor" | "r1" | "r2" | "r3";
+type PreviewKind = "gate" | "editor" | "r1" | "r2" | "r3" | "triage";
+
+const PREVIEW_KINDS: PreviewKind[] = ["gate", "editor", "r1", "r2", "r3", "triage"];
 
 export type CliArgs =
   | {
@@ -69,7 +79,7 @@ export function parseArgs(argv: string[]): CliArgs {
       const flag = rest[i]!;
       if (flag === "--kind") {
         const raw = value(rest[++i], "--kind");
-        if (!["gate", "editor", "r1", "r2", "r3"].includes(raw)) throw new CliUsageError(`Nieznany --kind: ${raw}`);
+        if (!PREVIEW_KINDS.includes(raw as PreviewKind)) throw new CliUsageError(`Nieznany --kind: ${raw}`);
         kind = raw as PreviewKind;
       } else if (flag === "--category") {
         const raw = value(rest[++i], "--category");
@@ -115,6 +125,21 @@ export function renderPreview(args: Extract<CliArgs, { command: "preview-prompt"
       return buildR2Prompt(sampleArticle, text);
     case "r3":
       return buildR3Prompt([{ text: "Firma X ma 40% rynku.", type: "external", evidence: "" }]);
+    case "triage":
+      return buildTriagePrompt(
+        [
+          {
+            index: 0,
+            title: args.title,
+            snippet: text.slice(0, 300),
+            sourcePriority: 8,
+            language: "en",
+            pubDate: "2026-04-01T10:00:00.000Z",
+          },
+          { index: 1, title: "Raport cen płodów rolnych", snippet: null, sourcePriority: 3, language: "pl", pubDate: null },
+        ],
+        ["john-deere-autonomous-9rx"]
+      );
   }
 }
 
@@ -157,6 +182,12 @@ export function maskEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     MAX_PUBLISHED_PER_RUN: env.MAX_PUBLISHED_PER_RUN ?? "2",
     MAX_LINKS_PER_SOURCE: env.MAX_LINKS_PER_SOURCE ?? "15",
     FETCH_CONCURRENCY: env.FETCH_CONCURRENCY ?? "5",
+    MAX_PUBLISHED_PER_DAY: env.MAX_PUBLISHED_PER_DAY ?? "3",
+    SOURCE_AUTO_PAUSE_AFTER: env.SOURCE_AUTO_PAUSE_AFTER ?? "5",
+    SCRAPINGANT_CONCURRENCY: env.SCRAPINGANT_CONCURRENCY ?? "1",
+    TRIAGE_BATCH_SIZE: env.TRIAGE_BATCH_SIZE ?? "25",
+    TRIAGE_MAX_PER_RUN: env.TRIAGE_MAX_PER_RUN ?? "150",
+    TRIAGE_MIN_SCORE: env.TRIAGE_MIN_SCORE ?? "4",
   };
 }
 
@@ -204,7 +235,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       [
         "Użycie:",
         "  run [--dry-run] [--limit 1..2] [--max-links 1..15] [--source-id UUID] [--url URL] [--json]",
-        "  preview-prompt --kind gate|editor|r1|r2|r3 [--category ...] [--title ...] [--text-file PATH]",
+        "  preview-prompt --kind gate|editor|r1|r2|r3|triage [--category ...] [--title ...] [--text-file PATH]",
         "  check-env [--json]",
       ].join("\n")
     );

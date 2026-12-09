@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { createScrapingAntProvider } from "./html-fetcher.js";
 import {
   MIN_TEXT_LENGTH,
   REJECTION_REASON_SHORT,
@@ -165,6 +166,88 @@ describe("scrapeArticle — smart fetch", () => {
 
     expect(result.status).toBe("error");
     if (result.status === "error") expect(result.error).toContain("ECONNRESET");
+  });
+});
+
+describe("scrapeArticle — łańcuch providerów", () => {
+  it("providers[] nadpisuje klucz env i przechodzi do kolejnego ogniwa", async () => {
+    const result = await scrapeArticle("https://example.com/a", {
+      providers: [
+        { name: "scrapingant", isAvailable: () => true, fetch: async () => ({ status: 502, html: "Bad gateway" }) },
+        { name: "darmowy-dostawca", isAvailable: () => true, fetch: async () => ok(articleHtml()) },
+      ],
+      fetchDirect: async () => ({ status: 403, html: "Forbidden" }),
+    });
+
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") expect(result.article.fetchedVia).toBe("darmowy-dostawca");
+  });
+
+  it("jawne providers: [] nie cofa się do SCRAPINGANT_API_KEY z env", async () => {
+    const previous = process.env.SCRAPINGANT_API_KEY;
+    process.env.SCRAPINGANT_API_KEY = "env-key-nie-do-uzycia";
+    let fallbackCalled = false;
+
+    try {
+      const result = await scrapeArticle("https://example.com/a", {
+        providers: [],
+        fetchDirect: async () => ({ status: 403, html: "Forbidden" }),
+        fetchScrapingAnt: async () => {
+          fallbackCalled = true;
+          return ok(articleHtml());
+        },
+      });
+
+      expect(fallbackCalled).toBe(false);
+      expect(result.status).toBe("error");
+      if (result.status === "error") expect(result.error).toContain("SCRAPINGANT_API_KEY");
+    } finally {
+      if (previous === undefined) delete process.env.SCRAPINGANT_API_KEY;
+      else process.env.SCRAPINGANT_API_KEY = previous;
+    }
+  });
+
+  it("provider bez klucza nie jest wołany — czytelny błąd blokady", async () => {
+    let fallbackCalled = false;
+    const result = await scrapeArticle("https://example.com/a", {
+      scrapingAntKey: "",
+      providers: [],
+      fetchDirect: async () => ({ status: 403, html: "Forbidden" }),
+      fetchScrapingAnt: async () => {
+        fallbackCalled = true;
+        return ok(articleHtml());
+      },
+    });
+
+    expect(fallbackCalled).toBe(false);
+    expect(result.status).toBe("error");
+  });
+
+  it("wspólny provider z concurrency 1 serializuje fallbacki między artykułami", async () => {
+    let active = 0;
+    let maxActive = 0;
+    const shared = createScrapingAntProvider({
+      apiKey: "key",
+      concurrency: 1,
+      fetchImpl: async () => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active -= 1;
+        return ok(articleHtml());
+      },
+    });
+
+    await Promise.all(
+      [1, 2, 3].map(() =>
+        scrapeArticle("https://example.com/a", {
+          providers: [shared],
+          fetchDirect: async () => ({ status: 403, html: "Forbidden" }),
+        })
+      )
+    );
+
+    expect(maxActive).toBe(1);
   });
 });
 

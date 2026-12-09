@@ -34,6 +34,31 @@ const envSchema = z.object({
   MAX_PROCESSED_PER_RUN: z.coerce.number().int().min(1).max(20).default(10),
   FETCH_CONCURRENCY: z.coerce.number().int().min(1).max(5).default(5),
   RUN_TIMEOUT_MS: z.coerce.number().int().min(60_000).default(1_500_000),
+  // Etap 1 (F4): kolejka kandydatów + auto-pauza źródeł + limiter ScrapingAnt.
+  MAX_PUBLISHED_PER_DAY: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(1).max(10).default(3)
+  ),
+  SOURCE_AUTO_PAUSE_AFTER: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(0).max(50).default(5)
+  ),
+  SCRAPINGANT_CONCURRENCY: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(1).max(2).default(1)
+  ),
+  TRIAGE_BATCH_SIZE: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(5).max(50).default(25)
+  ),
+  TRIAGE_MAX_PER_RUN: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(10).max(500).default(150)
+  ),
+  TRIAGE_MIN_SCORE: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(1).max(10).default(4)
+  ),
   TELEGRAM_BOT_TOKEN: z.string().optional(),
   TELEGRAM_CHAT_ID: z.string().optional(),
   HEALTHCHECKS_PING_URL: z.string().optional(),
