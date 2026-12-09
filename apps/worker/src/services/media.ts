@@ -7,6 +7,24 @@ export const WEBP_QUALITY = 80;
 
 const MEDIA_BASE = "https://media.kombain.pl";
 
+const DEFAULT_CATEGORY_SLUGS: Record<Category, string> = {
+  "AI i Automatyzacja": "ai-i-automatyzacja",
+  "Rolnictwo Precyzyjne": "rolnictwo-precyzyjne",
+  "Inteligentne Maszyny i Drony": "inteligentne-maszyny-i-drony",
+  "Biotechnologia i Nauka": "biotechnologia-i-nauka",
+  Agroenergetyka: "agroenergetyka",
+  "Biznes AgTech i Prawo": "biznes-agtech-i-prawo",
+};
+
+/** Konfiguracja R2 przekazywana z AppConfig (bez cichego czytania `process.env`). */
+export interface R2Config {
+  endpoint?: string;
+  bucket?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  publicBaseUrl?: string;
+}
+
 /** Grafiki domyślne per kategoria (pliki do wgrania na R2 w F3-T2). */
 export const DEFAULT_CATEGORY_IMAGES: Record<Category, string> = {
   "AI i Automatyzacja": `${MEDIA_BASE}/defaults/ai-i-automatyzacja.webp`,
@@ -29,8 +47,8 @@ export interface ProcessedImage {
   via: "r2" | "default";
 }
 
-export function defaultImageFor(category: Category): string {
-  return DEFAULT_CATEGORY_IMAGES[category];
+export function defaultImageFor(category: Category, publicBaseUrl: string = MEDIA_BASE): string {
+  return `${publicBaseUrl.replace(/\/$/, "")}/defaults/${DEFAULT_CATEGORY_SLUGS[category]}.webp`;
 }
 
 /**
@@ -41,13 +59,14 @@ export async function processArticleImage(input: {
   slug: string;
   ogImage: string | null;
   category: Category;
+  r2?: R2Config;
   deps?: MediaDeps;
 }): Promise<ProcessedImage> {
-  const fallbackUrl = defaultImageFor(input.category);
+  const fallbackUrl = defaultImageFor(input.category, input.r2?.publicBaseUrl);
   if (!input.ogImage) return { url: fallbackUrl, via: "default" };
 
   const fetchImage = input.deps?.fetchImage ?? defaultFetchImage;
-  const upload = input.deps?.upload ?? defaultUpload;
+  const upload = input.deps?.upload ?? ((key: string, body: Buffer, contentType: string) => uploadToR2(key, body, contentType, input.r2));
 
   try {
     const raw = await fetchImage(input.ogImage);
@@ -75,11 +94,16 @@ async function defaultFetchImage(url: string): Promise<Buffer> {
 }
 
 /** Upload do R2 (S3 API) — wspólny dla artykułów i defaultów kategorii. */
-export async function uploadToR2(key: string, body: Buffer, contentType: string): Promise<string> {
-  const endpoint = process.env.R2_ENDPOINT;
-  const bucket = process.env.R2_BUCKET;
-  const accessKeyId = process.env.R2_ACCESS_KEY_ID;
-  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
+export async function uploadToR2(
+  key: string,
+  body: Buffer,
+  contentType: string,
+  config: R2Config = {}
+): Promise<string> {
+  const endpoint = config.endpoint ?? process.env.R2_ENDPOINT;
+  const bucket = config.bucket ?? process.env.R2_BUCKET;
+  const accessKeyId = config.accessKeyId ?? process.env.R2_ACCESS_KEY_ID;
+  const secretAccessKey = config.secretAccessKey ?? process.env.R2_SECRET_ACCESS_KEY;
   if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
     throw new Error("Brak konfiguracji R2 (R2_ENDPOINT/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY)");
   }
@@ -96,8 +120,6 @@ export async function uploadToR2(key: string, body: Buffer, contentType: string)
     })
   );
 
-  const base = (process.env.R2_PUBLIC_BASE_URL ?? MEDIA_BASE).replace(/\/$/, "");
+  const base = (config.publicBaseUrl ?? process.env.R2_PUBLIC_BASE_URL ?? MEDIA_BASE).replace(/\/$/, "");
   return `${base}/${key}`;
 }
-
-const defaultUpload = uploadToR2;

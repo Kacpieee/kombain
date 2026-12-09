@@ -5,15 +5,22 @@ import {
   rejectArticle,
   saveArticle,
 } from "@kombain/db";
+import type { AppConfig } from "./config.js";
 import type { RawArticleCandidate } from "./services/ingestion.js";
-import { classifyArticle, synthesizeArticle } from "./services/llm.js";
+import { classifyArticle, resolveDecisionModel, synthesizeArticle } from "./services/llm.js";
+import type { EditorDeps, GatekeeperDeps } from "./services/llm.js";
 import { processArticleImage } from "./services/media.js";
 import { researchTopic } from "./services/research.js";
+import type { ResearchDeps } from "./services/research.js";
 import { reviewArticle } from "./services/review.js";
 import { scrapeArticle } from "./services/scraper.js";
-import type { ReviewOutcome } from "./services/review.js";
+import type { ReviewOutcome, ReviewDeps } from "./services/review.js";
 import type { VerifyStats } from "./services/factcheck.js";
 import type { EditorFeedback, EditorOut } from "./prompts.js";
+
+export const DEFAULT_MAX_INPUT_CHARS = 20_000;
+/** Próg scrapera — cap tekstu nigdy nie może zejść poniżej tej długości. */
+export const MIN_TEXT_LENGTH = 800;
 
 export type ArticleOutcome =
   | {
@@ -53,6 +60,8 @@ export type ArticleOutcome =
 export interface PipelineOverrides {
   /** `false` = dry-run: bez media, bez save/reject (tylko odczyt DB). */
   persist?: boolean;
+  /** Pełna konfiguracja runu: pipeline nie czyta wtedy `process.env`. */
+  config?: AppConfig;
   /** Alert (np. research fallback) — wstrzykiwany przez orchestrator. */
   notify?: (text: string) => Promise<unknown>;
   duplicateCheck?: (link: string) => Promise<boolean>;
@@ -93,11 +102,33 @@ export async function processArticle(
   const save = overrides.save ?? saveArticle;
   const reject = overrides.reject ?? rejectArticle;
 
+  const config = overrides.config;
+  const maxInputChars = config?.MAX_INPUT_CHARS ?? envInt("MAX_INPUT_CHARS", DEFAULT_MAX_INPUT_CHARS);
+  const verifyMaxAtoms = overrides.verifyMaxAtoms ?? config?.VERIFY_MAX_ATOMS;
+  const maxRepairAttempts = overrides.maxRepairAttempts ?? config?.REPAIR_MAX_ATTEMPTS;
+
+  // Model decyzyjny wyznaczony raz z AppConfig — Bramkarz, dystylacja i sędzia R3 muszą dostać ten sam.
+  const decisionModel = config ? decisionModelFrom(config) : undefined;
+
+  // Config podany = zero czytania `process.env` w dół łańcucha; brak = stare zachowanie (testy/CLI preview).
+  const gateDeps = config && decisionModel ? gatekeeperDeps(config, decisionModel) : undefined;
+  const editorDeps = config ? editorDepsFrom(config) : undefined;
+  const researchDeps = config && decisionModel ? researchDepsFrom(config, decisionModel) : undefined;
+
+  const callClassify = (input: Parameters<typeof classifyArticle>[0]) =>
+    gateDeps ? classify(input, gateDeps) : classify(input);
+  const callSynthesize = (input: Parameters<typeof synthesizeArticle>[0]) =>
+    editorDeps ? synthesize(input, editorDeps) : synthesize(input);
+  const callResearch = (input: Parameters<typeof researchTopic>[0]) =>
+    researchDeps ? research(input, researchDeps) : research(input);
+
   if (!overrides.skipDuplicateCheck && (await duplicateCheck(candidate.sourceUrl))) {
     return { status: "dropped", reason: "url_duplicate" };
   }
 
-  const scraped = await scrape(candidate.sourceUrl);
+  const scraped = config
+    ? await scrape(candidate.sourceUrl, { scrapingAntKey: config.SCRAPINGANT_API_KEY })
+    : await scrape(candidate.sourceUrl);
   const via =
     scraped.status === "error" ? null : scraped.status === "ok" ? scraped.article.fetchedVia : scraped.fetchedVia;
   const persist = overrides.persist ?? true;
@@ -117,10 +148,12 @@ export async function processArticle(
     return { status: "rejected", articleId: result.articleId, via };
   }
 
-  const historyRows = await history(pool);
-  const gate = await classify({
+  // Jedno przycięcie na cały artykuł: Bramkarz, research, Redaktor i review widzą ten sam tekst.
+  const sourceText = truncateSourceText(scraped.article.text, maxInputChars);
+  const historyRows = config ? await history(pool, config.HISTORY_30D_LIMIT) : await history(pool);
+  const gate = await callClassify({
     title: scraped.article.title || candidate.originalTitle,
-    text: scraped.article.text,
+    text: sourceText,
     sourceUrl: candidate.sourceUrl,
     history: historyRows,
   });
@@ -144,7 +177,7 @@ export async function processArticle(
 
   const category = gate.decision.category;
   const originalTitle = scraped.article.title || candidate.originalTitle;
-  const brief = await research({ title: originalTitle, text: scraped.article.text, category });
+  const brief = await callResearch({ title: originalTitle, text: sourceText, category });
   const researchFacts = brief.status === "ok" ? brief.facts : [];
   if (brief.status === "error" && persist && overrides.notify) {
     await overrides.notify(`⚠️ research fallback: ${brief.error}`);
@@ -152,10 +185,10 @@ export async function processArticle(
   const editorInput = {
     category,
     originalTitle,
-    articleText: scraped.article.text,
+    articleText: sourceText,
     researchBrief: researchFacts,
   };
-  const edited = await synthesize(editorInput);
+  const edited = await callSynthesize(editorInput);
 
   if (edited.status === "error") {
     // Błąd Redaktora nie może zgubić tematu: zapisujemy draft do ręcznej korekty (AGENTS §2.8).
@@ -169,7 +202,7 @@ export async function processArticle(
       sourceUrl: candidate.sourceUrl,
       categoryName: category,
       title: fallbackTitle(originalTitle),
-      contentHtml: `<p>${escapeHtml(scraped.article.text.slice(0, 2000))}</p>`,
+      contentHtml: `<p>${escapeHtml(sourceText.slice(0, 2000))}</p>`,
       tldr: null,
       techSummary: null,
       imageUrl: null,
@@ -184,12 +217,13 @@ export async function processArticle(
     return persistFailure(saved.status, "reason" in saved ? saved.reason : undefined);
   }
 
-  const reviewed = await review(edited.article, scraped.article.text, {
+  const reviewed = await review(edited.article, sourceText, {
     researchBrief: researchFacts,
-    verifyMaxAtoms: overrides.verifyMaxAtoms,
-    maxRepairAttempts: overrides.maxRepairAttempts,
+    verifyMaxAtoms,
+    maxRepairAttempts,
+    ...(config && decisionModel ? reviewDepsFrom(config, decisionModel) : {}),
     regenerate: async (issues: string[], previousArticle: EditorOut): Promise<EditorOut> => {
-      const retry = await synthesize({
+      const retry = await callSynthesize({
         ...editorInput,
         feedback: {
           previousArticle,
@@ -200,7 +234,7 @@ export async function processArticle(
       return retry.article;
     },
     repair: async (feedback: EditorFeedback): Promise<EditorOut> => {
-      const retry = await synthesize({ ...editorInput, feedback });
+      const retry = await callSynthesize({ ...editorInput, feedback });
       if (retry.status === "error") throw new Error(`Repair Redaktora nieudany: ${retry.error}`);
       return retry.article;
     },
@@ -249,6 +283,7 @@ export async function processArticle(
     slug: reviewed.article.slug,
     ogImage: scraped.article.ogImage,
     category,
+    ...(config ? { r2: r2OptionsFrom(config) } : {}),
   });
 
   const saved = await save(pool, {
@@ -283,6 +318,110 @@ export async function processArticle(
 function persistFailure(status: "published" | "draft" | "blocked" | "dropped", reason?: string): ArticleOutcome {
   if (status === "dropped") return { status: "dropped", reason: "rejected_exists" };
   return { status: "error", stage: "persist", error: reason ?? `Nieoczekiwany status zapisu: ${status}` };
+}
+
+/**
+ * Górny cap tekstu źródłowego (kontrola kosztów LLM). Cięcie kaskadowe: akapit → zdanie → słowo → twarde.
+ * Nigdy nie schodzi poniżej `maxChars * 0.7`, więc przy `maxChars >= 2000` tekst trzyma próg scrapera (800).
+ */
+export function truncateSourceText(text: string, maxChars: number): string {
+  const limit = Math.max(1, Math.trunc(maxChars));
+  if (text.length <= limit) return text;
+
+  const floor = Math.floor(limit * 0.7);
+
+  const paragraph = text.lastIndexOf("\n\n", limit);
+  if (paragraph >= floor) return text.slice(0, paragraph).trimEnd();
+
+  const sentence = lastSentenceBoundary(text, limit);
+  if (sentence >= floor) return text.slice(0, sentence).trimEnd();
+
+  const word = text.lastIndexOf(" ", limit);
+  if (word >= floor) return text.slice(0, word).trimEnd();
+
+  return text.slice(0, limit);
+}
+
+function lastSentenceBoundary(text: string, limit: number): number {
+  let best = -1;
+  for (const match of text.slice(0, limit).matchAll(/[.!?…](?=\s)/g)) best = (match.index ?? 0) + 1;
+  return best;
+}
+
+function decisionModelFrom(config: AppConfig): string {
+  return resolveDecisionModel({
+    provider: config.DECISION_PROVIDER,
+    decisionModel: config.DECISION_MODEL,
+    geminiLiteModel: config.GEMINI_LITE_MODEL,
+  });
+}
+
+function gatekeeperDeps(config: AppConfig, decisionModel: string): GatekeeperDeps {
+  return {
+    provider: config.DECISION_PROVIDER,
+    model: decisionModel,
+    apiKey: config.GEMINI_API_KEY,
+    deepSeekApiKey: config.DEEPSEEK_API_KEY,
+    deepSeekBaseUrl: config.DEEPSEEK_BASE_URL,
+    timeoutMs: config.LLM_TIMEOUT_MS,
+  };
+}
+
+function editorDepsFrom(config: AppConfig): EditorDeps {
+  return {
+    model: config.GEMINI_PRO_MODEL,
+    apiKey: config.GEMINI_API_KEY,
+    timeoutMs: config.LLM_TIMEOUT_MS,
+  };
+}
+
+function researchDepsFrom(config: AppConfig, decisionModel: string): ResearchDeps {
+  return {
+    provider: config.SEARCH_PROVIDER,
+    decisionProvider: config.DECISION_PROVIDER,
+    decisionModel,
+    geminiModel: config.GEMINI_PRO_MODEL,
+    geminiApiKey: config.GEMINI_API_KEY,
+    deepSeekApiKey: config.DEEPSEEK_API_KEY,
+    deepSeekBaseUrl: config.DEEPSEEK_BASE_URL,
+    scrapingAntKey: config.SCRAPINGANT_API_KEY,
+    timeoutMs: config.LLM_TIMEOUT_MS,
+  };
+}
+
+function reviewDepsFrom(config: AppConfig, decisionModel: string): ReviewDeps {
+  return {
+    model: config.GEMINI_PRO_MODEL,
+    judgeModel: decisionModel,
+    decisionProvider: config.DECISION_PROVIDER,
+    verifyProvider: config.VERIFY_PROVIDER,
+    geminiApiKey: config.GEMINI_API_KEY,
+    deepSeekApiKey: config.DEEPSEEK_API_KEY,
+    deepSeekBaseUrl: config.DEEPSEEK_BASE_URL,
+    scrapingAntKey: config.SCRAPINGANT_API_KEY,
+    timeoutMs: config.LLM_TIMEOUT_MS,
+  };
+}
+
+function r2OptionsFrom(config: AppConfig): {
+  endpoint?: string;
+  bucket?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  publicBaseUrl?: string;
+} {
+  return {
+    endpoint: config.R2_ENDPOINT,
+    bucket: config.R2_BUCKET,
+    accessKeyId: config.R2_ACCESS_KEY_ID,
+    secretAccessKey: config.R2_SECRET_ACCESS_KEY,
+    publicBaseUrl: config.R2_PUBLIC_BASE_URL,
+  };
+}
+
+function envInt(name: string, fallback: number): number {
+  const parsed = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 function fallbackTitle(title: string): string {

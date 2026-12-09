@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Pool } from "pg";
 import type { EditorOut } from "./prompts.js";
-import { processArticle } from "./pipeline.js";
+import type { AppConfig } from "./config.js";
+import { MIN_TEXT_LENGTH, processArticle, truncateSourceText } from "./pipeline.js";
 import type { PipelineOverrides } from "./pipeline.js";
 import type { GatekeeperOutcome, EditorOutcome } from "./services/llm.js";
 import type { ScrapeOutcome } from "./services/scraper.js";
@@ -459,5 +460,266 @@ describe("processArticle — ścieżki", () => {
 
     await processArticle(POOL, CANDIDATE, deps);
     expect(order).toEqual(["gate", "research", "editor"]);
+  });
+});
+
+describe("truncateSourceText", () => {
+  const text = (paragraphs: string[], newline = "\n\n"): string => paragraphs.join(newline);
+
+  it("tekst krótszy lub równy limitowi wraca bez zmian", () => {
+    const short = "Krótki tekst źródłowy.";
+    expect(truncateSourceText(short, 2_000)).toBe(short);
+    expect(truncateSourceText("x".repeat(2_000), 2_000)).toHaveLength(2_000);
+  });
+
+  it("cina po granicy akapitu, gdy jest w oknie 70% limitu", () => {
+    const body = text([`A ${"a".repeat(1_499)}`, `B ${"b".repeat(3_000)}`]);
+    const cut = truncateSourceText(body, 2_000);
+
+    expect(cut.endsWith("a")).toBe(true);
+    expect(cut).not.toContain("B ");
+    expect(cut.length).toBe(1_501);
+  });
+
+  it("bez akapitów cina po granicy zdania", () => {
+    const body = `${"Zdanie pierwsze. ".repeat(100)}${"x".repeat(2_000)}`;
+    const cut = truncateSourceText(body, 2_000);
+
+    expect(cut.endsWith(".")).toBe(true);
+    expect(cut.length).toBe(1_699);
+    expect(cut).not.toContain(" x");
+  });
+
+  it("bez kropek cina po granicy słowa", () => {
+    const body = `${"słowo ".repeat(600)}koniec`;
+    const cut = truncateSourceText(body, 2_000);
+
+    expect(cut.endsWith("słowo")).toBe(true);
+    expect(cut.length).toBeLessThanOrEqual(2_000);
+  });
+
+  it("gwarantuje długość >= MIN_TEXT_LENGTH (800) dla capu >= 2000", () => {
+    const body = "z".repeat(10_000);
+    const cut = truncateSourceText(body, 2_000);
+
+    expect(cut.length).toBeGreaterThanOrEqual(MIN_TEXT_LENGTH);
+    expect(cut.length).toBeLessThanOrEqual(2_000);
+  });
+
+  it("nie schodzi poniżej 70% capu przy cięciu na granicy", () => {
+    const body = `${"a".repeat(1_399)} ${"b".repeat(1_000)}`;
+    const cut = truncateSourceText(body, 2_000);
+
+    expect(cut.length).toBeGreaterThanOrEqual(Math.floor(2_000 * 0.7));
+  });
+});
+
+describe("processArticle — propagacja AppConfig i cap tekstu", () => {
+  const CONFIG: AppConfig = {
+    DIRECT_DATABASE_URL: "postgres://x",
+    GEMINI_API_KEY: "gemini-key",
+    GEMINI_LITE_MODEL: "gemini-3.1-flash-lite",
+    GEMINI_PRO_MODEL: "gemini-4-hydrogen",
+    DECISION_PROVIDER: "deepseek",
+    DECISION_MODEL: "deepseek-v4-1-flash-1017",
+    LLM_TIMEOUT_MS: 90_000,
+    MAX_INPUT_CHARS: 2_000,
+    HISTORY_30D_LIMIT: 100,
+    SCRAPINGANT_API_KEY: "sa-key",
+    DEEPSEEK_API_KEY: "ds-key",
+    DEEPSEEK_BASE_URL: "https://api.deepseek.com",
+    SEARCH_PROVIDER: "deepseek",
+    VERIFY_PROVIDER: "deepseek",
+    VERIFY_MAX_ATOMS: 8,
+    REPAIR_MAX_ATTEMPTS: 1,
+    MAX_PUBLISHED_PER_RUN: 2,
+    MAX_LINKS_PER_SOURCE: 15,
+    MAX_PROCESSED_PER_RUN: 10,
+    FETCH_CONCURRENCY: 5,
+    RUN_TIMEOUT_MS: 1_500_000,
+    TELEGRAM_BOT_TOKEN: undefined,
+    TELEGRAM_CHAT_ID: undefined,
+    HEALTHCHECKS_PING_URL: undefined,
+    R2_ENDPOINT: "https://r2.example.com",
+    R2_BUCKET: "articles",
+    R2_ACCESS_KEY_ID: "r2-key",
+    R2_SECRET_ACCESS_KEY: "r2-secret",
+    R2_PUBLIC_BASE_URL: "https://media.kombain.pl",
+  };
+
+  const longText = `${"Akapit o dronach RTK. ".repeat(400)}`;
+
+  function depsFor(config: AppConfig): { deps: PipelineOverrides; texts: { seen: string[] } } {
+    const seen: string[] = [];
+    const deps = base({
+      config,
+      scrape: vi.fn(async (): Promise<ScrapeOutcome> => ({
+        status: "ok",
+        article: {
+          sourceUrl: CANDIDATE.sourceUrl,
+          title: "Drony RTK",
+          text: longText,
+          contentHtml: "<p>treść</p>",
+          ogImage: "https://cdn.example.com/a.jpg",
+          charCount: longText.length,
+          fetchedVia: "direct",
+        },
+      })),
+      classify: vi.fn(async (input: { text: string }) => {
+        seen.push(input.text);
+        return GATE_OK;
+      }),
+      research: vi.fn(async (input: { text: string }) => {
+        seen.push(input.text);
+        return { status: "ok" as const, facts: [] };
+      }),
+      synthesize: vi.fn(async (input: { articleText: string }) => {
+        seen.push(input.articleText);
+        return { status: "ok" as const, article: ARTICLE };
+      }),
+      review: vi.fn(async (_article, sourceText: string) => {
+        seen.push(sourceText);
+        return {
+          status: "published" as const,
+          needsHumanCheck: false,
+          stage: null,
+          issues: [],
+          cleanedHtml: ARTICLE.content_html,
+          removedInferences: [],
+          external: [],
+          article: ARTICLE,
+        };
+      }),
+    });
+    return { deps, texts: { seen } };
+  }
+
+  it("classify/research/synthesize/review dostają ten sam przycięty tekst", async () => {
+    const { deps, texts } = depsFor(CONFIG);
+    const result = await processArticle(POOL, CANDIDATE, deps);
+
+    expect(result.status).toBe("published");
+    expect(texts.seen).toHaveLength(4);
+    for (const text of texts.seen) {
+      expect(text.length).toBeLessThanOrEqual(CONFIG.MAX_INPUT_CHARS);
+      expect(text.length).toBeGreaterThanOrEqual(MIN_TEXT_LENGTH);
+    }
+    expect(new Set(texts.seen).size).toBe(1);
+    expect(texts.seen[0]).not.toBe(longText);
+  });
+
+  it("przekazuje parametry z AppConfig do Bramkarza, Redaktora i researchu", async () => {
+    const { deps } = depsFor(CONFIG);
+    await processArticle(POOL, CANDIDATE, deps);
+
+    expect(deps.classify).toHaveBeenCalledWith(
+      expect.objectContaining({ title: "Drony RTK" }),
+      expect.objectContaining({
+        provider: "deepseek",
+        model: "deepseek-v4-1-flash-1017",
+        apiKey: "gemini-key",
+        deepSeekApiKey: "ds-key",
+        deepSeekBaseUrl: "https://api.deepseek.com",
+        timeoutMs: 90_000,
+      })
+    );
+    expect(deps.synthesize).toHaveBeenCalledWith(
+      expect.objectContaining({ articleText: expect.any(String) }),
+      expect.objectContaining({ model: "gemini-4-hydrogen", apiKey: "gemini-key", timeoutMs: 90_000 })
+    );
+    expect(deps.research).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({
+        provider: "deepseek",
+        decisionProvider: "deepseek",
+        deepSeekApiKey: "ds-key",
+        scrapingAntKey: "sa-key",
+        timeoutMs: 90_000,
+      })
+    );
+  });
+
+  it("przekazuje limit historii, verifyMaxAtoms, repair i konfigurację R2 z AppConfig", async () => {
+    const { deps } = depsFor(CONFIG);
+    await processArticle(POOL, CANDIDATE, deps);
+
+    expect(deps.history).toHaveBeenCalledWith(POOL, CONFIG.HISTORY_30D_LIMIT);
+    expect(deps.media).toHaveBeenCalledWith(
+      expect.objectContaining({
+        r2: {
+          endpoint: CONFIG.R2_ENDPOINT,
+          bucket: CONFIG.R2_BUCKET,
+          accessKeyId: CONFIG.R2_ACCESS_KEY_ID,
+          secretAccessKey: CONFIG.R2_SECRET_ACCESS_KEY,
+          publicBaseUrl: CONFIG.R2_PUBLIC_BASE_URL,
+        },
+      })
+    );
+    expect(vi.mocked(deps.review!).mock.calls[0]?.[2]).toMatchObject({
+      model: "gemini-4-hydrogen",
+      judgeModel: "deepseek-v4-1-flash-1017",
+      decisionProvider: "deepseek",
+      verifyProvider: "deepseek",
+      verifyMaxAtoms: CONFIG.VERIFY_MAX_ATOMS,
+      maxRepairAttempts: CONFIG.REPAIR_MAX_ATTEMPTS,
+      timeoutMs: 90_000,
+    });
+  });
+
+  it("DECISION_PROVIDER=gemini bierze model decyzyjny z GEMINI_LITE_MODEL (nie z DECISION_MODEL)", async () => {
+    const config: AppConfig = { ...CONFIG, DECISION_PROVIDER: "gemini" };
+    const { deps } = depsFor(config);
+    await processArticle(POOL, CANDIDATE, deps);
+
+    expect(deps.classify).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ provider: "gemini", model: "gemini-3.1-flash-lite" })
+    );
+    expect(deps.research).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ decisionProvider: "gemini", decisionModel: "gemini-3.1-flash-lite" })
+    );
+    expect(vi.mocked(deps.review!).mock.calls[0]?.[2]).toMatchObject({
+      judgeModel: "gemini-3.1-flash-lite",
+      decisionProvider: "gemini",
+    });
+    for (const call of [
+      vi.mocked(deps.classify!).mock.calls[0]?.[1],
+      vi.mocked(deps.research!).mock.calls[0]?.[1],
+      vi.mocked(deps.review!).mock.calls[0]?.[2],
+    ]) {
+      expect(call).not.toMatchObject({ model: "deepseek-v4-1-flash-1017" });
+      expect(call).not.toMatchObject({ judgeModel: "deepseek-v4-1-flash-1017" });
+      expect(call).not.toMatchObject({ decisionModel: "deepseek-v4-1-flash-1017" });
+    }
+  });
+
+  it("SEARCH_PROVIDER=gemini przekazuje GEMINI_PRO_MODEL jako model researchu", async () => {
+    const config: AppConfig = { ...CONFIG, SEARCH_PROVIDER: "gemini" };
+    const { deps } = depsFor(config);
+    await processArticle(POOL, CANDIDATE, deps);
+
+    expect(deps.research).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ provider: "gemini", geminiModel: "gemini-4-hydrogen" })
+    );
+  });
+
+  it("przekazuje SCRAPINGANT_API_KEY z config do scrape", async () => {
+    const { deps } = depsFor(CONFIG);
+    await processArticle(POOL, CANDIDATE, deps);
+
+    expect(deps.scrape).toHaveBeenCalledWith(CANDIDATE.sourceUrl, { scrapingAntKey: "sa-key" });
+  });
+
+  it("bez config nie czyta nowych zmiennych i nie przekazuje deps do LLM", async () => {
+    const { deps } = depsFor(CONFIG);
+    delete deps.config;
+    await processArticle(POOL, CANDIDATE, deps);
+
+    expect(vi.mocked(deps.classify!).mock.calls[0]).toHaveLength(1);
+    expect(vi.mocked(deps.synthesize!).mock.calls[0]).toHaveLength(1);
+    expect(vi.mocked(deps.research!).mock.calls[0]).toHaveLength(1);
+    expect(vi.mocked(deps.media!).mock.calls[0]?.[0]).not.toHaveProperty("r2");
   });
 });

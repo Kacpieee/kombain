@@ -1,6 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CATEGORIES, GatekeeperSchema, buildGatekeeperPrompt } from "../prompts.js";
-import { GATEKEEPER_RESPONSE_SCHEMA, classifyArticle, validateGate, type GenerateFn } from "./llm.js";
+import {
+  DEFAULT_DECISION_MODEL,
+  DEFAULT_EDITOR_MODEL,
+  DEFAULT_GEMINI_LITE_MODEL,
+  GATEKEEPER_RESPONSE_SCHEMA,
+  classifyArticle,
+  createDeepSeekGenerator,
+  createDecisionGenerator,
+  createGenerator,
+  resolveDecisionModel,
+  synthesizeArticle,
+  validateGate,
+  type GenerateFn,
+} from "./llm.js";
 
 const ARTICLE = {
   title: "Drony RTK w sadownictwie",
@@ -133,8 +146,20 @@ describe("classifyArticle", () => {
     if (result.status === "error") expect(result.error).toContain("429");
   });
 
-  it("brak klucza API → error, nie wyjątek", async () => {
-    const result = await classifyArticle({ ...ARTICLE, history: [] }, { apiKey: "" });
+  it("brak klucza API → error, nie wyjątek (domyślnie DeepSeek)", async () => {
+    const saved = process.env.DEEPSEEK_API_KEY;
+    delete process.env.DEEPSEEK_API_KEY;
+    try {
+      const result = await classifyArticle({ ...ARTICLE, history: [] }, {});
+      expect(result.status).toBe("error");
+      if (result.status === "error") expect(result.error).toContain("DEEPSEEK_API_KEY");
+    } finally {
+      if (saved !== undefined) process.env.DEEPSEEK_API_KEY = saved;
+    }
+  });
+
+  it("rollback provider=gemini wymaga GEMINI_API_KEY", async () => {
+    const result = await classifyArticle({ ...ARTICLE, history: [] }, { provider: "gemini", apiKey: "" });
 
     expect(result.status).toBe("error");
     if (result.status === "error") expect(result.error).toContain("GEMINI_API_KEY");
@@ -149,5 +174,345 @@ describe("classifyArticle", () => {
 
   it("validateGate zostaje jako strażnik typów", () => {
     expect(validateGate(validDecision).category).toBe("Inteligentne Maszyny i Drony");
+  });
+});
+
+const MODEL_ENV_KEYS = [
+  "DECISION_PROVIDER",
+  "DECISION_MODEL",
+  "GEMINI_LITE_MODEL",
+  "GEMINI_PRO_MODEL",
+  "DEEPSEEK_API_KEY",
+] as const;
+
+let modelEnvSnapshot: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  modelEnvSnapshot = snapshotEnv(MODEL_ENV_KEYS);
+  clearModelEnv();
+});
+
+afterEach(() => {
+  restoreEnv(modelEnvSnapshot);
+});
+
+function snapshotEnv(keys: readonly string[]): Record<string, string | undefined> {
+  return Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+}
+
+function restoreEnv(snapshot: Record<string, string | undefined>): void {
+  for (const [key, value] of Object.entries(snapshot)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
+
+function clearModelEnv(): void {
+  for (const key of MODEL_ENV_KEYS) delete process.env[key];
+}
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => payload,
+  } as unknown as Response;
+}
+
+const deepSeekAnswer = (content: unknown, finishReason = "stop"): Response =>
+  jsonResponse({
+    choices: [{ message: { content, reasoning_content: "ukryte rozumowanie" }, finish_reason: finishReason }],
+  });
+
+describe("createDeepSeekGenerator", () => {
+  it("wysyła response_format json_object, komunikat system z JSON i bez responseSchema", async () => {
+    let seen: { url: string; init: RequestInit } | null = null;
+    const generate = createDeepSeekGenerator({
+      apiKey: "secret-key",
+      baseUrl: "https://api.example.com",
+      fetchImpl: async (url, init) => {
+        seen = { url: String(url), init: init! };
+        return deepSeekAnswer(JSON.stringify(validDecision));
+      },
+    });
+
+    const raw = await generate({ model: "model-x", prompt: "Zadanie", responseSchema: GATEKEEPER_RESPONSE_SCHEMA });
+
+    expect(raw).toContain("is_duplicate");
+    expect(seen!.url).toBe("https://api.example.com/v1/chat/completions");
+    const body = JSON.parse(String(seen!.init.body));
+    expect(body.model).toBe("model-x");
+    expect(body.temperature).toBe(0);
+    expect(body.response_format).toEqual({ type: "json_object" });
+    expect(body).not.toHaveProperty("responseSchema");
+    expect(body).not.toHaveProperty("response_schema");
+    expect(String(body.messages[0].content)).toContain("JSON");
+    expect(body.messages[1]).toEqual({ role: "user", content: "Zadanie" });
+    expect((seen!.init.headers as Record<string, string>).Authorization).toBe("Bearer secret-key");
+  });
+
+  it("czyta choices[0].message.content i ignoruje reasoning_content", async () => {
+    const generate = createDeepSeekGenerator({
+      apiKey: "k",
+      fetchImpl: async () => deepSeekAnswer("{\"ok\":true}"),
+    });
+
+    await expect(generate({ model: "m", prompt: "p" })).resolves.toBe("{\"ok\":true}");
+  });
+
+  it("finish_reason=length → czytelny błąd obcięcia", async () => {
+    const generate = createDeepSeekGenerator({ apiKey: "k", fetchImpl: async () => deepSeekAnswer("{\"a\":1}", "length") });
+
+    await expect(generate({ model: "m", prompt: "p" })).rejects.toThrow(/obcięta/);
+  });
+
+  it("pusty i nie-stringowy content → błąd", async () => {
+    const empty = createDeepSeekGenerator({ apiKey: "k", fetchImpl: async () => deepSeekAnswer("   ") });
+    await expect(empty({ model: "m", prompt: "p" })).rejects.toThrow(/pusta odpowiedź/);
+
+    const noChoices = createDeepSeekGenerator({ apiKey: "k", fetchImpl: async () => jsonResponse({ choices: [] }) });
+    await expect(noChoices({ model: "m", prompt: "p" })).rejects.toThrow(/pusta odpowiedź/);
+  });
+
+  it("400/401 bez retry", async () => {
+    for (const status of [400, 401]) {
+      let calls = 0;
+      const generate = createDeepSeekGenerator({
+        apiKey: "k",
+        retryDelayMs: 1,
+        fetchImpl: async () => {
+          calls += 1;
+          return jsonResponse({ error: "bad" }, status);
+        },
+      });
+
+      await expect(generate({ model: "m", prompt: "p" })).rejects.toThrow(`HTTP ${status}`);
+      expect(calls).toBe(1);
+    }
+  });
+
+  it("429/500 → dokładnie 1 retry", async () => {
+    for (const status of [429, 500]) {
+      let calls = 0;
+      const generate = createDeepSeekGenerator({
+        apiKey: "k",
+        retryDelayMs: 1,
+        fetchImpl: async () => {
+          calls += 1;
+          return calls === 1 ? jsonResponse({ error: "retry" }, status) : deepSeekAnswer("{\"ok\":true}");
+        },
+      });
+
+      await expect(generate({ model: "m", prompt: "p" })).resolves.toBe("{\"ok\":true}");
+      expect(calls).toBe(2);
+    }
+  });
+
+  it("trwały 500 → błąd po jednym retry (bez pętli)", async () => {
+    let calls = 0;
+    const generate = createDeepSeekGenerator({
+      apiKey: "k",
+      retryDelayMs: 1,
+      fetchImpl: async () => {
+        calls += 1;
+        return jsonResponse({ error: "down" }, 500);
+      },
+    });
+
+    await expect(generate({ model: "m", prompt: "p" })).rejects.toThrow("HTTP 500");
+    expect(calls).toBe(2);
+  });
+
+  it("timeout przez AbortController (bez retry)", async () => {
+    let calls = 0;
+    const generate = createDeepSeekGenerator({
+      apiKey: "k",
+      timeoutMs: 20,
+      retryDelayMs: 1,
+      fetchImpl: (_url, init) => {
+        calls += 1;
+        return new Promise<Response>((_resolve, reject) => {
+          init!.signal!.addEventListener("abort", () => reject(new Error("The operation was aborted")));
+        });
+      },
+    });
+
+    await expect(generate({ model: "m", prompt: "p" })).rejects.toThrow(/DeepSeek LLM timeout \(20ms\)/);
+    expect(calls).toBe(1);
+  });
+
+  it("timeout w trakcie odczytu body (response.json) też przerywa zapytanie", async () => {
+    let calls = 0;
+    const generate = createDeepSeekGenerator({
+      apiKey: "k",
+      timeoutMs: 20,
+      retryDelayMs: 1,
+      fetchImpl: (_url, init) => {
+        calls += 1;
+        const signal = init!.signal!;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            new Promise((_resolve, reject) => {
+              signal.addEventListener("abort", () => reject(new Error("The operation was aborted")));
+            }),
+        } as unknown as Response);
+      },
+    });
+
+    await expect(generate({ model: "m", prompt: "p" })).rejects.toThrow(/DeepSeek LLM timeout \(20ms\)/);
+    expect(calls).toBe(1);
+  });
+
+  it("nie wycieka apiKey w komunikacie błędu", async () => {
+    const apiKey = "sk-test-123456";
+    const generate = createDeepSeekGenerator({
+      apiKey,
+      retryDelayMs: 1,
+      fetchImpl: async () => {
+        throw new Error(`network rejected for ${apiKey}`);
+      },
+    });
+
+    await expect(generate({ model: "m", prompt: "p" })).rejects.toThrow(/\[redacted\]/);
+    await expect(generate({ model: "m", prompt: "p" })).rejects.not.toThrow(new RegExp(apiKey));
+  });
+});
+
+describe("createGenerator (Gemini) — timeout", () => {
+  it("przerywa abortSignal i sprząta timer", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      const generate = createGenerator("key", {
+        timeoutMs: 30,
+        callContent: (_request, abortSignal) => {
+          signal = abortSignal;
+          return new Promise<string>((_resolve, reject) => {
+            abortSignal.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+        },
+      });
+
+      const promise = generate({ model: "m", prompt: "p" });
+      const assertion = expect(promise).rejects.toThrow(/Gemini LLM timeout \(30ms\)/);
+      await vi.advanceTimersByTimeAsync(30);
+      await assertion;
+
+      expect(signal?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sprząta timer po sukcesie i przekazuje abortSignal", async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      const generate = createGenerator("key", {
+        timeoutMs: 5_000,
+        callContent: async (request, abortSignal) => {
+          signal = abortSignal;
+          return JSON.stringify({ model: request.model });
+        },
+      });
+
+      await expect(generate({ model: "m", prompt: "p" })).resolves.toBe("{\"model\":\"m\"}");
+      expect(signal?.aborted).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("createDecisionGenerator / resolveDecisionModel", () => {
+  it("domyślnie DeepSeek deepseek-v4-1-flash-1017", () => {
+    expect(resolveDecisionModel()).toBe(DEFAULT_DECISION_MODEL);
+    expect(resolveDecisionModel()).toBe("deepseek-v4-1-flash-1017");
+  });
+
+  it("rollback gemini → gemini-3.1-flash-lite", () => {
+    expect(resolveDecisionModel({ provider: "gemini" })).toBe(DEFAULT_GEMINI_LITE_MODEL);
+    expect(resolveDecisionModel({ provider: "gemini" })).toBe("gemini-3.1-flash-lite");
+  });
+
+  it("generator decyzyjny czyta klucz z opcji (DeepSeek → chat/completions, Gemini → models)", async () => {
+    let deepSeekUrl = "";
+    const deepSeek = createDecisionGenerator({
+      provider: "deepseek",
+      deepSeekApiKey: "k",
+      fetchImpl: async (url) => {
+        deepSeekUrl = String(url);
+        return jsonResponse({ choices: [{ message: { content: "{}" }, finish_reason: "stop" }] });
+      },
+    });
+    await expect(deepSeek({ model: DEFAULT_DECISION_MODEL, prompt: "p" })).resolves.toBe("{}");
+    expect(deepSeekUrl).toContain("/v1/chat/completions");
+
+  });
+
+  it("rollback gemini woła Gemini z abortSignal, bez wejścia na sieć i bez fetchImpl DeepSeek", async () => {
+    let deepSeekCalls = 0;
+    const geminiCalls: Array<{ model: string; aborted: boolean }> = [];
+    const gemini = createDecisionGenerator({
+      provider: "gemini",
+      geminiApiKey: "key",
+      timeoutMs: 1_000,
+      fetchImpl: async () => {
+        deepSeekCalls += 1;
+        return jsonResponse({});
+      },
+      callContent: async (request, signal) => {
+        geminiCalls.push({ model: request.model, aborted: signal.aborted });
+        return "{}";
+      },
+    });
+
+    await expect(gemini({ model: DEFAULT_GEMINI_LITE_MODEL, prompt: "p" })).resolves.toBe("{}");
+
+    expect(geminiCalls).toEqual([{ model: DEFAULT_GEMINI_LITE_MODEL, aborted: false }]);
+    expect(deepSeekCalls).toBe(0);
+  });
+
+  it("classifyArticle domyślnie używa modelu decyzyjnego DeepSeek", async () => {
+    const { fn, calls } = generateReturning(JSON.stringify(validDecision));
+    await classifyArticle({ ...ARTICLE, history: [] }, { generate: fn });
+
+    expect(calls[0]?.model).toBe(DEFAULT_DECISION_MODEL);
+  });
+
+  it("classifyArticle z provider=gemini używa Gemini Lite", async () => {
+    const { fn, calls } = generateReturning(JSON.stringify(validDecision));
+    await classifyArticle({ ...ARTICLE, history: [] }, { generate: fn, provider: "gemini" });
+
+    expect(calls[0]?.model).toBe(DEFAULT_GEMINI_LITE_MODEL);
+  });
+
+  it("synthesizeArticle domyślnie gemini-4-hydrogen", async () => {
+    const calls: string[] = [];
+    const generate: GenerateFn = async ({ model }) => {
+      calls.push(model);
+      return JSON.stringify({
+        title: "Drony RTK",
+        content_html: "<p>Treść</p>",
+        tldr: ["a", "b", "c"],
+        tags: ["drony"],
+        tech_summary: { podmiot: "Firma", technologia: "drony", cel_wdrozenia: "cel" },
+        slug: "drony-rtk",
+        external_refs: [],
+      });
+    };
+
+    const outcome = await synthesizeArticle(
+      { category: "Agroenergetyka", originalTitle: "T", articleText: "Tekst" },
+      { generate }
+    );
+
+    expect(outcome.status).toBe("ok");
+    expect(calls[0]).toBe(DEFAULT_EDITOR_MODEL);
+    expect(calls[0]).toBe("gemini-4-hydrogen");
   });
 });

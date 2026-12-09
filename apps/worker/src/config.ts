@@ -4,7 +4,21 @@ const envSchema = z.object({
   DIRECT_DATABASE_URL: z.string().min(1),
   GEMINI_API_KEY: z.string().min(1),
   GEMINI_LITE_MODEL: z.string().default("gemini-3.1-flash-lite"),
-  GEMINI_PRO_MODEL: z.string().default("gemini-3.8-flash"),
+  GEMINI_PRO_MODEL: z.string().default("gemini-4-hydrogen"),
+  DECISION_PROVIDER: z.enum(["deepseek", "gemini"]).default("deepseek"),
+  DECISION_MODEL: z.string().default("deepseek-v4-1-flash-1017"),
+  LLM_TIMEOUT_MS: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(10_000).max(300_000).default(90_000)
+  ),
+  MAX_INPUT_CHARS: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(2_000).max(100_000).default(20_000)
+  ),
+  HISTORY_30D_LIMIT: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(1).max(500).default(100)
+  ),
   SCRAPINGANT_API_KEY: z.string().optional(),
   DEEPSEEK_API_KEY: z.string().optional(),
   DEEPSEEK_BASE_URL: z.string().default("https://api.deepseek.com"),

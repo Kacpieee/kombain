@@ -5,7 +5,7 @@ import { CATEGORIES, buildEditorPrompt, buildGatekeeperPrompt, buildR1Prompt, bu
 import type { Category, EditorOut } from "./prompts.js";
 import { loadConfig } from "./config.js";
 import { runOnce } from "./orchestrator.js";
-import { notify, pingHealthcheck } from "./services/notify.js";
+import { notify, notifyDepsFromConfig, pingHealthcheck } from "./services/notify.js";
 
 type PreviewKind = "gate" | "editor" | "r1" | "r2" | "r3";
 
@@ -136,9 +136,15 @@ export function maskEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     DIRECT_DATABASE_URL: dbHost,
     GEMINI_API_KEY: secret("GEMINI_API_KEY"),
     GEMINI_LITE_MODEL: env.GEMINI_LITE_MODEL ?? "gemini-3.1-flash-lite",
-    GEMINI_PRO_MODEL: env.GEMINI_PRO_MODEL ?? "gemini-3.8-flash",
+    GEMINI_PRO_MODEL: env.GEMINI_PRO_MODEL ?? "gemini-4-hydrogen",
+    DECISION_PROVIDER: env.DECISION_PROVIDER ?? "deepseek",
+    DECISION_MODEL: env.DECISION_MODEL ?? "deepseek-v4-1-flash-1017",
     SCRAPINGANT_API_KEY: secret("SCRAPINGANT_API_KEY"),
     DEEPSEEK_API_KEY: secret("DEEPSEEK_API_KEY"),
+    DEEPSEEK_BASE_URL: env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com",
+    LLM_TIMEOUT_MS: env.LLM_TIMEOUT_MS ?? "90000",
+    MAX_INPUT_CHARS: env.MAX_INPUT_CHARS ?? "20000",
+    HISTORY_30D_LIMIT: env.HISTORY_30D_LIMIT ?? "100",
     SEARCH_PROVIDER: env.SEARCH_PROVIDER ?? "deepseek",
     VERIFY_PROVIDER: env.VERIFY_PROVIDER ?? "deepseek",
     VERIFY_MAX_ATOMS: env.VERIFY_MAX_ATOMS ?? "8",
@@ -242,7 +248,13 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     const report = await run(pool, runConfig, {
       ...options,
       log: args.json ? undefined : humanLog,
-      ...(args.dryRun ? {} : { notify: (text: string) => notify(text), healthcheck: (state: "start" | "success" | "fail") => pingHealthcheck(state) }),
+      ...(args.dryRun
+        ? {}
+        : {
+            notify: (text: string) => notify(text, notifyDepsFromConfig(runConfig)),
+            healthcheck: (state: "start" | "success" | "fail") =>
+              pingHealthcheck(state, { url: runConfig.HEALTHCHECKS_PING_URL }),
+          }),
     });
 
     if (args.dryRun) {

@@ -118,6 +118,30 @@ describe("maskEnv", () => {
   it("oznacza brakujące klucze", () => {
     expect(maskEnv({}).GEMINI_API_KEY).toBe("not set");
   });
+
+  it("pokazuje nowe zmienne decyzyjne i domyślny model Gemini Pro", () => {
+    const masked = maskEnv({});
+    expect(masked.GEMINI_PRO_MODEL).toBe("gemini-4-hydrogen");
+    expect(masked.DECISION_PROVIDER).toBe("deepseek");
+    expect(masked.DECISION_MODEL).toBe("deepseek-v4-1-flash-1017");
+    expect(masked.DEEPSEEK_BASE_URL).toBe("https://api.deepseek.com");
+    expect(masked.LLM_TIMEOUT_MS).toBe("90000");
+    expect(masked.MAX_INPUT_CHARS).toBe("20000");
+    expect(masked.HISTORY_30D_LIMIT).toBe("100");
+
+    const overridden = maskEnv({
+      DECISION_PROVIDER: "gemini",
+      DECISION_MODEL: "inny",
+      LLM_TIMEOUT_MS: "15000",
+      MAX_INPUT_CHARS: "5000",
+      HISTORY_30D_LIMIT: "20",
+    });
+    expect(overridden.DECISION_PROVIDER).toBe("gemini");
+    expect(overridden.DECISION_MODEL).toBe("inny");
+    expect(overridden.LLM_TIMEOUT_MS).toBe("15000");
+    expect(overridden.MAX_INPUT_CHARS).toBe("5000");
+    expect(overridden.HISTORY_30D_LIMIT).toBe("20");
+  });
 });
 
 describe("runCli", () => {
@@ -161,7 +185,12 @@ describe("runCli", () => {
       DIRECT_DATABASE_URL: "postgres://x",
       GEMINI_API_KEY: "k",
       GEMINI_LITE_MODEL: "lite",
-      GEMINI_PRO_MODEL: "pro",
+      GEMINI_PRO_MODEL: "gemini-4-hydrogen",
+      DECISION_PROVIDER: "deepseek" as const,
+      DECISION_MODEL: "deepseek-v4-1-flash-1017",
+      LLM_TIMEOUT_MS: 90_000,
+      MAX_INPUT_CHARS: 20_000,
+      HISTORY_30D_LIMIT: 100,
       SCRAPINGANT_API_KEY: undefined,
       DEEPSEEK_API_KEY: undefined,
       DEEPSEEK_BASE_URL: "https://api.deepseek.com",

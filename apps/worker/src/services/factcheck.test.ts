@@ -1,8 +1,32 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { R2Atom } from "../prompts.js";
 import { buildClaimQuery, extractClaimEntities, isRelevantEvidence, verifyExternalAtoms } from "./factcheck.js";
 import type { GenerateFn } from "./llm.js";
 import type { SearchResult } from "./search/deepseek.js";
+
+const MODEL_ENV_KEYS = [
+  "DECISION_PROVIDER",
+  "DECISION_MODEL",
+  "GEMINI_LITE_MODEL",
+  "GEMINI_PRO_MODEL",
+  "DEEPSEEK_API_KEY",
+] as const;
+
+let modelEnvSnapshot: Record<string, string | undefined> = {};
+
+// Snapshot + przywrócenie: testy nie mogą trwale kasować env procesu.
+beforeEach(() => {
+  modelEnvSnapshot = Object.fromEntries(MODEL_ENV_KEYS.map((key) => [key, process.env[key]]));
+  for (const key of MODEL_ENV_KEYS) delete process.env[key];
+});
+
+afterEach(() => {
+  for (const [key, value] of Object.entries(modelEnvSnapshot)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
 
 const ATOMS: R2Atom[] = [{ text: "Firma X ma 40% rynku.", type: "external", evidence: "" }];
 
@@ -339,7 +363,7 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
     await verifyExternalAtoms(ATOMS, {
       generate,
       provider: "deepseek",
-      model: "gemini-3.8-flash",
+      model: "gemini-4-hydrogen",
       judgeModel: "gemini-3.1-flash-lite",
       search: async () => results(),
     });
@@ -637,5 +661,62 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
       expect(result.stats?.fetches).toBe(1);
       expect(result.stats?.confirmed).toBe(1);
     }
+  });
+});
+
+describe("verifyExternalAtoms — sędzia R3 (DeepSeek) vs rollout Gemini", () => {
+  it("sędzia domyślnie używa modelu decyzyjnego DeepSeek", async () => {
+    const seen: string[] = [];
+    const judgeGenerate = vi.fn(async ({ model }: { model: string }) => {
+      seen.push(model);
+      return judge("confirmed", 0);
+    }) as unknown as GenerateFn;
+
+    const result = await verifyExternalAtoms(ATOMS, {
+      generate: async () => "{}",
+      judgeGenerate,
+      provider: "deepseek",
+      search: async () => results(),
+    });
+
+    expect(result.status).toBe("ok");
+    expect(seen[0]).toBe("deepseek-v4-1-flash-1017");
+  });
+
+  it("rollback VERIFY_PROVIDER=gemini nie woła sędziego (grounding Gemini Pro)", async () => {
+    let judgeCalled = false;
+    const judgeGenerate = vi.fn(async () => {
+      judgeCalled = true;
+      return judge("confirmed", 0);
+    }) as unknown as GenerateFn;
+    const seen: Array<{ model: string; search?: boolean }> = [];
+
+    const result = await verifyExternalAtoms(ATOMS, {
+      generate: async ({ model, search }) => {
+        seen.push({ model, search });
+        return JSON.stringify({
+          results: [{ claim: "Firma X ma 40% rynku.", verdict: "confirmed", evidence_url: "https://e.com" }],
+        });
+      },
+      judgeGenerate,
+      provider: "gemini",
+    });
+
+    expect(result.status).toBe("ok");
+    expect(judgeCalled).toBe(false);
+    expect(seen[0]).toEqual({ model: "gemini-4-hydrogen", search: true });
+  });
+
+  it("fallback judgeGenerate ?? generate zachowuje przewidywalność testów", async () => {
+    const seen: string[] = [];
+    const generate = vi.fn(async ({ model }: { model: string }) => {
+      seen.push(model);
+      return judge("confirmed", 0);
+    }) as unknown as GenerateFn;
+
+    const result = await verifyExternalAtoms(ATOMS, { generate, provider: "deepseek", search: async () => results() });
+
+    expect(result.status).toBe("ok");
+    expect(seen).toHaveLength(1);
   });
 });

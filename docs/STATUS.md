@@ -25,12 +25,13 @@
 - F3-T3a: `package-lock.json` w roocie monorepo (deterministyczny build Cloudflare Pages, zweryfikowane czystym `npm ci`, Astro 4.16.19 bez zmiany zależności) + 3 pozycje WEB w `plans.md` (`KIEDYŚ`: Astro 5, paginacja, dark mode)
 - F3-T3b: `apps/web` wygląd na wzór starej strony `kombAIn.pl` (paleta `#105c39`/`#257525`/`#f3f6f2`/`#f9faf9`, logo `KombAIn`, 4-pozycyjna nawigacja z dropdownami i menu mobilnym `Escape`, hero z najnowszym artykułem na 33% zielonym pasie, 6 kafelków kategorii z ikonami `-wht/-blk` + SVG DNA i inwersją hover/focus, 2-kolumnowe karty „Najnowsze wpisy” z `DOWIEDZ SIĘ WIĘCEJ →`, jasna stopka), pełna responsywność 320–2560 px, fallback okładek `defaults/{slug}.webp`, TL;DR nad treścią, `TechSummary` tabela/karty, SEO (OG/Twitter/`noindex` 404), `.env.example` bez wartości; 361 unit + 28/28 viewport audit (mock Directus, live `cms.kombain.pl` odroczone do `.env`)
 - Harness wielotrybowy (`Agy` / `Vibe` / `Mix Herdr+Vibe`): kanoniczny rdzeń `.agents/` (symlink `AGENTS.md`, `roles/{worker,shaper,reviewer}.md`, `workflows/atomic-task.md`, `checklists/`, `templates/` przeniesione z roota), `docs/dlugi_i_ryzyka.md`, `docs/instrukcja-harness.md`, 3 izolowane tryby (`.agents/plugins/kombain-harness/`, `.vibe/`, `.agents/plugins/kombain-herdr-vibe/` z `deepseek-v4-1-flash-1017 --thinking high` i uszczelnionym `herdr-vibe-guard.sh`), `Harness-base/` w `.gitignore`, pozycja `BOT (ZeroClaw)` w `plans.md KIEDYŚ`
+- F4-T1: nowe modele runtime (`deepseek-v4-1-flash-1017` przez DeepSeek Chat Completions jako model decyzyjny z rollbackiem `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite` + `gemini-4-hydrogen` jako Redaktor/R1/R2/Repair) oraz hardening wywołań (pełna propagacja `AppConfig`, timeouty `LLM_TIMEOUT_MS` przez `AbortController`, kaskadowe cięcie tekstu `MAX_INPUT_CHARS`, `fetchHistoricalContext30d` z `ORDER BY created_at DESC LIMIT $1` i lazy cache w orchestratorze); 423 unit + 34 PG
 
 ## W trakcie
 - (pusto)
 
 ## Następne (z plans.md TERAZ)
-- OPS (VPS): lokalne A/B + wdrożenie F2-T9b + F2-T10a/b/c i pomiar
+- F4-T2: migracja DDL + `packages/db` pod 30–50 źródeł i kolejkę kandydatów (`sources`, `candidates`, `articles.external_refs` JSONB)
 
 ## Hotfixy po pierwszym runie na VPS
 - dry_run loguje `stage/needsHumanCheck/issues`

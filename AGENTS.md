@@ -16,7 +16,7 @@ Kolejka pracy: `docs/plans.md` (najwyższy `TERAZ`) + `docs/STATUS.md` (dziennik
   2. **Samo Mistral Vibe (`vibe`)** — `.vibe/` (DeepSeek V4.1-Flash-1017 `high`, te same komendy `/`).
   3. **Mix w Herdr (`agy` + `vibe`)** — `.agents/plugins/kombain-herdr-vibe/` (**Gemini 4 Neon High** planuje, kształtuje, weryfikuje i reviewuje; **Mistral Vibe · DeepSeek V4.1-Flash-1017 High** koduje; komendy `/herdr-vibe-*`).
   Pełny opis: `docs/instrukcja-harness.md`.
-- **Runtime (VPS, poza dev-harnessem):** generacja — Google API (`gemini-3.1-flash-lite` bramkarz/dystylacja, `gemini-3.8-flash` redaktor); **research i weryfikacja faktów — DeepSeek Search/Fetch API** (`api.deepseek.com/v1/tools/*`, szeroki zasięg źródeł, fallback SERP przez ScrapingAnt). Review R3 domyślnie DeepSeek + Flash-Lite; `VERIFY_PROVIDER=gemini` jako rollback z groundingiem. Modele dev-harnessu (Neon 4 / DeepSeek V4.1-Flash-1017) NIE są używane na VPS.
+- **Runtime (VPS, poza dev-harnessem):** model decyzyjny (Bramkarz, dystylacja researchu, sędzia R3) — **DeepSeek Chat API (`deepseek-v4-1-flash-1017`)** (`DECISION_PROVIDER=deepseek`; rollback `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite`); model redakcyjny i recenzencki (Redaktor, R1, R2, Repair) — Google API (**`gemini-4-hydrogen`**); **research i weryfikacja faktów — DeepSeek Search/Fetch API** (`api.deepseek.com/v1/tools/*`, szeroki zasięg źródeł, fallback SERP przez ScrapingAnt). Review R3 domyślnie DeepSeek Search/Fetch + sędzia DeepSeek; `VERIFY_PROVIDER=gemini` jako rollback na `gemini-4-hydrogen` z groundingiem. Model dev-harnessu Antigravity (Neon 4) NIE jest używany na VPS.
 
 Remote: `git@github.com:Kacpieee/kombain.git` (SSH). Po każdym tasku: zamknięta pętla `scripts/verify.sh` ↔ `Reviewer` → **1 commit Conventional** → `git push origin`.
 
@@ -41,7 +41,7 @@ Remote: `git@github.com:Kacpieee/kombain.git` (SSH). Po każdym tasku: zamknięt
 | RSS | `rss-parser` |
 | Scrape listy | `ScrapingAnt API` + `cheerio` |
 | Scrape artykułu | `fetch` UA Chrome 10s → fallback ScrapingAnt przy `403/429/CF-Just a moment` → `linkedom + @mozilla/readability` → `sanitize-html` |
-| LLM | `@google/genai`, `gemini-3.1-flash-lite` (gate + dystylacja researchu) + `gemini-3.8-flash` (synteza + review z search grounding); **DeepSeek Search/Fetch** (`api.deepseek.com/v1/tools/*`) do researchu i weryfikacji faktów, fallback SERP (ScrapingAnt + DuckDuckGo HTML), walidacja `zod` |
+| LLM | **DeepSeek Chat API** `deepseek-v4-1-flash-1017` (decyzyjny: gate, dystylacja researchu, sędzia R3; rollback `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite`) + `@google/genai` **`gemini-4-hydrogen`** (Redaktor, R1/R2/Repair, rollback search/verify grounding); **DeepSeek Search/Fetch** (`api.deepseek.com/v1/tools/*`), fallback SERP (ScrapingAnt + DuckDuckGo HTML), walidacja `zod`, timeouty `AbortController` |
 | Media | `sharp` 1200x675 `webp q80` → S3 SDK na R2 `articles/{slug}.webp` + `defaults/{slug}.webp` |
 | Web | Astro 4 + `@astrojs/cloudflare`, `output: "server"` |
 | Lint/test | `tsc --noEmit`, `vitest`, `scripts/db-test.sh` (PG 16 Docker), `scripts/verify.sh` |
@@ -52,12 +52,12 @@ Remote: `git@github.com:Kacpieee/kombain.git` (SSH). Po każdym tasku: zamknięt
 2. **URL:** względne → bezwzględne, strip `utm_*/fbclid/&amp;`, dedup w pamięci + `SELECT 1 FROM articles WHERE source_url=$1` przed scrapem.
 3. **Scrape:** standardowy `fetch` najpierw, ScrapingAnt tylko jako fallback. Licznik `scrape_fallback_used` na run.
 4. **Ekstrakcja:** `og:image` na bok, czysty tekst ≥800 znaków, inaczej `rejected` z `rejection_reason='Tekst zbyt krótki'`. Bez regex-stripów menu/stopek.
-5. **Bramkarz (3.1 Flash-Lite, historia 30d):** schema `{is_duplicate,is_relevant,reason,category: enum 6}`. `is_duplicate||!is_relevant` → `rejected` z `reason`. Kategoria spoza enuma → blokada persist.
-6. **Redaktor (3.8 Flash, 1 szablon × 6 person CATEGORY_PERSONAS):** `content_html` tylko `p/h2/h3/strong/em/ul/ol/li`, `title≤60`, `slug` bez PL, `tldr` 3-5, `tags≤4` lowercase, `tech_summary{podmiot,technologia,cel_wdrozenia}`. Link `Źródło:` doklejany z `source_url` w kodzie, nigdy z LLM. Redaktor zwraca też `external_refs[]` do review.
-7. **Review 3-stopniowe (3.8 Flash, blokujące do `draft`, nie do `rejected`):**
+5. **Bramkarz (`deepseek-v4-1-flash-1017` / rollback `gemini-3.1-flash-lite`, historia 30d z limitem i lazy cache):** schema `{is_duplicate,is_relevant,reason,category: enum 6}`. `is_duplicate||!is_relevant` → `rejected` z `reason`. Kategoria spoza enuma → blokada persist.
+6. **Redaktor (`gemini-4-hydrogen`, 1 szablon × 6 person CATEGORY_PERSONAS):** `content_html` tylko `p/h2/h3/strong/em/ul/ol/li`, `title≤60`, `slug` bez PL, `tldr` 3-5, `tags≤4` lowercase, `tech_summary{podmiot,technologia,cel_wdrozenia}`. Link `Źródło:` doklejany z `source_url` w kodzie, nigdy z LLM. Redaktor zwraca też `external_refs[]` do review.
+7. **Review 3-stopniowe (`gemini-4-hydrogen` dla R1/R2/Repair + DeepSeek dla sędziego R3, blokujące do `draft`, nie do `rejected`):**
    - R1 technical (bez searchu): HTML/meta/struktura. Fail → 1x retry.
    - R2 extract (bez searchu): atomy `supported-by-source/external/inference`. `inference` bez dowodu → do wycięcia.
-   - R3 verify (DeepSeek Search+Fetch + Flash-Lite; rollback `gemini-3.8-flash` z search grounding): tylko atomy `external` → `{confirmed/refuted/uncertain + evidence URL}`. `refuted` → 1× repair Redaktora, `uncertain` → 1× repair, potem `draft` (+ `needs_human_check` dla `uncertain`).
+   - R3 verify (DeepSeek Search+Fetch + sędzia `deepseek-v4-1-flash-1017`; rollback `VERIFY_PROVIDER=gemini` → `gemini-4-hydrogen` z search grounding): tylko atomy `external` → `{confirmed/refuted/uncertain + evidence URL}`. `refuted` → 1× repair Redaktora, `uncertain` → 1× repair, potem `draft` (+ `needs_human_check` dla `uncertain`).
    - **Bounded repair (`REPAIR_MAX_ATTEMPTS=1`):** R1 retry i repair po R2/R3 dostają `EditorFeedback` (poprzedni artykuł + issues). Po repair pełny `R1 → R2 → R3`; publikacja tylko gdy clean. `search_error`/`max_atoms_cap`/błąd LLM/R1 fail = draft bez repair.
 8. **Stany (krytyczne — chroni przed utratą dobrego tematu):**
    - `rejected` = tylko permanentne: za krótki, `is_relevant=false`, `is_duplicate=true`. Dedup blokuje ponowienie.

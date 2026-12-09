@@ -1,7 +1,7 @@
 import { JudgeSchema, R3Schema, buildJudgePrompt, buildR3Prompt } from "../prompts.js";
 import type { EvidenceItem, R2Atom, R3Result } from "../prompts.js";
-import { DEFAULT_EDITOR_MODEL, formatLlmError } from "./llm.js";
-import type { GenerateFn } from "./llm.js";
+import { DEFAULT_EDITOR_MODEL, decisionProviderFromEnv, formatLlmError, resolveDecisionModel } from "./llm.js";
+import type { DecisionProvider, GenerateFn } from "./llm.js";
 import { parseSynthesisJson } from "./ingestion.js";
 import { deepseekFetch, deepseekSearch, serpSearch } from "./search/deepseek.js";
 import type { SearchResult } from "./search/deepseek.js";
@@ -79,12 +79,21 @@ export interface VerifyStats {
 }
 
 export interface FactcheckDeps {
+  /** Generator Gemini (R3 rollback z groundingiem). */
   generate: GenerateFn;
+  /** Generator sędziego R3 (DeepSeek); brak = `generate`. */
+  judgeGenerate?: GenerateFn;
   /** Model ścieżki gemini (grounding); domyślnie GEMINI_PRO_MODEL. */
   model?: string;
-  /** Model sędziego DeepSeek; domyślnie GEMINI_LITE_MODEL (tani). */
+  /** Model sędziego DeepSeek; domyślnie DECISION_MODEL. */
   judgeModel?: string;
   provider?: VerifyProvider;
+  verifyProvider?: VerifyProvider;
+  decisionProvider?: DecisionProvider;
+  geminiApiKey?: string;
+  deepSeekApiKey?: string;
+  deepSeekBaseUrl?: string;
+  scrapingAntKey?: string;
   /** Wstrzykiwane w testach. */
   search?: (query: string) => Promise<SearchResult[]>;
   serp?: (query: string) => Promise<SearchResult[]>;
@@ -104,7 +113,7 @@ const DEFAULT_MAX_ATOMS = 8;
 export async function verifyExternalAtoms(atoms: R2Atom[], deps: FactcheckDeps): Promise<FactcheckOutcome> {
   if (atoms.length === 0) return { status: "ok", result: { results: [] }, stats: emptyStats() };
 
-  const provider = deps.provider ?? (process.env.VERIFY_PROVIDER as VerifyProvider | undefined) ?? "deepseek";
+  const provider = deps.verifyProvider ?? deps.provider ?? (process.env.VERIFY_PROVIDER as VerifyProvider | undefined) ?? "deepseek";
   if (provider === "gemini") return verifyWithGemini(atoms, deps);
   return verifyWithSearch(atoms, deps);
 }
@@ -130,10 +139,16 @@ export function isRelevantEvidence(claim: string, evidence: EvidenceItem): boole
 
 async function verifyWithSearch(atoms: R2Atom[], deps: FactcheckDeps): Promise<FactcheckOutcome> {
   const maxAtoms = deps.maxAtoms ?? parseMaxAtoms(process.env.VERIFY_MAX_ATOMS);
-  const model = deps.judgeModel ?? process.env.GEMINI_LITE_MODEL ?? "gemini-3.1-flash-lite";
-  const search = deps.search ?? ((query: string) => deepseekSearch(query));
-  const serp = deps.serp ?? ((query: string) => serpSearch(query));
-  const fetchPage = deps.fetchPage ?? ((url: string) => deepseekFetch(url));
+  const judgeGenerate = deps.judgeGenerate ?? deps.generate;
+  const model = deps.judgeModel ?? resolveDecisionModel({ provider: deps.decisionProvider ?? decisionProviderFromEnv() });
+  // Search/Fetch/SERP trzymają własne krótkie timeouty (10 s / 15 s) — LLM_TIMEOUT_MS ich nie nadpisuje.
+  const search =
+    deps.search ??
+    ((query: string) => deepseekSearch(query, { apiKey: deps.deepSeekApiKey, baseUrl: deps.deepSeekBaseUrl }));
+  const serp = deps.serp ?? ((query: string) => serpSearch(query, { scrapingAntKey: deps.scrapingAntKey }));
+  const fetchPage =
+    deps.fetchPage ??
+    ((url: string) => deepseekFetch(url, { apiKey: deps.deepSeekApiKey, baseUrl: deps.deepSeekBaseUrl }));
 
   const results: FactcheckVerdict[] = [];
   const stats = emptyStats();
@@ -188,7 +203,7 @@ async function verifyWithSearch(atoms: R2Atom[], deps: FactcheckDeps): Promise<F
     }
 
     try {
-      const judge = await deps.generate({
+      const judge = await judgeGenerate({
         model,
         prompt: buildJudgePrompt([atom.text], relevant),
         responseSchema: JUDGE_RESPONSE_SCHEMA,

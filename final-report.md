@@ -1,48 +1,69 @@
 ## Status
-Done (Mode: [FAST])
+Done (Mode: `[CORE]`)
 
 ## Summary
-Przystosowano wielotrybowy harness z `Harness-base/` do monorepo `kombain.pl` z pełną czystością domenową (zero pozostałości `caloriecalc`/Flutter/Dart). Wdrożono wspólny kanoniczny rdzeń w `.agents/`, rejestr długów `docs/dlugi_i_ryzyka.md`, instrukcję `docs/instrukcja-harness.md` oraz 3 niezależne, nie kolidujące ze sobą tryby: samo Antigravity (`.agents/plugins/kombain-harness/`), samo Mistral Vibe (`.vibe/`) oraz Mix w Herdr (`.agents/plugins/kombain-herdr-vibe/`: Gemini 4 Neon High jako orkiestrator/planista/shaper/reviewer + Mistral Vibe `deepseek-v4-1-flash-1017 --thinking high` jako koder). Dodano `Harness-base/` do `.gitignore`, przeniesiono kanoniczne `checklists/` i `templates/` do `.agents/` (usuwając duplikaty z roota), zostawiono `.opencode/` nietknięte oraz wpisano przyszłego bota 24/7 (ZeroClaw + Telegram) jako pozycję `[CORE]` w `docs/plans.md` (`KIEDYŚ`).
+Wdrożono task `F4-T1` w trybie Mix Herdr+Vibe (Gemini 4 Neon High jako Orkiestrator/Shaper/Reviewer + Mistral Vibe · DeepSeek V4.1-Flash-1017 High jako Koder): model decyzyjny workera (Bramkarz, dystylacja researchu, sędzia R3) został przepięty na DeepSeek Chat API (`deepseek-v4-1-flash-1017`, z rollbackiem `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite`), a model redakcyjno-recenzencki (Redaktor, R1, R2, Repair) na `gemini-4-hydrogen`. Dodatkowo wykonano hardening wywołań: pełną propagację `AppConfig` do serwisów (bez cichego czytania `process.env`), timeouty `LLM_TIMEOUT_MS` z `AbortController`, kaskadowe cięcie tekstu wejściowego (`MAX_INPUT_CHARS`) oraz `fetchHistoricalContext30d` z `ORDER BY created_at DESC LIMIT $1` i lazy cache'em historii 30d w orchestratorze.
 
 ## Changes
-- `.gitignore` — dodano `Harness-base/`
-- `AGENTS.md`, `.agents/AGENTS.md` (symlink `../AGENTS.md`) — ujednolicenie 3 trybów dev-harnessu, trybów `[FAST]`/`[CORE]`, realnego układu plików, obsługi `OPS (użytkownik, VPS)` i `docs/dlugi_i_ryzyka.md`
-- `docs/plans.md`, `docs/STATUS.md`, `docs/dlugi_i_ryzyka.md` (nowy), `docs/instrukcja-harness.md` (nowy)
-- `.agents/workflows/atomic-task.md`, `.agents/roles/{worker,shaper,reviewer}.md`, `.agents/checklists/pre-commit.md`, `.agents/templates/{task-prompt,final-report,escalation}.md` (przeniesione i zaktualizowane; usunięte duplikaty `checklists/` i `templates/` z roota)
-- `.agents/plugins/kombain-harness/` (`plugin.json`, `rules/AGENTS.md`, 4 agenci, 8 skilli `/pomoc`, `/next`, `/fast`, `/core`, `/shape`, `/review`, `/verify`, `/verify-db`)
-- `.vibe/` (4 profile agentów `.vibe/agents/*.toml`, 8 skilli `.vibe/skills/*/SKILL.md`)
-- `.agents/plugins/kombain-herdr-vibe/` (`plugin.json`, `rules/AGENTS.md`, `agents/herdr-vibe-lead.md`, `prompts/vibe-coder.md`, `scripts/herdr-vibe-{coder,guard,state}.sh`, 6 skilli `/herdr-vibe-*`)
 - Branch: `main`
+- Konfiguracja, dokumentacja i CLI:
+  - `.env.example`
+  - `AGENTS.md`
+  - `docs/plans.md`
+  - `docs/STATUS.md`
+  - `apps/worker/src/config.ts`
+  - `apps/worker/src/cli.ts`
+  - `apps/worker/src/index.ts`
+- Adaptery LLM, pipeline, orchestrator i serwisy:
+  - `apps/worker/src/services/llm.ts`
+  - `apps/worker/src/services/research.ts`
+  - `apps/worker/src/services/factcheck.ts`
+  - `apps/worker/src/services/review.ts`
+  - `apps/worker/src/services/media.ts`
+  - `apps/worker/src/services/notify.ts`
+  - `apps/worker/src/pipeline.ts`
+  - `apps/worker/src/orchestrator.ts`
+  - `packages/db/queries.ts`
+- Testy:
+  - `apps/worker/src/config.test.ts`
+  - `apps/worker/src/cli.test.ts`
+  - `apps/worker/src/orchestrator.test.ts`
+  - `apps/worker/src/pipeline.test.ts`
+  - `apps/worker/src/services/llm.test.ts`
+  - `apps/worker/src/services/research.test.ts`
+  - `apps/worker/src/services/factcheck.test.ts`
+  - `apps/worker/src/services/review.verify-max.test.ts`
+  - `apps/worker/src/services/media.test.ts`
+  - `apps/worker/src/services/notify.test.ts`
+  - `apps/worker/src/services/search-timeout.test.ts`
+  - `packages/db/queries.test.ts`
+  - `packages/db/schema.pg.test.ts`
+  - `final-report.md`
 
 ## Verification (liczbowo, z ostatniego przebiegu po wszystkich poprawkach)
-- `bash scripts/verify.sh`: PASS (exit 0)
-- guardrails (sekrety/stage/SQL): PASS
-- `npx tsc --noEmit`: PASS (0 błędów)
-- `npx vitest run`: 361 passed, 0 failed, 33 skipped (`schema.pg.test.ts`, brak zmian DB)
-- PG-docker (`scripts/db-test.sh`): skipped (brak zmian w `packages/db/` i `persist.ts`)
-- Astro build (`apps/web`): PASS
-- Dodatkowa walidacja harnessu:
-  - pozostałości `caloriecalc`/Flutter/Dart: 0 trafień
-  - składnia `bash -n` (3/3 skrypty), `jq empty` (2/2 `plugin.json`), `tomllib` (4/4 `.vibe/agents/*.toml`): PASS
-  - testy regresyjne `herdr-vibe-guard.sh` (allow/deny JSON): 31/31 PASS
-  - `agy agents`: wykryto 5/5 agentów (`herdr-vibe-lead`, `kombain-core`, `kombain-fast`, `reviewer`, `shaper`)
-  - `git check-ignore -v Harness-base`: PASS (`.gitignore:14`)
+- `scripts/verify.sh`: pass (`exit 0`, `RESULT: PASS`)
+- guardrails (sekrety/SQL/prompty): pass (brak sekretów w diffie, SQL parametryzowane `$1`, stage czysty)
+- `tsc --noEmit`: pass (0 błędów)
+- `vitest`: 423 passed, 0 failed, 34 skipped (PG suite uruchamiana przez `scripts/db-test.sh`)
+- PG-docker (`scripts/db-test.sh`, Podman `postgres:16`): 34 passed, 0 failed
+- Astro build (`apps/web`): pass
 
 ## Review Loop Audit (obowiązkowe)
 - Liczba rund Reviewera: 2
 - Przebieg rund:
-  - Runda 1: `Request changes` — 2 blokery (`herdr-vibe-coder.sh`: `print_blocked_viewport` zrzucał `$HERDR_PANE_ID` Orkiestratora zamiast panelu kodera; `herdr-vibe-guard.sh`: `.env.example` bez granicy przepuszczało `.env.example.local`, a `*.env`/`*.key` fałszywie blokowało `rg process.env`, `grep import.meta.env`, `jq -r ".key"`) + 2 drobne uwagi (`cmd_wait` stan `dispatched`/`idle_seq`, literówka w `vibe-coder.md`). Wszystkie naprawione.
-  - Runda 2: `Approve` (wszystkie punkty z Rundy 1 potwierdzone jako `FIXED`, empiryczna weryfikacja guarda + `bash -n` + `git status`/`git diff HEAD`).
-- Ostatni werdykt (po ostatniej edycji plików i ostatnim verify.sh — z jedynym wyjątkiem dopisania nowych `DR-1`/`DR-2` w `docs/dlugi_i_ryzyka.md` po `Approve`): `Approve`
+  - Runda 1: `Request changes` — 6 uwag blokujących (zepsuty rollback `DECISION_PROVIDER=gemini` i brak propagacji modeli do `researchDepsFrom`, realny call HTTPS w `llm.test.ts`, brak `scrapingAntKey` w `pipeline.ts`, `clearTimeout` przed `response.json()` w `llm.ts`, nadpisywanie krótkich timeoutów search/fetch przez `LLM_TIMEOUT_MS`, pominięty `R2_ACCESS_KEY_ID` w `notifyDepsFromConfig`) + 2 uwagi higieniczne (`Number.isFinite(limit)` w `queries.ts`, przywracanie snapshotu `process.env` w testach). Wszystkie poprawione w ciągłej sesji kodera Mistral Vibe i potwierdzone przez `scripts/verify.sh` + `scripts/db-test.sh`.
+  - Runda 2: `Approve` (0 uwag blokujących, 0 nowych `DR-N`).
+- Ostatni werdykt (po ostatniej edycji plików i ostatnim `verify.sh`): `Approve`
 
 ## Risks
-- Dopisano `DR-1` (warianty `<nazwa>.env.<sufiks>` w `herdr-vibe-guard.sh`) oraz `DR-2` (trwały zestaw testów regresyjnych `herdr-vibe-guard.sh`) w `docs/dlugi_i_ryzyka.md`.
-- Smoke-test na żywo panelu Herdr+Vibe (`ensure --fresh` → `prompt PONG` → `stop`) gotowy do uruchomienia na życzenie użytkownika.
+- Brak nowych istotnych długów technicznych wymagających wpisu `DR-N` w `docs/dlugi_i_ryzyka.md`.
+- Uwaga operacyjna przy późniejszym wdrożeniu na VPS: stare wpisy `GEMINI_PRO_MODEL=gemini-3.8-flash` w `deploy/worker.env` na VPS trzeba będzie zaktualizować do `gemini-4-hydrogen` (oraz upewnić się, że `DEEPSEEK_API_KEY` obsługuje `/v1/chat/completions`), inaczej nadpiszą nowy domyślny model z kodu.
 
 ## Out of scope (celowo nietknięte)
-- `apps/web/`, `apps/worker/`, `packages/db/`, `deploy/`, `scripts/verify.sh`, `.opencode/`, `opencode.jsonc`, `Harness-base/` (zignorowane), `kombain pliki/` (zignorowane).
+- Migracja DDL (`packages/db/schema.sql`), kolumny `sources`, tabela `candidates` i `articles.external_refs` (`F4-T2`).
+- Etap 1 i Etap 2 pipeline'u pod 30–50 źródeł (`F4-T3`, `F4-T4`).
+- Frontend `apps/web/` (`F4-T5`).
+- Pliki harnessu (`.agents/`, `.vibe/`, `.opencode/`).
 
 ## Next steps
-- Opcjonalny smoke-test na żywo panelu Mix Herdr+Vibe (`PONG` + `stop`) w bieżącej sesji Herdr.
-- W nowym oknie `agy` lub `vibe` sprawdzić `/pomoc` i `/herdr-vibe-pomoc` (dla `vibe` dodać projekt w `/trusted-folders`).
-- Kontynuować zadania domenowe (OPS na VPS / przywrócenie artykułu w Directusie / `www.kombain.pl` / dalszy rozwój frontendu i workflow).
+- Kolejny najwyższy task w `docs/plans.md → TERAZ`: **`F4-T2 [CORE]`** — migracja DDL + `packages/db` pod 30–50 źródeł i kolejkę kandydatów (`sources`, `candidates`, `articles.external_refs` JSONB, `batchCheckKnownUrls`, `countPublishedLast24h`, poprawka `checkUrlDuplicate` dla `draft`).

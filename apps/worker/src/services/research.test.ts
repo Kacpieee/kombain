@@ -1,7 +1,31 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerateFn } from "./llm.js";
 import { buildResearchQueries, factsFromDistill, normalizeFacts, researchTopic } from "./research.js";
 import type { SearchResult } from "./search/deepseek.js";
+
+const MODEL_ENV_KEYS = [
+  "DECISION_PROVIDER",
+  "DECISION_MODEL",
+  "GEMINI_LITE_MODEL",
+  "GEMINI_PRO_MODEL",
+  "DEEPSEEK_API_KEY",
+] as const;
+
+let modelEnvSnapshot: Record<string, string | undefined> = {};
+
+// Snapshot + przywrócenie: testy nie mogą trwale kasować env procesu.
+beforeEach(() => {
+  modelEnvSnapshot = Object.fromEntries(MODEL_ENV_KEYS.map((key) => [key, process.env[key]]));
+  for (const key of MODEL_ENV_KEYS) delete process.env[key];
+});
+
+afterEach(() => {
+  for (const [key, value] of Object.entries(modelEnvSnapshot)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
 
 const INPUT = {
   title: "Drony RTK w sadownictwie",
@@ -189,5 +213,46 @@ describe("normalizeFacts (ścieżka gemini)", () => {
       source_type: "press",
     }));
     expect(normalizeFacts(input)).toHaveLength(10);
+  });
+});
+
+describe("researchTopic — rozdzielenie generatorów", () => {
+  it("dystylacja domyślnie używa modelu decyzyjnego DeepSeek", async () => {
+    const seen: string[] = [];
+    const search = vi.fn(async () => results());
+    const generate = vi.fn(async ({ model }: { model: string }) => {
+      seen.push(model);
+      return distill([{ claim: "Rynek dronów wzrósł o 20% w 2025 roku.", source_index: 0 }]);
+    }) as unknown as GenerateFn;
+
+    await researchTopic(INPUT, { provider: "deepseek", search, generate });
+
+    expect(seen[0]).toBe("deepseek-v4-1-flash-1017");
+  });
+
+  it("rollback decisionProvider=gemini przełącza dystylację na Gemini Lite", async () => {
+    const seen: string[] = [];
+    const search = vi.fn(async () => results());
+    const generate = vi.fn(async ({ model }: { model: string }) => {
+      seen.push(model);
+      return distill([{ claim: "Rynek dronów wzrósł o 20% w 2025 roku.", source_index: 0 }]);
+    }) as unknown as GenerateFn;
+
+    await researchTopic(INPUT, { provider: "deepseek", decisionProvider: "gemini", search, generate });
+
+    expect(seen[0]).toBe("gemini-3.1-flash-lite");
+  });
+
+  it("ścieżka SEARCH_PROVIDER=gemini używa Gemini Pro (gemini-4-hydrogen)", async () => {
+    const seen: Array<{ model: string; search?: boolean }> = [];
+    const generate = vi.fn(async ({ model, search }: { model: string; search?: boolean }) => {
+      seen.push({ model, search });
+      return JSON.stringify({ facts: [{ claim: "Rynek dronów wzrósł o 20%.", url: "https://e.com", source_type: "press" }] });
+    }) as unknown as GenerateFn;
+
+    const outcome = await researchTopic(INPUT, { provider: "gemini", generate });
+
+    expect(outcome.status).toBe("ok");
+    expect(seen[0]).toEqual({ model: "gemini-4-hydrogen", search: true });
   });
 });

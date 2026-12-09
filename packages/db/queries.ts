@@ -59,12 +59,23 @@ export async function checkUrlDuplicate(db: Queryable, sourceUrl: string): Promi
   return result.rowCount !== null && result.rowCount > 0;
 }
 
-// 3. Kontekst historyczny Bramkarza (30 dni, tylko published)
+// 3. Kontekst historyczny Bramkarza (30 dni, tylko published, twardy limit wierszy)
+export const DEFAULT_HISTORY_30D_LIMIT = 100;
+export const MAX_HISTORY_30D_LIMIT = 500;
+
 export async function fetchHistoricalContext30d(
-  db: Queryable
+  db: Queryable,
+  limit: number = DEFAULT_HISTORY_30D_LIMIT
 ): Promise<Array<{ title: string; tech_summary: unknown }>> {
+  const safeLimit = Number.isFinite(limit)
+    ? Math.min(MAX_HISTORY_30D_LIMIT, Math.max(1, Math.trunc(limit)))
+    : DEFAULT_HISTORY_30D_LIMIT;
   const { rows } = await db.query<{ title: string; tech_summary: unknown }>(
-    `SELECT title, tech_summary FROM articles WHERE status = 'published' AND created_at > NOW() - INTERVAL '30 days'`
+    `SELECT title, tech_summary FROM articles
+     WHERE status = 'published' AND created_at > NOW() - INTERVAL '30 days'
+     ORDER BY created_at DESC
+     LIMIT $1`,
+    [safeLimit]
   );
   return rows;
 }

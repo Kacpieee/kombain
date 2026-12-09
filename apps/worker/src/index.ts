@@ -2,7 +2,7 @@ import { pathToFileURL } from "node:url";
 import { createPool } from "@kombain/db";
 import { loadConfig } from "./config.js";
 import { runOnce } from "./orchestrator.js";
-import { notify, pingHealthcheck } from "./services/notify.js";
+import { notify, notifyDepsFromConfig, pingHealthcheck } from "./services/notify.js";
 
 export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number> {
   const config = loadConfig(env);
@@ -10,8 +10,8 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<number
 
   try {
     const report = await runOnce(pool, config, {
-      notify: (text) => notify(text),
-      healthcheck: (state) => pingHealthcheck(state),
+      notify: (text) => notify(text, notifyDepsFromConfig(config)),
+      healthcheck: (state) => pingHealthcheck(state, { url: config.HEALTHCHECKS_PING_URL }),
     });
     console.log(JSON.stringify({ event: "worker_done", published: report.published, draft: report.draft, rejected: report.rejected, errors: report.errors.length }));
     return 0;

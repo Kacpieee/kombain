@@ -9,6 +9,7 @@ import {
   defaultImageFor,
   processArticleImage,
   renderWebp,
+  uploadToR2,
 } from "./media.js";
 
 async function png(width = 1600, height = 900): Promise<Buffer> {
@@ -153,6 +154,50 @@ describe("processArticleImage", () => {
 
       expect(result.via).toBe("default");
       expect(result.url).toBe(defaultImageFor("Agroenergetyka"));
+    } finally {
+      if (saved.endpoint !== undefined) process.env.R2_ENDPOINT = saved.endpoint;
+      if (saved.bucket !== undefined) process.env.R2_BUCKET = saved.bucket;
+      if (saved.key !== undefined) process.env.R2_ACCESS_KEY_ID = saved.key;
+      if (saved.secret !== undefined) process.env.R2_SECRET_ACCESS_KEY = saved.secret;
+    }
+  });
+});
+
+describe("media — konfiguracja R2 z AppConfig", () => {
+  it("defaultImageFor honoruje publicBaseUrl", () => {
+    expect(defaultImageFor("Agroenergetyka", "https://cdn.example.com/")).toBe(
+      "https://cdn.example.com/defaults/agroenergetyka.webp"
+    );
+    expect(defaultImageFor("Agroenergetyka")).toBe(DEFAULT_CATEGORY_IMAGES.Agroenergetyka);
+  });
+
+  it("fallback obrazu używa R2_PUBLIC_BASE_URL z konfiguracji", async () => {
+    const result = await processArticleImage({
+      slug: "test",
+      ogImage: null,
+      category: "AI i Automatyzacja",
+      r2: { publicBaseUrl: "https://media-test.example.com" },
+    });
+
+    expect(result).toEqual({ url: "https://media-test.example.com/defaults/ai-i-automatyzacja.webp", via: "default" });
+  });
+
+  it("upload bez konfiguracji R2 (pusty obiekt) rzuca czytelny błąd", async () => {
+    const saved = {
+      endpoint: process.env.R2_ENDPOINT,
+      bucket: process.env.R2_BUCKET,
+      key: process.env.R2_ACCESS_KEY_ID,
+      secret: process.env.R2_SECRET_ACCESS_KEY,
+    };
+    delete process.env.R2_ENDPOINT;
+    delete process.env.R2_BUCKET;
+    delete process.env.R2_ACCESS_KEY_ID;
+    delete process.env.R2_SECRET_ACCESS_KEY;
+
+    try {
+      await expect(uploadToR2("articles/x.webp", Buffer.from("x"), "image/webp")).rejects.toThrow(
+        /Brak konfiguracji R2/
+      );
     } finally {
       if (saved.endpoint !== undefined) process.env.R2_ENDPOINT = saved.endpoint;
       if (saved.bucket !== undefined) process.env.R2_BUCKET = saved.bucket;

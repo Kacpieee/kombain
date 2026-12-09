@@ -9,8 +9,9 @@ import type { EditorFeedback, EditorOut, R1Decision, R2Atom, RepairIssue, Resear
 import { verifyExternalAtoms } from "./factcheck.js";
 import type { FactcheckOutcome, VerifyReason, VerifyStats } from "./factcheck.js";
 import { extractClaimEntities, isAcronym, isStoplistedWord, significantWords, stem } from "./search/query.js";
-import { DEFAULT_EDITOR_MODEL, createGenerator, formatLlmError } from "./llm.js";
-import type { GenerateFn } from "./llm.js";
+import { DEFAULT_EDITOR_MODEL, createDecisionGenerator, createGenerator, formatLlmError } from "./llm.js";
+import type { DecisionProvider, GenerateFn } from "./llm.js";
+import type { VerifyProvider } from "./factcheck.js";
 import { parseSynthesisJson } from "./ingestion.js";
 
 export const EDITOR_ALLOWED_TAGS = ["p", "h2", "h3", "strong", "em", "ul", "ol", "li"] as const;
@@ -49,8 +50,19 @@ export type ExternalVerdict = {
 };
 
 export interface ReviewDeps {
+  /** Generator Gemini: Redaktor R1/R2, retry i repair (`gemini-4-hydrogen`). */
   generate?: GenerateFn;
   model?: string;
+  /** Generator sędziego R3 (DeepSeek); brak = `generate`. */
+  judgeGenerate?: GenerateFn;
+  judgeModel?: string;
+  decisionProvider?: DecisionProvider;
+  verifyProvider?: VerifyProvider;
+  geminiApiKey?: string;
+  deepSeekApiKey?: string;
+  deepSeekBaseUrl?: string;
+  scrapingAntKey?: string;
+  timeoutMs?: number;
   /** Fakty z researchu — atomy pokryte briefem nie idą do R3. */
   researchBrief?: ResearchFact[];
   /** Jednorazowy retry Redaktora po failu R1 (AGENTS §2.7). */
@@ -550,8 +562,20 @@ async function reviewOnce(
   deps: ReviewDeps,
   allowR1Retry: boolean
 ): Promise<ReviewOutcome> {
-  const generate = deps.generate ?? createGenerator();
+  const generate = deps.generate ?? createGenerator(deps.geminiApiKey, { timeoutMs: deps.timeoutMs });
   const model = deps.model ?? process.env.GEMINI_PRO_MODEL ?? DEFAULT_EDITOR_MODEL;
+  // Produkcja: `generate` = Gemini, sędzia R3 = DeepSeek. Testy podające tylko `generate` zachowują stare zachowanie.
+  const judgeGenerate =
+    deps.judgeGenerate ??
+    (deps.generate
+      ? deps.generate
+      : createDecisionGenerator({
+          provider: deps.decisionProvider,
+          geminiApiKey: deps.geminiApiKey,
+          deepSeekApiKey: deps.deepSeekApiKey,
+          baseUrl: deps.deepSeekBaseUrl,
+          timeoutMs: deps.timeoutMs,
+        }));
 
   const runR1 =
     deps.runR1 ??
@@ -568,7 +592,19 @@ async function reviewOnce(
   const verify =
     deps.verifyExternal ??
     ((atoms: R2Atom[]) =>
-      verifyExternalAtoms(atoms, { generate, model, maxAtoms: deps.verifyMaxAtoms }));
+      verifyExternalAtoms(atoms, {
+        generate,
+        model,
+        judgeGenerate,
+        judgeModel: deps.judgeModel,
+        provider: deps.verifyProvider,
+        decisionProvider: deps.decisionProvider,
+        geminiApiKey: deps.geminiApiKey,
+        deepSeekApiKey: deps.deepSeekApiKey,
+        deepSeekBaseUrl: deps.deepSeekBaseUrl,
+        scrapingAntKey: deps.scrapingAntKey,
+        maxAtoms: deps.verifyMaxAtoms,
+      }));
 
   let article = articleIn;
   let cleanedHtml = sanitizeEditorHtml(article.content_html);

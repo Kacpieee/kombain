@@ -20,6 +20,33 @@ export interface NotifyDeps {
   secrets?: string[];
 }
 
+/** Podzbiór AppConfig potrzebny do Telegrama — bez czytania `process.env` w runtime. */
+export interface NotifyConfig {
+  TELEGRAM_BOT_TOKEN?: string;
+  TELEGRAM_CHAT_ID?: string;
+  GEMINI_API_KEY?: string;
+  SCRAPINGANT_API_KEY?: string;
+  DEEPSEEK_API_KEY?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+}
+
+/** Deps Telegrama z AppConfig: token/chat_id + lista sekretów do redakcji. */
+export function notifyDepsFromConfig(config: NotifyConfig): NotifyDeps {
+  return {
+    token: config.TELEGRAM_BOT_TOKEN,
+    chatId: config.TELEGRAM_CHAT_ID,
+    secrets: [
+      config.GEMINI_API_KEY,
+      config.SCRAPINGANT_API_KEY,
+      config.DEEPSEEK_API_KEY,
+      config.TELEGRAM_BOT_TOKEN,
+      config.R2_ACCESS_KEY_ID,
+      config.R2_SECRET_ACCESS_KEY,
+    ].filter((value): value is string => typeof value === "string" && value.length > 0),
+  };
+}
+
 let lastSentAt = 0;
 const MIN_INTERVAL_MS = 60_000;
 

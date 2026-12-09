@@ -56,14 +56,43 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     await expect(checkUrlDuplicate(db, "https://a.pl/x")).resolves.toBe(false);
   });
 
-  it("fetchHistoricalContext30d: published z okna 30 dni, bez parametrów", async () => {
+  it("fetchHistoricalContext30d: published z okna 30 dni, ORDER BY + LIMIT $1", async () => {
     const { db, calls } = makeDb();
     await fetchHistoricalContext30d(db);
 
-    expect(calls[0]?.sql).toContain("status = 'published'");
-    expect(calls[0]?.sql).toContain("INTERVAL '30 days'");
-    expect(calls[0]?.sql).toContain("tech_summary");
-    expect(calls[0]?.values).toBeUndefined();
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("status = 'published'");
+    expect(sql).toContain("INTERVAL '30 days'");
+    expect(sql).toContain("tech_summary");
+    expect(sql).toContain("ORDER BY created_at DESC");
+    expect(sql).toContain("LIMIT $1");
+    expect(calls[0]?.values).toEqual([100]);
+  });
+
+  it("fetchHistoricalContext30d: limit klamrowany do 1..500 i zawsze jako $1", async () => {
+    const explicit = makeDb();
+    await fetchHistoricalContext30d(explicit.db, 25);
+    expect(explicit.calls[0]?.values).toEqual([25]);
+
+    const tooBig = makeDb();
+    await fetchHistoricalContext30d(tooBig.db, 9999);
+    expect(tooBig.calls[0]?.values).toEqual([500]);
+
+    const tooSmall = makeDb();
+    await fetchHistoricalContext30d(tooSmall.db, 0);
+    expect(tooSmall.calls[0]?.values).toEqual([1]);
+
+    const fractional = makeDb();
+    await fetchHistoricalContext30d(fractional.db, 12.9);
+    expect(fractional.calls[0]?.values).toEqual([12]);
+
+    const notANumber = makeDb();
+    await fetchHistoricalContext30d(notANumber.db, Number.NaN);
+    expect(notANumber.calls[0]?.values).toEqual([100]);
+
+    const infinite = makeDb();
+    await fetchHistoricalContext30d(infinite.db, Number.POSITIVE_INFINITY);
+    expect(infinite.calls[0]?.values).toEqual([100]);
   });
 
   it("insertRejected: powód w rejection_reason, nie w text_content", async () => {

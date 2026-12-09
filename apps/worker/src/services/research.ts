@@ -1,7 +1,7 @@
 import { DistillSchema, ResearchSchema, buildResearchPrompt, buildDistillPrompt } from "../prompts.js";
 import type { Category, DistillFact, ResearchFact, ResearchInput } from "../prompts.js";
-import { DEFAULT_EDITOR_MODEL, createGenerator, formatLlmError } from "./llm.js";
-import type { GenerateFn } from "./llm.js";
+import { DEFAULT_EDITOR_MODEL, createDecisionGenerator, createGenerator, decisionProviderFromEnv, formatLlmError, resolveDecisionModel } from "./llm.js";
+import type { DecisionProvider, GenerateFn } from "./llm.js";
 import { parseSynthesisJson } from "./ingestion.js";
 import { buildClaimQuery } from "./search/query.js";
 import { deepseekSearch, serpSearch } from "./search/deepseek.js";
@@ -50,6 +50,17 @@ export interface ResearchDeps {
   generate?: GenerateFn;
   model?: string;
   provider?: ResearchProvider;
+  /** Dostawca modelu decyzyjnego (dystylacja) — DeepSeek lub rollback Gemini. */
+  decisionProvider?: DecisionProvider;
+  /** Model dystylacji z AppConfig (zamiast DECISION_MODEL / GEMINI_LITE_MODEL). */
+  decisionModel?: string;
+  /** Model ścieżki grounding z AppConfig (zamiast GEMINI_PRO_MODEL). */
+  geminiModel?: string;
+  geminiApiKey?: string;
+  deepSeekApiKey?: string;
+  deepSeekBaseUrl?: string;
+  scrapingAntKey?: string;
+  timeoutMs?: number;
   /** Wstrzykiwane w testach. */
   search?: (query: string) => Promise<SearchResult[]>;
   serp?: (query: string) => Promise<SearchResult[]>;
@@ -117,7 +128,15 @@ export function factsFromDistill(facts: DistillFact[], results: SearchResult[]):
 
 async function searchAndDistill(input: ResearchInput, deps: ResearchDeps, useSerp = false): Promise<ResearchFact[]> {
   const searches = buildResearchQueries(input);
-  const search = useSerp ? deps.serp ?? ((query: string) => serpSearch(query)) : deps.search ?? ((query: string) => deepseekSearch(query));
+  // `timeoutMs` z AppConfig dotyczy wyłącznie LLM — search/SERP trzymają własne krótkie limity (10 s / 15 s).
+  const search = useSerp
+    ? deps.serp ?? ((query: string) => serpSearch(query, { scrapingAntKey: deps.scrapingAntKey }))
+    : deps.search ??
+      ((query: string) =>
+        deepseekSearch(query, {
+          apiKey: deps.deepSeekApiKey,
+          baseUrl: deps.deepSeekBaseUrl,
+        }));
 
   const batches = await Promise.allSettled(searches.map((query) => search(query)));
   const fulfilled = batches.flatMap((batch) => (batch.status === "fulfilled" ? batch.value : []));
@@ -130,8 +149,17 @@ async function searchAndDistill(input: ResearchInput, deps: ResearchDeps, useSer
   const results = dedupeResults(fulfilled).slice(0, MAX_RESULTS_FOR_DISTILL);
   if (results.length === 0) throw new Error("brak wyników wyszukiwania");
 
-  const generate = deps.generate ?? createGenerator();
-  const model = deps.model ?? process.env.GEMINI_LITE_MODEL ?? "gemini-3.1-flash-lite";
+  const provider = deps.decisionProvider ?? decisionProviderFromEnv();
+  const generate =
+    deps.generate ??
+    createDecisionGenerator({
+      provider,
+      geminiApiKey: deps.geminiApiKey,
+      deepSeekApiKey: deps.deepSeekApiKey,
+      baseUrl: deps.deepSeekBaseUrl,
+      timeoutMs: deps.timeoutMs,
+    });
+  const model = deps.model ?? deps.decisionModel ?? resolveDecisionModel({ provider });
   const raw = await generate({
     model,
     prompt: buildDistillPrompt(
@@ -154,8 +182,8 @@ async function searchAndDistill(input: ResearchInput, deps: ResearchDeps, useSer
 
 /** Stara ścieżka: Gemini Pro + search grounding (rollback przez SEARCH_PROVIDER=gemini). */
 async function researchWithGemini(input: ResearchInput, deps: ResearchDeps): Promise<ResearchOutcome> {
-  const generate = deps.generate ?? createGenerator();
-  const model = deps.model ?? process.env.GEMINI_PRO_MODEL ?? DEFAULT_EDITOR_MODEL;
+  const generate = deps.generate ?? createGenerator(deps.geminiApiKey, { timeoutMs: deps.timeoutMs });
+  const model = deps.model ?? deps.geminiModel ?? process.env.GEMINI_PRO_MODEL ?? DEFAULT_EDITOR_MODEL;
 
   try {
     const raw = await generate({

@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 import pLimit from "p-limit";
-import { fetchActiveSources } from "@kombain/db";
+import { fetchActiveSources, fetchHistoricalContext30d } from "@kombain/db";
 import { clearFailure, getFailure, recordFailure, shouldSkipFailure } from "@kombain/db";
 import type { AppConfig } from "./config.js";
 import { processArticle } from "./pipeline.js";
@@ -54,6 +54,8 @@ export interface OrchestratorDeps {
   /** Wstrzykiwane w testach. */
   notify?: (text: string) => Promise<unknown>;
   healthcheck?: (state: "start" | "success" | "fail") => Promise<unknown>;
+  /** Wstrzykiwane w testach: odczyt historii 30d (domyślnie PG). */
+  fetchHistory?: typeof fetchHistoricalContext30d;
   getFailure?: typeof getFailure;
   recordFailure?: typeof recordFailure;
   clearFailure?: typeof clearFailure;
@@ -69,6 +71,19 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
   const loadSources = deps.loadSources ?? ((db: Pool) => fetchActiveSources(db));
   const ingest = deps.ingest ?? ingestSource;
   const process = deps.process ?? processArticle;
+  const fetchHistory = deps.fetchHistory ?? fetchHistoricalContext30d;
+
+  // Lazy cache historii 30d: jedno zapytanie na run, unieważniane po publikacji.
+  let cachedHistory: Promise<Array<{ title: string; tech_summary: unknown }>> | null = null;
+  const history: typeof fetchHistoricalContext30d = (db, limit) => {
+    if (!cachedHistory) {
+      cachedHistory = fetchHistory(db, limit).catch((error: unknown) => {
+        cachedHistory = null;
+        throw error;
+      });
+    }
+    return cachedHistory;
+  };
 
   const startedAt = now().toISOString();
   const startedMs = now().getTime();
@@ -120,7 +135,10 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     sources.map((source) =>
       limit(async () => {
         try {
-          const result = await ingest(source, { maxLinks });
+          const result = await ingest(source, {
+            maxLinks,
+            ...(config.SCRAPINGANT_API_KEY ? { scrapingAntKey: config.SCRAPINGANT_API_KEY } : {}),
+          });
           if (result.error) {
             report.source_errors += 1;
             log({ event: "source_error", sourceId: source.id, name: source.name, error: result.error });
@@ -209,11 +227,15 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
           const pipelineOptions = options.dryRun
             ? {
                 persist: false,
+                config: cfg,
+                history,
                 verifyMaxAtoms: cfg.VERIFY_MAX_ATOMS,
                 maxRepairAttempts: cfg.REPAIR_MAX_ATTEMPTS,
                 ...(options.url ? { skipDuplicateCheck: true } : {}),
               }
             : {
+                config: cfg,
+                history,
                 notify: options.notify,
                 verifyMaxAtoms: cfg.VERIFY_MAX_ATOMS,
                 maxRepairAttempts: cfg.REPAIR_MAX_ATTEMPTS,
@@ -230,6 +252,9 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
 
         out.processed += 1;
         countOutcome(out, outcome);
+
+        // Świeżo opublikowany artykuł musi wejść do kontekstu kolejnego Bramkarza w tym runie.
+        if (outcome.status === "published") cachedHistory = null;
 
         if (!isDry) {
           try {

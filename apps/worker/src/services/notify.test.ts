@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { formatRunSummary, notify, pingHealthcheck, resetNotifyRateLimit, shouldAlert } from "./notify.js";
+import {
+  formatRunSummary,
+  notify,
+  notifyDepsFromConfig,
+  pingHealthcheck,
+  resetNotifyRateLimit,
+  shouldAlert,
+} from "./notify.js";
 
 const REPORT = {
   sources: 2,
@@ -115,5 +122,61 @@ describe("pingHealthcheck", () => {
       throw new Error("down");
     }) as unknown as typeof fetch;
     await expect(pingHealthcheck("fail", { url: "https://hc/x", fetchImpl })).resolves.toBe(false);
+  });
+});
+
+describe("notifyDepsFromConfig", () => {
+  it("przekazuje token/chat_id i redaguje wszystkie sekrety z AppConfig", async () => {
+    const deps = notifyDepsFromConfig({
+      TELEGRAM_BOT_TOKEN: "bot-token",
+      TELEGRAM_CHAT_ID: "chat-1",
+      GEMINI_API_KEY: "gemini-secret",
+      SCRAPINGANT_API_KEY: "sa-secret",
+      DEEPSEEK_API_KEY: "deepseek-secret",
+      R2_ACCESS_KEY_ID: "r2-access-id",
+      R2_SECRET_ACCESS_KEY: "r2-secret",
+    });
+
+    expect(deps.token).toBe("bot-token");
+    expect(deps.chatId).toBe("chat-1");
+    for (const secret of [
+      "gemini-secret",
+      "sa-secret",
+      "deepseek-secret",
+      "r2-access-id",
+      "r2-secret",
+      "bot-token",
+    ]) {
+      expect(deps.secrets).toContain(secret);
+    }
+  });
+
+  it("redaguje DEEPSEEK_API_KEY i R2_ACCESS_KEY_ID w treści wiadomości", async () => {
+    resetNotifyRateLimit();
+    const sent: string[] = [];
+    const deps = notifyDepsFromConfig({
+      TELEGRAM_BOT_TOKEN: "bot-token",
+      TELEGRAM_CHAT_ID: "chat-1",
+      DEEPSEEK_API_KEY: "deepseek-secret",
+      R2_ACCESS_KEY_ID: "r2-access-id",
+    });
+
+    const ok = await notify("błąd: deepseek-secret + r2-access-id", {
+      ...deps,
+      now: () => 1_000_000,
+      send: async (text) => {
+        sent.push(text);
+      },
+    });
+
+    expect(ok).toBe(true);
+    expect(sent.join(" ")).not.toContain("deepseek-secret");
+    expect(sent.join(" ")).not.toContain("r2-access-id");
+    expect(sent.join(" ")).toContain("[redacted]");
+  });
+
+  it("pomija puste sekrety", () => {
+    const deps = notifyDepsFromConfig({ GEMINI_API_KEY: "", DEEPSEEK_API_KEY: undefined });
+    expect(deps.secrets).toEqual([]);
   });
 });

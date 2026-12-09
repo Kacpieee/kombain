@@ -10,7 +10,12 @@ const CONFIG: AppConfig = {
   DIRECT_DATABASE_URL: "postgres://x",
   GEMINI_API_KEY: "k",
   GEMINI_LITE_MODEL: "lite",
-  GEMINI_PRO_MODEL: "pro",
+  GEMINI_PRO_MODEL: "gemini-4-hydrogen",
+  DECISION_PROVIDER: "deepseek",
+  DECISION_MODEL: "deepseek-v4-1-flash-1017",
+  LLM_TIMEOUT_MS: 90_000,
+  MAX_INPUT_CHARS: 20_000,
+  HISTORY_30D_LIMIT: 100,
   SCRAPINGANT_API_KEY: undefined,
   DEEPSEEK_API_KEY: undefined,
   DEEPSEEK_BASE_URL: "https://api.deepseek.com",
@@ -329,7 +334,11 @@ describe("runOnce", () => {
       log: (event) => events.push(event),
     });
 
-    expect(process.mock.calls[0]?.[2]).toEqual({ persist: false, verifyMaxAtoms: CONFIG.VERIFY_MAX_ATOMS, maxRepairAttempts: CONFIG.REPAIR_MAX_ATTEMPTS });
+    expect(process.mock.calls[0]?.[2]).toMatchObject({
+      persist: false,
+      verifyMaxAtoms: CONFIG.VERIFY_MAX_ATOMS,
+      maxRepairAttempts: CONFIG.REPAIR_MAX_ATTEMPTS,
+    });
     expect(report.dry_run).toBe(1);
   });
 
@@ -633,8 +642,11 @@ describe("runOnce", () => {
     }));
     const notify = vi.fn(async (_text: string) => true);
     const process = vi.fn(
-      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: { persist?: boolean; notify?: unknown }) =>
-        published()
+      async (
+        _pool: Pool,
+        _candidate: RawArticleCandidate,
+        _options?: { persist?: boolean; notify?: unknown; history?: HistoryReader }
+      ) => published()
     );
     const infra = {
       loadSources: async () => [SOURCES[0]!],
@@ -649,11 +661,22 @@ describe("runOnce", () => {
     };
 
     await runOnce(POOL, CONFIG, infra);
-    expect(process.mock.calls[0]?.[2]).toEqual({ notify, verifyMaxAtoms: CONFIG.VERIFY_MAX_ATOMS, maxRepairAttempts: CONFIG.REPAIR_MAX_ATTEMPTS });
+    expect(process.mock.calls[0]?.[2]).toMatchObject({
+      notify,
+      config: CONFIG,
+      verifyMaxAtoms: CONFIG.VERIFY_MAX_ATOMS,
+      maxRepairAttempts: CONFIG.REPAIR_MAX_ATTEMPTS,
+    });
+    expect(process.mock.calls[0]?.[2]?.history).toBeTypeOf("function");
 
     process.mockClear();
     await runOnce(POOL, CONFIG, { ...infra, dryRun: true });
-    expect(process.mock.calls[0]?.[2]).toEqual({ persist: false, verifyMaxAtoms: CONFIG.VERIFY_MAX_ATOMS, maxRepairAttempts: CONFIG.REPAIR_MAX_ATTEMPTS });
+    expect(process.mock.calls[0]?.[2]).toMatchObject({
+      persist: false,
+      config: CONFIG,
+      verifyMaxAtoms: CONFIG.VERIFY_MAX_ATOMS,
+      maxRepairAttempts: CONFIG.REPAIR_MAX_ATTEMPTS,
+    });
   });
 
   it("backoff: link po 3 próbach jest pomijany bez pipeline", async () => {
@@ -887,5 +910,124 @@ describe("runOnce", () => {
     expect(process).toHaveBeenCalledTimes(1);
     expect(report.processed).toBe(1);
     expect(events.some((event) => event.event === "run_processed_limit")).toBe(true);
+  });
+});
+
+type HistoryReader = (db: never, limit?: number) => Promise<Array<{ title: string; tech_summary: unknown }>>;
+
+function historyIngest(urls: string[]) {
+  return vi.fn(async () => ({
+    sourceId: "s1",
+    type: "rss" as const,
+    candidates: urls.map((url) => candidate("s1", url)),
+    error: null,
+  }));
+}
+
+describe("runOnce — lazy cache historii 30d", () => {
+  it("nie odpytuje historii, gdy każdy link odpada na duplikacie URL", async () => {
+    const fetchHistory = vi.fn(async () => [{ title: "Historia", tech_summary: null }]);
+    const process = vi.fn(async (): Promise<ArticleOutcome> => ({ status: "dropped", reason: "url_duplicate" }));
+
+    const report = await runOnce(POOL, CONFIG, {
+      loadSources: async () => [SOURCES[0]!],
+      ingest: historyIngest(["https://x/1", "https://x/2"]),
+      process,
+      fetchHistory,
+      log: () => {},
+    });
+
+    expect(report.dropped_silent).toBe(2);
+    expect(fetchHistory).not.toHaveBeenCalled();
+  });
+
+  it("jedno zapytanie na run dla wielu artykułów bez publikacji", async () => {
+    const fetchHistory = vi.fn<(db: unknown, limit?: number) => Promise<Array<{ title: string; tech_summary: unknown }>>>(
+      async () => [{ title: "Historia", tech_summary: null }]
+    );
+    const process = vi.fn(async (_pool: Pool, _candidate: RawArticleCandidate, options?: { history?: HistoryReader }) => {
+      await options!.history!(POOL as never);
+      await options!.history!(POOL as never);
+      return { status: "draft", articleId: "d", slug: "s", via: "direct" } as ArticleOutcome;
+    });
+
+    const report = await runOnce(POOL, CONFIG, {
+      loadSources: async () => [SOURCES[0]!],
+      ingest: historyIngest(["https://x/1", "https://x/2", "https://x/3"]),
+      process,
+      fetchHistory,
+      getFailure: async () => null,
+      recordFailure: async () => {},
+      clearFailure: async () => {},
+      notify: async () => true,
+      healthcheck: async () => true,
+      log: () => {},
+    });
+
+    expect(report.processed).toBe(3);
+    expect(fetchHistory).toHaveBeenCalledTimes(1);
+    expect(fetchHistory.mock.calls[0]?.[0]).toBe(POOL);
+  });
+
+  it("invaliduje cache po publikacji (kolejny artykuł widzi świeży tekst)", async () => {
+    const fetchHistory = vi.fn(async () => [{ title: "Historia", tech_summary: null }]);
+    const outcomes: ArticleOutcome[] = [
+      { status: "published", articleId: "a", slug: "s", via: "direct", imageVia: "r2" },
+      { status: "draft", articleId: "d", slug: "s", via: "direct" },
+    ];
+    let index = 0;
+    const process = vi.fn(async (_pool: Pool, _candidate: RawArticleCandidate, options?: { history?: HistoryReader }) => {
+      await options!.history!(POOL as never);
+      return outcomes[index++]!;
+    });
+
+    await runOnce(POOL, CONFIG, {
+      loadSources: async () => [SOURCES[0]!],
+      ingest: historyIngest(["https://x/1", "https://x/2"]),
+      process,
+      fetchHistory,
+      getFailure: async () => null,
+      recordFailure: async () => {},
+      clearFailure: async () => {},
+      notify: async () => true,
+      healthcheck: async () => true,
+      log: () => {},
+    });
+
+    expect(fetchHistory).toHaveBeenCalledTimes(2);
+  });
+
+  it("nie cache'uje odrzuconego Promise (kolejny artykuł ponawia odczyt)", async () => {
+    const fetchHistory = vi
+      .fn<() => Promise<Array<{ title: string; tech_summary: unknown }>>>()
+      .mockRejectedValueOnce(new Error("permission denied for table articles"))
+      .mockResolvedValueOnce([{ title: "Historia", tech_summary: null }]);
+    const errors: string[] = [];
+    const process = vi.fn(async (_pool: Pool, _candidate: RawArticleCandidate, options?: { history?: HistoryReader }) => {
+      try {
+        await options!.history!(POOL as never);
+        return { status: "draft", articleId: "d", slug: "s", via: "direct" } as ArticleOutcome;
+      } catch (error) {
+        return { status: "error", stage: "gate", error: (error as Error).message } as ArticleOutcome;
+      }
+    });
+
+    const report = await runOnce(POOL, CONFIG, {
+      loadSources: async () => [SOURCES[0]!],
+      ingest: historyIngest(["https://x/1", "https://x/2"]),
+      process,
+      fetchHistory,
+      getFailure: async () => null,
+      recordFailure: async () => {},
+      clearFailure: async () => {},
+      notify: async () => true,
+      healthcheck: async () => true,
+      log: () => {},
+    });
+
+    errors.push(...report.errors);
+    expect(fetchHistory).toHaveBeenCalledTimes(2);
+    expect(errors.join(" ")).toContain("permission denied");
+    expect(report.draft).toBe(1);
   });
 });

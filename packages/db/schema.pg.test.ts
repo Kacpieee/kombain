@@ -322,6 +322,28 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     expect(titles).not.toContain("Odrzucony");
   });
 
+  it("fetchHistoricalContext30d: ORDER BY created_at DESC + LIMIT $1", async () => {
+    for (let i = 1; i <= 3; i++) {
+      await insertArticle(db, {
+        ...BASE,
+        categoryId,
+        title: `Kontekst ${i}`,
+        slug: `kontekst-${i}`,
+        sourceUrl: `https://a.pl/kontekst-${i}`,
+      });
+      await db.query("UPDATE articles SET created_at = NOW() - INTERVAL '1 day' * $1 WHERE slug = $2", [
+        10 - i,
+        `kontekst-${i}`,
+      ]);
+    }
+
+    const all = await fetchHistoricalContext30d(db as never);
+    expect(all.map((row) => row.title)).toEqual(["Kontekst 3", "Kontekst 2", "Kontekst 1"]);
+
+    const limited = await fetchHistoricalContext30d(db as never, 2);
+    expect(limited.map((row) => row.title)).toEqual(["Kontekst 3", "Kontekst 2"]);
+  });
+
   it("fetchActiveSources: pomija nieaktywne, zwraca name i selector", async () => {
     await insertSource("aktywne-rss", "rss", true);
     await insertSource("nieaktywne-rss", "rss", false);
