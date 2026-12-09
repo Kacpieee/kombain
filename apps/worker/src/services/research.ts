@@ -46,6 +46,21 @@ const DISTILL_RESPONSE_SCHEMA = {
 
 export type ResearchProvider = "deepseek" | "gemini" | "off";
 
+/**
+ * Angielskie terminy kategorii — kwerenda #2 musi trafiać w źródła globalne,
+ * nie tylko polskie (tytuł oryginału bywa w PL, a search po EN zwraca więcej).
+ */
+export const CATEGORY_SEARCH_TERMS_EN: Record<Category, string> = {
+  "AI i Automatyzacja": "agricultural AI automation farm",
+  "Rolnictwo Precyzyjne": "precision agriculture telemetry IoT",
+  "Inteligentne Maszyny i Drony": "agricultural robotics autonomous tractor drone",
+  "Biotechnologia i Nauka": "agricultural biotechnology crop science",
+  Agroenergetyka: "agrivoltaics farm biogas renewable energy",
+  "Biznes AgTech i Prawo": "agtech funding regulation market",
+};
+
+const MAX_RESEARCH_QUERY_LENGTH = 128;
+
 export interface ResearchDeps {
   generate?: GenerateFn;
   model?: string;
@@ -61,6 +76,8 @@ export interface ResearchDeps {
   deepSeekBaseUrl?: string;
   scrapingAntKey?: string;
   timeoutMs?: number;
+  /** Zegar runu (rok w `after:YYYY` nie może być zaszyty na sztywno). */
+  now?: () => Date;
   /** Wstrzykiwane w testach. */
   search?: (query: string) => Promise<SearchResult[]>;
   serp?: (query: string) => Promise<SearchResult[]>;
@@ -91,13 +108,21 @@ export async function researchTopic(input: ResearchInput, deps: ResearchDeps = {
   }
 }
 
-/** Dwie krótkie kwerendy: tytuł oraz kategoria + encje/liczby z tytułu i początku tekstu. */
-export function buildResearchQueries(input: Pick<ResearchInput, "title" | "text" | "category">): string[] {
+/**
+ * Dwie krótkie kwerendy: tytuł oraz EN terminy kategorii + encje/liczby z tytułu i początku tekstu.
+ * Rok w `after:` liczony z daty runu — research nie może gubić świeżych źródeł po zmianie roku.
+ */
+export function buildResearchQueries(
+  input: Pick<ResearchInput, "title" | "text" | "category">,
+  nowDate: Date = new Date()
+): string[] {
   const title = truncate(input.title, 120);
   const claimQuery = buildClaimQuery(`${input.title}. ${truncate(input.text, 400)}`);
-  const suffix = " after:2025";
-  const base = truncateAtWord(`${categoryTerms(input.category)} ${claimQuery}`.trim(), 128 - suffix.length);
-  const second = `${base || categoryTerms(input.category)}${suffix}`;
+  const minYear = nowDate.getUTCFullYear() - 1;
+  const suffix = ` after:${minYear}`;
+  const terms = CATEGORY_SEARCH_TERMS_EN[input.category] ?? input.category;
+  const base = truncateAtWord(`${terms} ${claimQuery}`.trim(), MAX_RESEARCH_QUERY_LENGTH - suffix.length);
+  const second = `${base || terms}${suffix}`;
   return [title, second].filter((query) => query.trim().length > 3);
 }
 
@@ -115,10 +140,12 @@ export function factsFromDistill(facts: DistillFact[], results: SearchResult[]):
     if (seen.has(key)) continue;
 
     seen.add(key);
+    const sourceTitle = typeof source.title === "string" ? source.title.trim().slice(0, 200) : "";
     output.push({
       claim,
       url: source.url,
       source_type: source.site_name ? `search:${source.site_name}` : "search",
+      ...(sourceTitle ? { title: sourceTitle } : {}),
     });
     if (output.length >= MAX_RESEARCH_FACTS) break;
   }
@@ -127,7 +154,7 @@ export function factsFromDistill(facts: DistillFact[], results: SearchResult[]):
 }
 
 async function searchAndDistill(input: ResearchInput, deps: ResearchDeps, useSerp = false): Promise<ResearchFact[]> {
-  const searches = buildResearchQueries(input);
+  const searches = buildResearchQueries(input, deps.now?.());
   // `timeoutMs` z AppConfig dotyczy wyłącznie LLM — search/SERP trzymają własne krótkie limity (10 s / 15 s).
   const search = useSerp
     ? deps.serp ?? ((query: string) => serpSearch(query, { scrapingAntKey: deps.scrapingAntKey }))
@@ -227,10 +254,6 @@ function dedupeResults(results: SearchResult[]): SearchResult[] {
       return true;
     })
     .sort((a, b) => b.authority - a.authority || b.rerank_score - a.rerank_score);
-}
-
-function categoryTerms(category: Category): string {
-  return category;
 }
 
 function truncate(value: string, max: number): string {

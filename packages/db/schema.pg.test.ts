@@ -19,6 +19,7 @@ import {
   expireStaleCandidates,
   fetchClusterCandidates,
   fetchNewCandidates,
+  fetchRecentClusters,
   fetchTopScoredCandidates,
   pruneTerminalCandidates,
   resetStaleProcessingCandidates,
@@ -1151,6 +1152,42 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     expect(limited.map((row) => row.source_url)).toEqual(["https://a.pl/cl-2", "https://a.pl/cl-3"]);
 
     await expect(fetchClusterCandidates(db as never, "   ")).resolves.toEqual([]);
+  });
+
+  it("fetchRecentClusters: tylko scored/processing/done z okna 48h, sort MAX(updated_at) DESC, clamp limitu", async () => {
+    const fresh = await insertCandidateRow({ sourceUrl: "https://a.pl/rc-1", status: "scored", score: 5, clusterKey: "agri-pv" });
+    const processing = await insertCandidateRow({
+      sourceUrl: "https://a.pl/rc-2",
+      status: "processing",
+      score: 6,
+      clusterKey: "drony-rtk",
+    });
+    const done = await insertCandidateRow({ sourceUrl: "https://a.pl/rc-3", status: "done", clusterKey: "agri-pv" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/rc-new", status: "new", clusterKey: "agri-pv" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/rc-skip", status: "skipped", score: 3, clusterKey: "bio" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/rc-rej", status: "rejected", score: 3, clusterKey: "bio" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/rc-null", status: "scored", score: 9 });
+    const stale = await insertCandidateRow({
+      sourceUrl: "https://a.pl/rc-stale",
+      status: "scored",
+      score: 7,
+      clusterKey: "biogaz",
+    });
+
+    // Kolejność wg MAX(updated_at): drony-rtk (-10h) przed agri-pv (-40h); biogaz wypada z okna 48h.
+    await db.query("UPDATE candidates SET updated_at = NOW() - INTERVAL '40 hours' WHERE id = ANY($1::uuid[])", [
+      [fresh, done],
+    ]);
+    await db.query("UPDATE candidates SET updated_at = NOW() - INTERVAL '10 hours' WHERE id = $1", [processing]);
+    await db.query("UPDATE candidates SET updated_at = NOW() - INTERVAL '72 hours' WHERE id = $1", [stale]);
+
+    await expect(fetchRecentClusters(db as never)).resolves.toEqual(["drony-rtk", "agri-pv"]);
+
+    const limited = await fetchRecentClusters(db as never, 48, 1);
+    expect(limited).toEqual(["drony-rtk"]);
+
+    const wider = await fetchRecentClusters(db as never, 96, 50);
+    expect(wider).toEqual(["drony-rtk", "agri-pv", "biogaz"]);
   });
 
   it("updateCandidateStatus: po ids i po urls, pusta tablica nic nie zmienia", async () => {

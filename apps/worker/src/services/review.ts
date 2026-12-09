@@ -46,6 +46,8 @@ export type ExternalVerdict = {
   claim: string;
   verdict: "confirmed" | "refuted" | "uncertain";
   evidence_url: string;
+  /** Tytuł strony-dowodu (do deterministycznego `articles.external_refs`). */
+  evidence_title?: string;
   reason?: VerifyReason;
 };
 
@@ -587,7 +589,13 @@ async function reviewOnce(
     deps.runR2 ??
     (async (article: EditorOut, text: string) =>
       R2Schema.parse(
-        parseSynthesisJson(await generate({ model, prompt: buildR2Prompt(article, text), responseSchema: R2_RESPONSE_SCHEMA }))
+        parseSynthesisJson(
+          await generate({
+            model,
+            prompt: buildR2Prompt(article, text, deps.researchBrief),
+            responseSchema: R2_RESPONSE_SCHEMA,
+          })
+        )
       ).atoms);
   const verify =
     deps.verifyExternal ??
@@ -651,7 +659,9 @@ async function reviewOnce(
   }
   if (atoms.length === 0) return draft("R2", ["R2 nie zwrócił atomów"], article, cleanedHtml);
 
-  const inferences = atoms.filter((atom) => atom.type === "inference" && !hasProof(atom, sourceText));
+  const inferences = atoms.filter(
+    (atom) => atom.type === "inference" && !hasProof(atom, sourceText, deps.researchBrief ?? [])
+  );
   let removedInferences: string[] = [];
   if (inferences.length > 0) {
     const stripped = stripInferences(cleanedHtml, inferences, atoms);
@@ -754,12 +764,16 @@ async function reviewOnce(
   };
 }
 
-/** Dowód inference: min. 20 znaków i realnie obecny w tekście źródłowym (pierwsze 40 znaków). */
-function hasProof(atom: R2Atom, sourceText: string): boolean {
+/**
+ * Dowód inference: min. 20 znaków i realnie obecny w tekście źródłowym albo w ustalonym
+ * fakcie z researchu (pierwsze 40 znaków) — dowód z researchu chroni atom przed wycięciem.
+ */
+function hasProof(atom: R2Atom, sourceText: string, researchFacts: ResearchFact[] = []): boolean {
   const evidence = atom.evidence.trim();
   if (evidence.length < 20 || evidence.split(/\s+/).length < 3) return false;
   const probe = evidence.slice(0, 40).toLowerCase();
-  return sourceText.toLowerCase().includes(probe);
+  if (sourceText.toLowerCase().includes(probe)) return true;
+  return researchFacts.some((fact) => fact.claim.toLowerCase().includes(probe));
 }
 
 /** Atomy external z R2 + deklaracje Redaktora (`external_refs[].type === "external"`), dedupe po treści. */
@@ -784,6 +798,7 @@ function reconcileVerdicts(
     claim: string;
     verdict: ExternalVerdict["verdict"];
     evidence_url: string;
+    evidence_title?: string;
     reason?: VerifyReason;
   }>
 ): ExternalVerdict[] {
@@ -804,7 +819,16 @@ function reconcileVerdicts(
 
     const url = firstEvidenceUrl(matches);
     if (!url) return { claim: atom.text, verdict: "uncertain", evidence_url: "", reason: "no_evidence" };
-    return { claim: atom.text, verdict: "confirmed", evidence_url: url, reason: "confirmed" };
+    const title = matches
+      .map((match) => (typeof match.evidence_title === "string" ? match.evidence_title.trim() : ""))
+      .find((value) => value.length > 0);
+    return {
+      claim: atom.text,
+      verdict: "confirmed",
+      evidence_url: url,
+      reason: "confirmed",
+      ...(title ? { evidence_title: title } : {}),
+    };
   });
 }
 

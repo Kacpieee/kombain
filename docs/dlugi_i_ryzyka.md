@@ -58,9 +58,18 @@
 
 ### DR-4. Filtrowanie `--source-id` dla `candidates` działa w JS dopiero po `LIMIT` w SQL
 - **Priorytet:** Niski | **Obszar:** Worker / DB
-- **Wykryto:** 2026-12-09 (`F4-T3` — Reviewer Runda 1/3 i 2/3)
-- **Lokalizacja:** `apps/worker/src/orchestrator.ts:590-595,642-647`, `packages/db/candidates.ts:149-163,214-248`
-- **Opis problemu:** W trybie diagnostycznym `--source-id <UUID>` orchestrator pobiera najpierw limitowaną paczkę kandydatów (`fetchNewCandidates(pool, TRIAGE_MAX_PER_RUN)` i `fetchTopScoredCandidates(pool, queueLimit)`) ze wszystkich źródeł, a dopiero później filtruje wynik w JS po `c.source_id === deps.sourceId`.
-- **Dlaczego to ryzyko (wpływ):** Przy 30–50 źródłach i dużej kolejce (`> TRIAGE_MAX_PER_RUN` rekordów `new` albo `> 20` wyżej ocenionych rekordów `scored` z innych źródeł) diagnostyczny run `--source-id <UUID>` może zwrócić 0 kandydatów w triage lub Etapie 2, mimo że wskazane źródło ma ocenionych kandydatów w DB.
-- **Proponowana naprawa:** Dodać opcjonalny parametr `sourceId?: string` z predykatem SQL (`($N::uuid IS NULL OR c.source_id = $N::uuid)`) w `fetchNewCandidates` i `fetchTopScoredCandidates` w `packages/db/candidates.ts` oraz przekazywać `deps.sourceId` z `apps/worker/src/orchestrator.ts`.
-- **Jak zweryfikować po naprawie:** Dodać test PG w `packages/db/schema.pg.test.ts` (2 źródła, `limit=1`, wyższy `score` drugiego źródła + filtr `sourceId` zwraca kandydata pierwszego źródła) oraz test unit w `apps/worker/src/orchestrator.test.ts` weryfikujący przekazanie `sourceId` do obu zapytań.
+- **Wykryto:** 2026-12-09 (`F4-T3` / `F4-T4` — Reviewer)
+- **Lokalizacja:** `apps/worker/src/orchestrator.ts:307-318,590-595,642-647`, `packages/db/candidates.ts:149-163,214-271`
+- **Opis problemu:** W trybie diagnostycznym `--source-id <UUID>` orchestrator pobiera najpierw limitowaną paczkę kandydatów (`fetchNewCandidates`, `fetchTopScoredCandidates`, `fetchClusterCandidates`) ze wszystkich źródeł, a dopiero później filtruje wynik w JS po `c.source_id === deps.sourceId`.
+- **Dlaczego to ryzyko (wpływ):** Przy 30–50 źródłach i dużej kolejce (`> TRIAGE_MAX_PER_RUN` rekordów `new`, `> 20` wyżej ocenionych `scored` albo `> 3` kandydatów w klastrze z innych źródeł) diagnostyczny run `--source-id <UUID>` może pominąć kandydatów wskazanego źródła.
+- **Proponowana naprawa:** Dodać opcjonalny parametr `sourceId?: string` z predykatem SQL (`($N::uuid IS NULL OR c.source_id = $N::uuid)`) w `fetchNewCandidates`, `fetchTopScoredCandidates` i `fetchClusterCandidates` w `packages/db/candidates.ts` oraz przekazywać `deps.sourceId` z `apps/worker/src/orchestrator.ts`.
+- **Jak zweryfikować po naprawie:** Dodać test PG w `packages/db/schema.pg.test.ts` (2 źródła, `limit=1`, wyższy `score` drugiego źródła + filtr `sourceId` zwraca kandydata pierwszego źródła) oraz test unit w `apps/worker/src/orchestrator.test.ts` weryfikujący przekazanie `sourceId` do zapytań.
+
+### DR-5. Brzegowe dopasowanie liczb w pre-filtrze R3 (`$25m` i ułamek `0,125`)
+- **Priorytet:** Niski | **Obszar:** LLM-Review
+- **Wykryto:** 2026-12-09 (`F4-T4` — Reviewer Runda 2/3)
+- **Lokalizacja:** `apps/worker/src/services/factcheck.ts:265-267,343`
+- **Opis problemu:** (1) W `NUMERIC_UNIT_FAMILIES` skróty jednoliterowe (`(?:^|[^\d])\d\s?m\b`, `\d\s?b\b`, `\d\s?k\b`) dopasowują wyłącznie 1-cyfrowe zapisy (np. `$2m`), przez co 2-cyfrowy zapis bez pełnego słowa jednostki i bez nazwy własnej (np. `"25 mln USD"` vs `"$25m"`) nie przechodzi pre-filtra `isRelevantEvidence`. (2) W `extractNumericCore` ułamek z trzema cyframi po przecinku zaczynający się od zera (np. `"0,125"`) spełnia `tail.every(g => g.length === 3)` i jest traktowany jako liczba całkowita `"0125"` zamiast ułamka.
+- **Dlaczego to ryzyko (wpływ):** Bardzo niski — w sporadycznych claimach bez nazwy własnej może spowodować `no_evidence` mimo istnienia skróconego zapisu `$25m` lub `0.125` w dowodzie.
+- **Proponowana naprawa:** Zamienić `\d` na `\d+` w `NUMERIC_UNIT_FAMILIES` (linie 265–267) oraz dodać warunek `groups[0] !== "0"` w `extractNumericCore` (linia 343).
+- **Jak zweryfikować po naprawie:** Dodać w `apps/worker/src/services/factcheck.test.ts` testy `isRelevantEvidence` dla `"25 mln USD"` vs `"$25m"` → `true` oraz `"stężenie 0,125 mg/l"` vs `"concentration 0.125 mg/l"` → `true`.

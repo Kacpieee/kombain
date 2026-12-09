@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { R2Atom } from "../prompts.js";
-import { buildClaimQuery, extractClaimEntities, isRelevantEvidence, verifyExternalAtoms } from "./factcheck.js";
+import {
+  buildClaimQuery,
+  buildVerifyQuery,
+  extractClaimEntities,
+  isRelevantEvidence,
+  verifyExternalAtoms,
+} from "./factcheck.js";
 import type { GenerateFn } from "./llm.js";
 import type { SearchResult } from "./search/deepseek.js";
+import { normalizeNumericUnits } from "./search/query.js";
 
 const MODEL_ENV_KEYS = [
   "DECISION_PROVIDER",
@@ -173,11 +180,168 @@ describe("buildClaimQuery / isRelevantEvidence", () => {
   });
 });
 
+describe("buildVerifyQuery — globalna kwerenda R3", () => {
+  it("normalizuje jednostki PL i tłumaczy rdzenie: 250 mln USD → 250 million, przejął → acquisition", () => {
+    const query = buildVerifyQuery("John Deere przejął Bear Flag Robotics za 250 mln USD w 2021 roku");
+
+    expect(query).toContain("250 million");
+    expect(query).toContain("acquisition");
+    expect(query).toContain("2021");
+    expect(query).not.toContain("mln");
+    expect(query).not.toContain("after:");
+    expect(query.length).toBeLessThanOrEqual(128);
+  });
+
+  it("nie dopina after:YYYY (claim może być historyczny)", () => {
+    const query = buildVerifyQuery("Raport z 2019 roku o emisjach w rolnictwie.");
+    expect(query).not.toMatch(/after:\d{4}/);
+    expect(query).toContain("2019");
+  });
+
+  it("brak encji nie zostawia pustej kwerendy", () => {
+    expect(buildVerifyQuery("Inwestycje w akwakulturę rosną").length).toBeGreaterThan(0);
+  });
+});
+
+describe("isRelevantEvidence — jednostki EN i guard małych liczb", () => {
+  it("akceptuje EN dowód „$250 million” dla claimu PL „250 mln USD”", () => {
+    expect(
+      isRelevantEvidence("Firma przejęła start-up za 250 mln USD.", {
+        title: "Acquisition news",
+        url: "https://e.com/deal",
+        summary: "The deal was valued at $250 million.",
+        authority: 3,
+      })
+    ).toBe(true);
+  });
+
+  it("akceptuje EN dowód „3.5 percent” dla claimu PL „3,5%”", () => {
+    expect(
+      isRelevantEvidence("Plon wzrósł o 3,5% w porównaniu z poprzednim sezonem.", {
+        title: "Yield report",
+        url: "https://e.com/yield",
+        summary: "Yields rose by 3.5 percent year over year.",
+        authority: 3,
+      })
+    ).toBe(true);
+  });
+
+  it("mała goła liczba bez nazw własnych w dowodzie nie daje fałszywego true", () => {
+    expect(
+      isRelevantEvidence("Firma X zwiększyła plon o 2 jednostki.", {
+        title: "Weather",
+        url: "https://weather.example",
+        summary: "Temperature rose to 2.0 degrees today.",
+        authority: 1,
+      })
+    ).toBe(false);
+  });
+});
+
+describe("isRelevantEvidence — separatory tysięcy", () => {
+  const evidence = (summary: string, title = "Report") => ({
+    title,
+    url: "https://e.com/x",
+    summary,
+    authority: 3,
+  });
+
+  it("„250,000” to pełna liczba: pasuje do „250 000” i „250000”", () => {
+    const claim = "Areał wzrósł do 250,000 hektarów.";
+
+    expect(isRelevantEvidence(claim, evidence("Total area reached 250 000 ha."))).toBe(true);
+    expect(isRelevantEvidence(claim, evidence("Total area reached 250000 ha."))).toBe(true);
+  });
+
+  it("„1,500 ha” nie pasuje do „1 day ago” (brak trafienia na części tysięcznej)", () => {
+    expect(
+      isRelevantEvidence("Firma zwiększyła areał do 1,500 hektarów.", evidence("The company changed 1 day ago."))
+    ).toBe(false);
+  });
+
+  it("„1,500” dopasowuje wariant „1500”", () => {
+    expect(
+      isRelevantEvidence("Firma zużyła 1,500 litrów paliwa.", evidence("Diesel use was 1500 litres in total."))
+    ).toBe(true);
+  });
+
+  it("„3,5%” dopasowuje „3.5 percent”", () => {
+    expect(
+      isRelevantEvidence("Plon wzrósł o 3,5% w porównaniu z poprzednim sezonem.", evidence("Yields rose by 3.5 percent year over year."))
+    ).toBe(true);
+  });
+});
+
+describe("isRelevantEvidence — małe liczby z jednostką", () => {
+  const evidence = (summary: string, title = "Report") => ({
+    title,
+    url: "https://e.com/y",
+    summary,
+    authority: 3,
+  });
+
+  it("„2 mln USD” nie pasuje do gołej cyfry bez jednostki", () => {
+    expect(isRelevantEvidence("Firma wydała 2 mln USD.", evidence("Add 2 cups of flour and bake.", "Recipe"))).toBe(false);
+  });
+
+  it("„2 mln USD” pasuje do „$2 million”", () => {
+    expect(
+      isRelevantEvidence("Firma wydała 2 mln USD.", evidence("Company raised $2 million in seed funding.", "Funding"))
+    ).toBe(true);
+  });
+
+  it("„3%” nie pasuje do „3 simple tips” (brak jednostki w dowodzie)", () => {
+    expect(isRelevantEvidence("Spadek o 3% w sezonie.", evidence("3 simple tips for gardening.", "Gardening"))).toBe(false);
+  });
+
+  it("„3%” pasuje do „3 percent”", () => {
+    expect(isRelevantEvidence("Spadek o 3% w sezonie.", evidence("Yield dropped by 3 percent this season."))).toBe(true);
+  });
+});
+
+describe("normalizeNumericUnits — kropka po „tys.”", () => {
+  it("pochłania kropkę po „tys.” w środku i na końcu zdania", () => {
+    expect(normalizeNumericUnits("50 tys. ha")).toBe("50 thousand ha");
+    expect(normalizeNumericUnits("50 tys.")).toBe("50 thousand");
+    expect(normalizeNumericUnits("50 tys ha")).toBe("50 thousand ha");
+  });
+
+  it("nie rusza słów „tysiąc”/„tysięczny”", () => {
+    expect(normalizeNumericUnits("tysiąc hektarów")).toBe("tysiąc hektarów");
+    expect(normalizeNumericUnits("tysięczny raz")).toBe("tysięczny raz");
+  });
+
+  it("buildVerifyQuery dla „50 tys. ha” nie zostawia wiszącej kropki", () => {
+    const query = buildVerifyQuery("Firma kupiła 50 tys. ha ziemi.");
+    expect(query).toContain("50 thousand");
+    expect(query).not.toContain("thousand.");
+  });
+});
+
 describe("verifyExternalAtoms — relevance gate i statystyki", () => {
-  it("nietrafny DeepSeek → SERP po trafny dowód", async () => {
+  it("0 trafnych dowodów przy zdrowej odpowiedzi DeepSeek → SERP NIE jest wołany", async () => {
     const search = vi.fn(async () => [
       { ...results()[0]!, title: "Pogoda", summary: "Prognoza opadów.", site_name: "weather.example" },
     ]);
+    const serp = vi.fn(async () => results());
+    const generate = vi.fn(async () => judge("confirmed", 0)) as unknown as GenerateFn;
+
+    const result = await verifyExternalAtoms(ATOMS, { generate, provider: "deepseek", search, serp });
+
+    expect(serp).not.toHaveBeenCalled();
+    expect(result.status).toBe("ok");
+    if (result.status === "ok") {
+      expect(result.result.results[0]?.verdict).toBe("uncertain");
+      expect(result.result.results[0]?.reason).toBe("no_evidence");
+      expect(result.stats?.serp).toBe(0);
+      expect(result.stats?.uncertain).toBe(1);
+    }
+  });
+
+  it("wyjątek DeepSeek Search → dokładnie jedno wołanie SERP (awaryjny fallback)", async () => {
+    const search = vi.fn(async () => {
+      throw new Error("502 search unavailable");
+    });
     const serp = vi.fn(async () => results());
     const generate = vi.fn(async () => judge("confirmed", 0)) as unknown as GenerateFn;
 
@@ -222,7 +386,7 @@ describe("verifyExternalAtoms — relevance gate i statystyki", () => {
     expect(query.length).toBeLessThanOrEqual(128);
   });
 
-  it("wiring: search dostaje buildClaimQuery, nie slice(0,128) claimu", async () => {
+  it("wiring: search dostaje buildVerifyQuery, nie slice(0,128) claimu", async () => {
     const padding = Array.from({ length: 20 }, (_, i) => `slowo${i}`).join(" ");
     const longClaim = `Analiza ${padding} NOAA 2021 akwakultura.`;
     expect(longClaim.length).toBeGreaterThan(128);
@@ -235,7 +399,7 @@ describe("verifyExternalAtoms — relevance gate i statystyki", () => {
     await verifyExternalAtoms([atom], { generate, provider: "deepseek", search });
 
     const query = search.mock.calls[0]?.[0] ?? "";
-    expect(search).toHaveBeenCalledWith(buildClaimQuery(longClaim));
+    expect(search).toHaveBeenCalledWith(buildVerifyQuery(longClaim));
     expect(query).not.toBe(longClaim.slice(0, 128));
     expect(query).toContain("NOAA");
     expect(query).toContain("2021");
@@ -298,6 +462,7 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
         verdict: "confirmed",
         evidence_url: "https://example.com/raport",
         reason: "confirmed",
+        evidence_title: "Raport rynkowy",
       });
     }
     expect(search).toHaveBeenCalledTimes(1);
@@ -371,7 +536,7 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
     expect(seenModel).toBe("gemini-3.1-flash-lite");
   });
 
-  it("Fetch padnie przy pustych summary → SERP ratuje dowód", async () => {
+  it("Fetch padnie przy pustych summary bez błędu DeepSeek → brak SERP, uncertain no_evidence", async () => {
     let judgeCalled = false;
     const generate = vi.fn(async () => {
       judgeCalled = true;
@@ -391,13 +556,14 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
 
     expect(result.status).toBe("ok");
     if (result.status === "ok") {
-      expect(result.result.results[0]?.verdict).toBe("confirmed");
-      expect(result.stats?.confirmed).toBe(1);
+      expect(result.result.results[0]?.verdict).toBe("uncertain");
+      expect(result.result.results[0]?.reason).toBe("no_evidence");
       expect(result.stats?.fetches).toBe(0);
-      expect(result.stats?.serp).toBe(1);
+      expect(result.stats?.serp).toBe(0);
+      expect(result.stats?.uncertain).toBe(1);
     }
-    expect(judgeCalled).toBe(true);
-    expect(serp).toHaveBeenCalledTimes(1);
+    expect(judgeCalled).toBe(false);
+    expect(serp).not.toHaveBeenCalled();
   });
 
   it("VERIFY_MAX_ATOMS=\"1\" tnie do jednego atomu", async () => {
@@ -447,6 +613,7 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
         verdict: "confirmed",
         evidence_url: "https://second.example",
         reason: "confirmed",
+        evidence_title: "Raport rynkowy",
       });
     }
   });
@@ -510,10 +677,10 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
     }
   });
 
-  it("SERP zwraca nietrafne dowody → uncertain + stats", async () => {
-    const search = vi.fn(async () => [
-      { ...results()[0]!, title: "Pogoda", summary: "Prognoza opadów.", site_name: "weather.example" },
-    ]);
+  it("błąd DeepSeek + nietrafny SERP → uncertain/search_error bez sędziego (SERP to tylko fallback)", async () => {
+    const search = vi.fn(async () => {
+      throw new Error("502 search unavailable");
+    });
     const serp = vi.fn(async () => [
       { ...results()[0]!, title: "Sport", summary: "Wyniki meczu.", site_name: "sport.example" },
     ]);
@@ -529,14 +696,16 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
     expect(result.status).toBe("ok");
     if (result.status === "ok") {
       expect(result.result.results[0]?.verdict).toBe("uncertain");
-      expect(result.result.results[0]?.reason).toBe("no_evidence");
+      expect(result.result.results[0]?.reason).toBe("search_error");
       expect(result.stats?.uncertain).toBe(1);
       expect(result.stats?.serp).toBe(1);
     }
   });
 
-  it("SERP z pustym summary → Fetch przed sędzią", async () => {
-    const search = vi.fn(async () => [] as SearchResult[]);
+  it("SERP z pustym summary → Fetch przed sędzią (fallback po błędzie DeepSeek)", async () => {
+    const search = vi.fn(async (): Promise<SearchResult[]> => {
+      throw new Error("502 search unavailable");
+    });
     const serp = vi.fn(async () => [
       {
         ...results()[0]!,
@@ -560,7 +729,9 @@ describe("verifyExternalAtoms — deepseek (search + lite judge)", () => {
   });
 
   it("SERP z pustym summary i nieudanym Fetch → uncertain, bez sędziego", async () => {
-    const search = vi.fn(async () => [] as SearchResult[]);
+    const search = vi.fn(async (): Promise<SearchResult[]> => {
+      throw new Error("502 search unavailable");
+    });
     const serp = vi.fn(async () => [
       { ...results()[0]!, url: "https://serp.example/b", title: "Firma X", summary: "", snippet: "" },
     ]);

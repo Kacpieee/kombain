@@ -154,6 +154,117 @@ export function buildClaimQuery(claim: string): string {
   return query;
 }
 
+/**
+ * Kwerenda weryfikacji R3: claim bywa historyczny, więc bez `after:YYYY`.
+ * Priorytet: cytat → znormalizowane liczby/jednostki → nazwy własne → terminy EN → reszta słów.
+ */
+export function buildVerifyQuery(claim: string): string {
+  const source = typeof claim === "string" ? claim : "";
+  const entities = extractClaimEntities(source);
+  const quoted = entities.quoted[0] ?? "";
+  const quotedLower = quoted.toLowerCase();
+  const normalizedSource = normalizeNumericUnits(source);
+  const numeric = extractClaimEntities(normalizedSource)
+    .numeric.map((value) => withFollowingUnitWord(value, normalizedSource))
+    .filter((value) => value.toLowerCase() !== quotedLower);
+  const proper = entities.proper.filter((value) => value.toLowerCase() !== quotedLower);
+  const translated = translateTerms(source);
+
+  const parts = [...(quoted ? [`"${quoted}"`] : []), ...numeric, ...proper, ...translated];
+  const used = new Set(parts.map((part) => normalizeWord(part)));
+  const rest = significantWords(source)
+    .filter((word) => !used.has(word))
+    .slice(0, parts.length > 0 ? 3 : 8);
+
+  const seen = new Set<string>();
+  let query = "";
+  for (const part of [...parts, ...rest]) {
+    const trimmed = part.trim();
+    const key = trimmed.toLowerCase();
+    if (!trimmed || seen.has(key)) continue;
+    const candidate = query ? `${query} ${trimmed}` : trimmed;
+    if (candidate.length > MAX_QUERY_LENGTH) continue;
+    seen.add(key);
+    query = candidate;
+  }
+
+  if (!query) query = buildClaimQuery(source);
+  return query;
+}
+
+/** Polskie jednostki i separatory → forma EN (250 mln USD → 250 million USD, 3,5% → 3.5%). */
+export function normalizeNumericUnits(text: string): string {
+  const source = typeof text === "string" ? text : "";
+  return source
+    .replace(/(\d),(\d)/g, "$1.$2")
+    .replace(/\bmln\b/gi, "million")
+    .replace(/\bmld\b/gi, "billion")
+    .replace(/\btys(?:\.(?!\w)|\b)/gi, "thousand");
+}
+
+/** Mały, deterministyczny słownik rdzeni PL→EN (domenowe terminy AgTech). */
+const PL_EN_TERMS: Array<[RegExp, string]> = [
+  [/przej|przeją|nabyci/i, "acquisition"],
+  [/finansow|runda|inwestycj/i, "funding"],
+  [/rozporządz|dyrektyw|regulacj/i, "regulation"],
+  [/badani|raport/i, "study"],
+  [/dotacj|grant/i, "grant"],
+  [/wzrost/i, "growth"],
+  [/spadek/i, "decline"],
+  [/emisj/i, "emissions"],
+  [/plon/i, "yield"],
+  [/rolnictw/i, "agriculture"],
+  [/dron/i, "drone"],
+  [/autonomiczn/i, "autonomous"],
+  [/satelit/i, "satellite"],
+  [/biogaz/i, "biogas"],
+  [/fotowoltaik|agrivolta/i, "agrivoltaics"],
+  [/robot/i, "robotics"],
+  [/oprogramow/i, "software"],
+  [/czujnik|sensor/i, "sensor"],
+  [/bakteri|mikrobi/i, "microbiome"],
+  [/genety|crispr/i, "genetics"],
+  [/nawodn|irygac|nawadnia/i, "irrigation"],
+  [/nawoz|fertyl/i, "fertilizer"],
+  [/pszenic|zboż/i, "wheat"],
+  [/mlecz|krow/i, "dairy"],
+  [/hodowl|zwierz/i, "livestock"],
+  [/szkodnik/i, "pest"],
+  [/chorob|patogen/i, "disease"],
+  [/gleb/i, "soil"],
+  [/klimat|dwutlenek/i, "climate"],
+  [/magazyn|bateri|akumulator/i, "storage"],
+  [/wodór|wodor/i, "hydrogen"],
+  [/energetyk|energii/i, "energy"],
+  [/precyzyjn/i, "precision"],
+  [/gospodarstw/i, "farm"],
+  [/technolog/i, "technology"],
+];
+
+/** „250” po normalizacji jednostek → „250 million” (liczba z jednostką to mocniejszy sygnał w query). */
+function withFollowingUnitWord(value: string, claim: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return trimmed;
+  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`${escaped}\\s+(million|billion|thousand)`, "i").exec(claim);
+  return match ? `${trimmed} ${match[1]!.toLowerCase()}` : trimmed;
+}
+
+function translateTerms(claim: string): string[] {
+  const terms: string[] = [];
+  for (const [pattern, term] of PL_EN_TERMS) {
+    if (pattern.test(claim) && !terms.includes(term)) terms.push(term);
+  }
+  return terms;
+}
+
+function normalizeWord(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
 export function significantWords(text: string): string[] {
   return text
     .toLowerCase()

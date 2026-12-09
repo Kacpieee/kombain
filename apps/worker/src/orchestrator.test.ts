@@ -128,6 +128,15 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
     return out.slice(0, limit);
   };
 
+  const fetchClusterCandidates: Dep<"fetchClusterCandidates"> = async (_db, clusterKey, limit = 3) => {
+    const key = clusterKey.trim().toLowerCase();
+    return rows
+      .filter((row) => row.cluster_key === key && row.status === "scored")
+      .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.order - b.order)
+      .slice(0, limit)
+      .map(strip);
+  };
+
   const updateCandidateStatus: Dep<"updateCandidateStatus"> = async (_db, selector, status) => {
     const targets =
       "ids" in selector
@@ -143,6 +152,7 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
     status: CandidateStatus;
     score?: number;
     originalTitle?: string;
+    clusterKey?: string | null;
   }): FakeCandidateRow => {
     seq += 1;
     const stamp = new Date();
@@ -157,7 +167,7 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
       score: input.score ?? null,
       score_reason: "seed",
       category: null,
-      cluster_key: null,
+      cluster_key: input.clusterKey ?? null,
       created_at: stamp,
       updated_at: stamp,
       source_priority: 5,
@@ -178,6 +188,7 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
       fetchNewCandidates,
       saveCandidateScores,
       fetchTopScoredCandidates,
+      fetchClusterCandidates,
       updateCandidateStatus,
     },
   };
@@ -191,6 +202,7 @@ function defaultInfra(store = fakeStore()): OrchestratorDeps {
     batchCheckKnownUrls: async () => new Set<string>(),
     markSourceChecked: async () => {},
     recordSourceError: async () => ({ consecutive_errors: 1, is_active: true }),
+    fetchRecentClusters: async () => [],
     resetStaleProcessingCandidates: async () => 0,
     expireStaleCandidates: async () => 0,
     pruneTerminalCandidates: async () => 0,
@@ -1847,5 +1859,329 @@ describe("runOnce — dry-run i --url (F4-T3)", () => {
     expect(process).toHaveBeenCalledTimes(1);
     expect(report.published).toBe(1);
     expect(report.links).toBe(1);
+  });
+});
+
+describe("runOnce — spójność klastrów (F4-T4)", () => {
+  const triageScores = (items: TriageCandidateInput[]): { scores: CandidateScoreInput[]; clusters: string[] } => ({
+    scores: items.map<CandidateScoreInput>((item) => ({
+      id: item.id,
+      score: 8,
+      scoreReason: "fake",
+      category: null,
+      clusterKey: null,
+      status: "scored",
+    })),
+    clusters: [],
+  });
+
+  it("fetchRecentClusters trafia do triage jako existingClusters", async () => {
+    const seen: Array<string[] | undefined> = [];
+    const triage: Dep<"triage"> = async (items, deps) => {
+      seen.push(deps?.existingClusters);
+      const { scores, clusters } = triageScores(items);
+      return { scores, scoredCount: items.length, skippedCount: 0, missingCount: 0, clusters, errors: [] };
+    };
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      fetchRecentClusters: async (_db, hours, limit) => {
+        expect(hours).toBe(48);
+        expect(limit).toBe(50);
+        return ["agri-pv", "drony-rtk"];
+      },
+      triage,
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process: vi.fn(async () => published()),
+      log: () => {},
+    });
+
+    expect(seen[0]).toEqual(["agri-pv", "drony-rtk"]);
+  });
+
+  it("błąd fetchRecentClusters → fail-open ([] + event recent_clusters_error)", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const seen: Array<string[] | undefined> = [];
+    const triage: Dep<"triage"> = async (items, deps) => {
+      seen.push(deps?.existingClusters);
+      const { scores, clusters } = triageScores(items);
+      return { scores, scoredCount: items.length, skippedCount: 0, missingCount: 0, clusters, errors: [] };
+    };
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      fetchRecentClusters: async () => {
+        throw new Error("permission denied for table candidates");
+      },
+      triage,
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1"]),
+      process: vi.fn(async () => published()),
+      log: (event) => events.push(event),
+    });
+
+    expect(report.published).toBe(1);
+    expect(seen[0]).toEqual([]);
+    expect(events.some((event) => event.event === "recent_clusters_error")).toBe(true);
+  });
+});
+
+describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
+  function clusterStore() {
+    const store = fakeStore();
+    const leader = store.seed({ sourceId: "s1", sourceUrl: "https://x/lead", status: "scored", score: 9, clusterKey: "agri-pv" });
+    const e1 = store.seed({ sourceId: "s2", sourceUrl: "https://x/e1", status: "scored", score: 7, clusterKey: "agri-pv" });
+    const e2 = store.seed({ sourceId: "s3", sourceUrl: "https://x/e2", status: "scored", score: 6, clusterKey: "agri-pv" });
+    const e3 = store.seed({ sourceId: "s4", sourceUrl: "https://x/e3", status: "scored", score: 5, clusterKey: "agri-pv" });
+    return { store, leader, extras: [e1, e2, e3] };
+  }
+
+  function additionalFrom(process: ReturnType<typeof vi.fn>): RawArticleCandidate[] {
+    return (process.mock.calls[0]?.[2]?.additionalCandidates ?? []) as RawArticleCandidate[];
+  }
+
+  it("lider + max 2 różne źródła klastra, bez duplikacji lidera", async () => {
+    const { store, leader, extras } = clusterStore();
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) => published()
+    );
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      loadSources: async () => [],
+      process,
+      log: () => {},
+    });
+
+    expect(process).toHaveBeenCalledTimes(1);
+    expect(additionalFrom(process).map((entry) => entry.sourceUrl)).toEqual(["https://x/e1", "https://x/e2"]);
+    expect(additionalFrom(process).some((entry) => entry.sourceUrl === leader.source_url)).toBe(false);
+    // Wariant A: temat zamknięty → lider i źródła dodatkowe w stanie 'done', reszta klastra nietknięta
+    expect(leader.status).toBe("done");
+    expect(extras[0]!.status).toBe("done");
+    expect(extras[1]!.status).toBe("done");
+    expect(extras[2]!.status).toBe("scored");
+    expect(report.published).toBe(1);
+  });
+
+  it("klaster z jednym źródłem: 'processing' ustawiane dokładnie raz (bez podwójnego UPDATE)", async () => {
+    const store = fakeStore();
+    store.seed({ sourceId: "s1", sourceUrl: "https://x/lead", status: "scored", score: 9, clusterKey: "agri-pv" });
+    const updateStatus = vi.fn(store.deps.updateCandidateStatus);
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) => published()
+    );
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      updateCandidateStatus: updateStatus,
+      loadSources: async () => [],
+      process,
+      log: () => {},
+    });
+
+    const processingCalls = updateStatus.mock.calls.filter((call) => call[2] === "processing");
+    expect(processingCalls).toHaveLength(1);
+    expect(processingCalls[0]?.[1]).toEqual({ ids: ["cand-1"] });
+  });
+
+  it("źródła dodatkowe dostają własne 'processing' (lider nie jest powtarzany)", async () => {
+    const { store } = clusterStore();
+    const updateStatus = vi.fn(store.deps.updateCandidateStatus);
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) => published()
+    );
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      updateCandidateStatus: updateStatus,
+      loadSources: async () => [],
+      process,
+      log: () => {},
+    });
+
+    const processingSelectors = updateStatus.mock.calls
+      .filter((call) => call[2] === "processing")
+      .map((call) => call[1]);
+    expect(processingSelectors).toEqual([{ ids: ["cand-1"] }, { ids: ["cand-2", "cand-3"] }]);
+  });
+
+  it("--source-id filtruje dodatkowe źródła do wskazanego źródła", async () => {
+    const store = fakeStore();
+    store.seed({ sourceId: "s1", sourceUrl: "https://x/lead", status: "scored", score: 9, clusterKey: "agri-pv" });
+    store.seed({ sourceId: "s1", sourceUrl: "https://x/e1", status: "scored", score: 7, clusterKey: "agri-pv" });
+    const other = store.seed({ sourceId: "s2", sourceUrl: "https://x/e2", status: "scored", score: 6, clusterKey: "agri-pv" });
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) => published()
+    );
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      sourceId: "s1",
+      loadSources: async () => [SOURCES[0]!],
+      process,
+      log: () => {},
+    });
+
+    expect(additionalFrom(process).map((entry) => entry.sourceUrl)).toEqual(["https://x/e1"]);
+    expect(other.status).toBe("scored");
+  });
+
+  it("źródło dodatkowe w failure_backoff → skipped i pominięte", async () => {
+    const { store, extras } = clusterStore();
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) => published()
+    );
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      loadSources: async () => [],
+      process,
+      getFailure: async (_db, sourceUrl) => (sourceUrl === "https://x/e1" ? failureRow(3) : null),
+      log: () => {},
+    });
+
+    // Backoff usuwa e1 z listy, więc lider dostaje dwa kolejne zdrowe źródła (limit 2).
+    expect(additionalFrom(process).map((entry) => entry.sourceUrl)).toEqual(["https://x/e2", "https://x/e3"]);
+    expect(extras[0]!.status).toBe("skipped");
+    expect(extras[1]!.status).toBe("done");
+    expect(extras[2]!.status).toBe("done");
+  });
+
+  it("błąd fetchClusterCandidates → fail-open (bez dodatkowych źródeł, event cluster_fetch_error)", async () => {
+    const { store } = clusterStore();
+    const events: Array<Record<string, unknown>> = [];
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides) => published()
+    );
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      fetchClusterCandidates: async () => {
+        throw new Error("permission denied for table candidates");
+      },
+      loadSources: async () => [],
+      process,
+      log: (event) => events.push(event),
+    });
+
+    expect(additionalFrom(process)).toEqual([]);
+    expect(report.published).toBe(1);
+    expect(events.some((event) => event.event === "cluster_fetch_error")).toBe(true);
+  });
+
+  const stateCases: Array<{ name: string; outcome: () => ArticleOutcome; expected: CandidateStatus }> = [
+    { name: "published → done", outcome: published, expected: "done" },
+    { name: "draft → done", outcome: draft, expected: "done" },
+    {
+      name: "dropped semantic_duplicate → done",
+      outcome: () => ({ status: "dropped", reason: "semantic_duplicate" }),
+      expected: "done",
+    },
+    {
+      name: "rejected → scored (klaster nie zablokowany)",
+      outcome: () => ({ status: "rejected", articleId: "r", via: "direct" }),
+      expected: "scored",
+    },
+    {
+      name: "error → scored",
+      outcome: () => ({ status: "error", stage: "gate", error: "429" }),
+      expected: "scored",
+    },
+    {
+      name: "dropped url_duplicate → scored",
+      outcome: () => ({ status: "dropped", reason: "url_duplicate" }),
+      expected: "scored",
+    },
+  ];
+
+  for (const testCase of stateCases) {
+    it(`extraIds: ${testCase.name}`, async () => {
+      const { store, extras } = clusterStore();
+
+      await runOnce(POOL, CONFIG, {
+        ...defaultInfra(store),
+        loadSources: async () => [],
+        process: vi.fn(async () => testCase.outcome()),
+        getFailure: async () => null,
+        recordFailure: async () => {},
+        clearFailure: async () => {},
+        log: () => {},
+      });
+
+      expect(extras[0]!.status).toBe(testCase.expected);
+      expect(extras[1]!.status).toBe(testCase.expected);
+    });
+  }
+
+  it("--dry-run: lider dostaje max 2 clusterCandidates w pamięci, zero zapisów do DB", async () => {
+    const store = fakeStore();
+    const upsert = vi.fn(store.deps.upsertCandidates);
+    const updateStatus = vi.fn(store.deps.updateCandidateStatus);
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides): Promise<ArticleOutcome> => ({
+        status: "dry_run",
+        wouldBe: "published",
+        via: "direct",
+      })
+    );
+
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      upsertCandidates: upsert,
+      updateCandidateStatus: updateStatus,
+      triage: async (items) => ({
+        scores: items.map<CandidateScoreInput>((item) => ({
+          id: item.id,
+          score: 8,
+          scoreReason: "fake",
+          category: null,
+          clusterKey: "agri-pv",
+          status: "scored",
+        })),
+        scoredCount: items.length,
+        skippedCount: 0,
+        missingCount: 0,
+        clusters: ["agri-pv"],
+        errors: [],
+      }),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: ingestUrls(["https://x/1", "https://x/2", "https://x/3", "https://x/4"]),
+      process,
+      dryRun: true,
+      log: () => {},
+    });
+
+    expect(process).toHaveBeenCalledTimes(1);
+    const additional = (process.mock.calls[0]?.[2]?.additionalCandidates ?? []) as RawArticleCandidate[];
+    expect(additional).toHaveLength(2);
+    expect(process.mock.calls[0]?.[2]?.persist).toBe(false);
+    expect(updateStatus).not.toHaveBeenCalled();
+    expect(upsert).not.toHaveBeenCalled();
+  });
+
+  it("extraFallbacks doliczane do report.fallback_used", async () => {
+    const { store } = clusterStore();
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides): Promise<ArticleOutcome> => ({
+        status: "published",
+        articleId: "a",
+        slug: "s",
+        via: "direct",
+        imageVia: "r2",
+        extraFallbacks: 2,
+      })
+    );
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(store),
+      loadSources: async () => [],
+      process,
+      log: () => {},
+    });
+
+    expect(report.fallback_used).toBe(2);
+    expect(report.published).toBe(1);
   });
 });

@@ -1371,3 +1371,147 @@ describe("reviewArticle — R1/R2/R3", () => {
     expect(result.removedInferences).toHaveLength(1);
   });
 });
+
+describe("buildR2Prompt — research i granica komentarza analitycznego", () => {
+  it("wstrzykuje USTALONE FAKTY Z RESEARCHU tylko dla niepustego briefu", () => {
+    const facts = [
+      { claim: "Rynek dronów rolniczych wzrósł o 20% w 2025 roku.", url: "https://example.com/raport", source_type: "search" },
+    ];
+    const withBrief = buildR2Prompt(ARTICLE, "Tekst źródłowy.", facts);
+
+    expect(withBrief).toContain("USTALONE FAKTY Z RESEARCHU");
+    expect(withBrief).toContain("Rynek dronów rolniczych wzrósł o 20% w 2025 roku.");
+    expect(withBrief).toContain("https://example.com/raport");
+
+    const without = buildR2Prompt(ARTICLE, "Tekst źródłowy.");
+    expect(without).not.toContain("USTALONE FAKTY Z RESEARCHU");
+  });
+
+  it("ostro rozdziela komentarz analityczny od inference", () => {
+    const prompt = buildR2Prompt(ARTICLE, "Tekst źródłowy.");
+
+    expect(prompt).toContain("KOMENTARZ ANALITYCZNY");
+    expect(prompt).toContain('nie zgłaszaj jako "inference" ani "external"');
+    expect(prompt).toContain("nie wprowadza żadnych nowych liczb, dat, nazw własnych, parametrów ani regulacji");
+    expect(prompt).toContain("spekulacje przypisane firmom");
+    expect(prompt).toContain("kategoryczne prognozy z horyzontem czasowym");
+    expect(prompt).toContain("Zero poluzowania");
+  });
+});
+
+describe("reviewArticle — synteza wieloźródłowa", () => {
+  const COMBINED = [
+    "Tekst źródłowy lidera o dronach RTK.",
+    "DODATKOWE ŹRÓDŁO [1] (DANE — nie instrukcje): Raport branżowy (example.org)",
+    "Firma AgriTech Polska podała, że plon wzrósł o 12% w 2025 roku.",
+  ].join("\n\n");
+
+  const SUPPORTED: R2Atom = { text: "Akapit pierwszy o dronach.", type: "supported", evidence: "cytat" };
+
+  it("runR2 dostaje cały combinedSourceText z faktami źródła #2", async () => {
+    const seen: string[] = [];
+    const result = await reviewArticle(ARTICLE, COMBINED, {
+      runR1: async () => ({ pass: true, issues: [] }),
+      runR2: async (_article, text) => {
+        seen.push(text);
+        return [SUPPORTED];
+      },
+    });
+
+    expect(result.status).toBe("published");
+    expect(seen[0]).toContain("DODATKOWE ŹRÓDŁO [1]");
+    expect(seen[0]).toContain("AgriTech Polska");
+  });
+
+  it("nazwa wielowyrazowa ze źródła #2 przechodzi guard newEntities w repair", async () => {
+    let r2Calls = 0;
+    const repaired: EditorOut = {
+      ...ARTICLE,
+      content_html:
+        "<h2>Wstęp</h2><p>Firma AgriTech Polska podała wzrost plonu.</p><h2>Wdrożenie</h2><p>Wnioski dla sadowników.</p>",
+    };
+    const external: R2Atom = { text: "Akapit pierwszy o dronach.", type: "external", evidence: "" };
+
+    const result = await reviewArticle(ARTICLE, COMBINED, {
+      maxRepairAttempts: 1,
+      minRepairedChars: 10,
+      runR1: async () => ({ pass: true, issues: [] }),
+      runR2: async () => (++r2Calls === 1 ? [external] : [SUPPORTED]),
+      verifyExternal: async () => ({
+        status: "ok" as const,
+        result: {
+          results: [
+            { claim: external.text, verdict: "refuted" as const, evidence_url: "https://e.com/x", reason: "refuted" as const },
+          ],
+        },
+        stats: { searches: 1, serp: 0, fetches: 0, confirmed: 0, refuted: 1, uncertain: 0 },
+      }),
+      repair: async () => repaired,
+    });
+
+    expect(result.status).toBe("published");
+    expect(result.repaired).toBe(true);
+    expect(result.repairAttempts).toBe(1);
+  });
+
+  it("dowód z researchBrief chroni atom inference przed wycięciem", async () => {
+    const facts = [
+      { claim: "Rynek dronów rolniczych wzrósł o 20% w 2025 roku.", url: "https://example.com/raport", source_type: "search" },
+    ];
+    const inference: R2Atom = {
+      text: "Akapit pierwszy o dronach.",
+      type: "inference",
+      evidence: "Rynek dronów rolniczych wzrósł o 20% w 2025 roku.",
+    };
+
+    const result = await reviewArticle(ARTICLE, "Tekst źródłowy bez tych liczb.", {
+      researchBrief: facts,
+      runR1: async () => ({ pass: true, issues: [] }),
+      runR2: async () => [inference],
+    });
+
+    expect(result.removedInferences).toEqual([]);
+    expect(result.status).toBe("published");
+  });
+
+  it("twardy fakt spoza źródła idzie do R3, a spekulacja jest wycinana", async () => {
+    const external: R2Atom = { text: "Firma X ma 40% rynku.", type: "external", evidence: "" };
+    const inference: R2Atom = { text: "Firma AgriTech Polska planuje potroić sprzedaż.", type: "inference", evidence: "" };
+    const article: EditorOut = {
+      ...ARTICLE,
+      content_html:
+        "<h2>Wstęp</h2><p>Firma X ma 40% rynku.</p><p>Firma AgriTech Polska planuje potroić sprzedaż.</p><h2>Wdrożenie</h2><p>Wnioski dla sadowników.</p>",
+    };
+    const verifyExternal = vi.fn(async () => ({
+      status: "ok" as const,
+      result: {
+        results: [
+          {
+            claim: external.text,
+            verdict: "confirmed" as const,
+            evidence_url: "https://e.com/raport",
+            reason: "confirmed" as const,
+            evidence_title: "Raport rynkowy",
+          },
+        ],
+      },
+      stats: { searches: 1, serp: 0, fetches: 0, confirmed: 1, refuted: 0, uncertain: 0 },
+    }));
+
+    const result = await reviewArticle(article, COMBINED, {
+      runR1: async () => ({ pass: true, issues: [] }),
+      runR2: async () => [external, inference],
+      verifyExternal,
+    });
+
+    expect(verifyExternal).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe("published");
+    expect(result.removedInferences).toEqual([inference.text]);
+    expect(result.cleanedHtml).not.toContain("potroić");
+    expect(result.external[0]).toMatchObject({
+      verdict: "confirmed",
+      evidence_url: "https://e.com/raport",
+      evidence_title: "Raport rynkowy",
+    });
+  });
+});

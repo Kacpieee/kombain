@@ -6,8 +6,10 @@ import {
   countPublishedLast24h,
   expireStaleCandidates,
   fetchActiveSources,
+  fetchClusterCandidates,
   fetchHistoricalContext30d,
   fetchNewCandidates,
+  fetchRecentClusters,
   fetchTopScoredCandidates,
   getFailure,
   markSourceChecked,
@@ -36,6 +38,11 @@ import type { VerifyStats } from "./services/factcheck.js";
 
 /** Tolerancja driftu crona przy filtrze interwału źródeł (F4). */
 export const DUE_GRACE_MS = 5 * 60_000;
+
+/** Synteza wieloźródłowa: lider + max 2 dodatkowe źródła tego samego klastra. */
+const MAX_CLUSTER_EXTRA_SOURCES = 2;
+const RECENT_CLUSTERS_HOURS = 48;
+const RECENT_CLUSTERS_LIMIT = 50;
 
 const CANDIDATE_PROCESSING_STALE_MINUTES = 60;
 const CANDIDATE_EXPIRE_DAYS = 14;
@@ -106,6 +113,8 @@ export interface OrchestratorDeps {
   fetchNewCandidates?: typeof fetchNewCandidates;
   saveCandidateScores?: typeof saveCandidateScores;
   fetchTopScoredCandidates?: typeof fetchTopScoredCandidates;
+  fetchClusterCandidates?: typeof fetchClusterCandidates;
+  fetchRecentClusters?: typeof fetchRecentClusters;
   updateCandidateStatus?: typeof updateCandidateStatus;
   resetStaleProcessingCandidates?: typeof resetStaleProcessingCandidates;
   expireStaleCandidates?: typeof expireStaleCandidates;
@@ -117,6 +126,10 @@ export interface OrchestratorDeps {
 
 interface QueueCandidate extends RawArticleCandidate {
   id?: string;
+  /** Klaster z triage — po nim dobieramy źródła #2/#3. */
+  clusterKey?: string | null;
+  /** Dry-run: pozostali członkowie klastra w pamięci (bez zapisu do DB). */
+  clusterCandidates?: RawArticleCandidate[];
 }
 
 /** Czy źródło jest gotowe do sprawdzenia (interwał z DB + 5 min tolerancji driftu crona). */
@@ -161,6 +174,8 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     fetchNewCandidates: deps.fetchNewCandidates ?? fetchNewCandidates,
     saveCandidateScores: deps.saveCandidateScores ?? saveCandidateScores,
     fetchTopScoredCandidates: deps.fetchTopScoredCandidates ?? fetchTopScoredCandidates,
+    fetchClusterCandidates: deps.fetchClusterCandidates ?? fetchClusterCandidates,
+    fetchRecentClusters: deps.fetchRecentClusters ?? fetchRecentClusters,
     updateCandidateStatus: deps.updateCandidateStatus ?? updateCandidateStatus,
     resetStaleProcessingCandidates: deps.resetStaleProcessingCandidates ?? resetStaleProcessingCandidates,
     expireStaleCandidates: deps.expireStaleCandidates ?? expireStaleCandidates,
@@ -262,6 +277,83 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     } catch (error) {
       log({ event: "candidate_status_error", candidateId, status, error: message(error) });
     }
+  };
+
+  const setCandidateStatuses = async (candidateIds: string[], status: CandidateStatus, label?: string): Promise<void> => {
+    const ids = candidateIds.filter((id) => typeof id === "string" && id.length > 0);
+    if (isDry || ids.length === 0) return;
+    try {
+      await db.updateCandidateStatus(pool, { ids }, status);
+    } catch (error) {
+      log({ event: "candidate_status_error", ids, status, label, error: message(error) });
+    }
+  };
+
+  /**
+   * Źródła #2/#3 tego samego klastra: lider nigdy nie trafia na listę dodatkowych,
+   * a źródło w backofcie jest pomijane i oznaczane jako `skipped`.
+   */
+  const resolveClusterExtras = async (
+    candidate: QueueCandidate,
+    candidateId: string | null
+  ): Promise<{ ids: string[]; candidates: RawArticleCandidate[] }> => {
+    if (isDry) {
+      return { ids: [], candidates: (candidate.clusterCandidates ?? []).slice(0, MAX_CLUSTER_EXTRA_SOURCES) };
+    }
+    if (!candidate.clusterKey) return { ids: [], candidates: [] };
+
+    let rows: ScoredCandidateRow[] = [];
+    try {
+      rows = await db.fetchClusterCandidates(pool, candidate.clusterKey, MAX_CLUSTER_EXTRA_SOURCES + 1);
+    } catch (error) {
+      log({ event: "cluster_fetch_error", clusterKey: candidate.clusterKey, error: message(error) });
+      rows = [];
+    }
+
+    const picked: ScoredCandidateRow[] = [];
+    for (const row of rows) {
+      if (picked.length >= MAX_CLUSTER_EXTRA_SOURCES) break;
+      if (candidateId && row.id === candidateId) continue;
+      if (row.source_url === candidate.sourceUrl) continue;
+      if (deps.sourceId && row.source_id !== deps.sourceId) continue;
+
+      let failure: Awaited<ReturnType<typeof getFailure>> = null;
+      try {
+        failure = await db.getFailure(pool, row.source_url);
+      } catch (error) {
+        log({ event: "failure_store_error", op: "get_extra", error: message(error) });
+      }
+      if (shouldSkipFailure(failure)) {
+        await setCandidateStatus(row.id, "skipped");
+        log({
+          event: "dropped",
+          reason: "failure_backoff",
+          sourceUrl: row.source_url,
+          attempts: failure?.attempts ?? null,
+        });
+        continue;
+      }
+      picked.push(row);
+    }
+
+    const ids = picked.map((row) => row.id);
+    // Lider jest już w `processing` (processQueue) — tu przestawiamy wyłącznie źródła dodatkowe.
+    if (ids.length > 0) await setCandidateStatuses(ids, "processing", "cluster");
+
+    return { ids, candidates: picked.map(toExtraCandidate) };
+  };
+
+  /**
+   * Po zakończeniu pipeline'u temat jest zamknięty tylko dla publikacji/draftu/duplikatu
+   * semantycznego (Wariant A). Po odrzuceniu lub błędzie lidera źródła wracają do `scored`.
+   */
+  const applyExtraStatuses = async (ids: string[], outcome: ArticleOutcome): Promise<void> => {
+    if (isDry || ids.length === 0) return;
+    const closed =
+      outcome.status === "published" ||
+      outcome.status === "draft" ||
+      (outcome.status === "dropped" && outcome.reason === "semantic_duplicate");
+    await setCandidateStatuses(ids, closed ? "done" : "scored", "cluster");
   };
 
   const handleSourceError = async (source: SourceForIngestion, errorText: string): Promise<void> => {
@@ -368,9 +460,14 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
         await setCandidateStatus(candidateId, "processing");
       }
 
+      const clusterExtras = await resolveClusterExtras(candidate, candidateId);
+
       let outcome: ArticleOutcome;
       try {
-        outcome = await process(pool, candidate, pipelineOptions());
+        outcome = await process(pool, candidate, {
+          ...pipelineOptions(),
+          additionalCandidates: clusterExtras.candidates,
+        });
       } catch (error) {
         outcome = { status: "error", stage: "pipeline", error: message(error) };
       }
@@ -403,6 +500,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
         }
 
         await applyOutcomeStatus(candidate, candidateId, outcome);
+        await applyExtraStatuses(clusterExtras.ids, outcome);
       }
 
       if (outcome.status === "dry_run") {
@@ -585,6 +683,15 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     }
 
     if (!deadlineExceeded()) {
+      // Spójność klastrów między runami: triage dostaje klucze z ostatnich 48h (fail-open).
+      let existingClusters: string[] = [];
+      try {
+        existingClusters = await db.fetchRecentClusters(pool, RECENT_CLUSTERS_HOURS, RECENT_CLUSTERS_LIMIT);
+      } catch (error) {
+        log({ event: "recent_clusters_error", error: message(error) });
+        existingClusters = [];
+      }
+
       let pending: ScoredCandidateRow[] = [];
       try {
         pending = await db.fetchNewCandidates(pool, config.TRIAGE_MAX_PER_RUN);
@@ -595,7 +702,10 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
       if (deps.sourceId) pending = pending.filter((row) => row.source_id === deps.sourceId);
 
       if (pending.length > 0) {
-        const result = await triage(pending.map(toTriageInput), triageDeps(config, deadlineExceeded));
+        const result = await triage(pending.map(toTriageInput), {
+          ...triageDeps(config, deadlineExceeded),
+          existingClusters,
+        });
         await persistTriage(result);
       }
     }
@@ -709,10 +819,24 @@ function toQueueCandidate(row: ScoredCandidateRow): QueueCandidate {
     sourceUrl: row.source_url,
     snippet: row.snippet,
     pubDate: row.pub_date ? row.pub_date.toISOString() : null,
+    clusterKey: row.cluster_key,
   };
 }
 
-/** Dry-run: max 1 kandydat na klaster, malejąco po score (bez zapisu do DB). */
+function toExtraCandidate(row: ScoredCandidateRow): RawArticleCandidate {
+  return {
+    sourceId: row.source_id,
+    originalTitle: row.original_title,
+    sourceUrl: row.source_url,
+    snippet: row.snippet,
+    pubDate: row.pub_date ? row.pub_date.toISOString() : null,
+  };
+}
+
+/**
+ * Dry-run: max 1 lider na klaster (malejąco po score), a pozostali członkowie klastra
+ * trafiają do lidera jako `clusterCandidates` — synteza 1–3 źródeł bez zapisu do DB.
+ */
 function buildDryQueue(candidates: RawArticleCandidate[], scores: CandidateScoreInput[]): QueueCandidate[] {
   const byId = new Map<string, RawArticleCandidate>();
   candidates.forEach((candidate, index) => byId.set(`dry-${index}`, candidate));
@@ -724,13 +848,25 @@ function buildDryQueue(candidates: RawArticleCandidate[], scores: CandidateScore
     )
     .sort((a, b) => (b.score.score ?? 0) - (a.score.score ?? 0) || a.order - b.order);
 
-  const clusters = new Set<string>();
-  const queue: QueueCandidate[] = [];
+  const clusters = new Map<string, Array<{ candidate: RawArticleCandidate; score: number; order: number }>>();
   for (const entry of ranked) {
     const key = entry.score.clusterKey ?? `candidate-${entry.order}`;
-    if (clusters.has(key)) continue;
-    clusters.add(key);
-    queue.push(entry.candidate);
+    const bucket = clusters.get(key);
+    const member = { candidate: entry.candidate, score: entry.score.score ?? 0, order: entry.order };
+    if (bucket) bucket.push(member);
+    else clusters.set(key, [member]);
+  }
+
+  const queue: QueueCandidate[] = [];
+  for (const [key, members] of clusters) {
+    const [lead, ...rest] = [...members].sort((a, b) => b.score - a.score || a.order - b.order);
+    if (!lead) continue;
+    const clusterCandidates = rest.slice(0, MAX_CLUSTER_EXTRA_SOURCES).map((member) => member.candidate);
+    queue.push({
+      ...lead.candidate,
+      clusterKey: key,
+      ...(clusterCandidates.length > 0 ? { clusterCandidates } : {}),
+    });
   }
   return queue;
 }
@@ -768,6 +904,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
     case "published":
       report.published += 1;
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
+      report.fallback_used += outcome.extraFallbacks ?? 0;
       if (outcome.imageVia === "default") report.image_fallback_used += 1;
       countVerify(report, outcome.verify);
       countRepair(report, outcome.repairAttempts, outcome.repaired, true);
@@ -775,6 +912,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
     case "draft":
       report.draft += 1;
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
+      report.fallback_used += outcome.extraFallbacks ?? 0;
       countVerify(report, outcome.verify);
       countRepair(report, outcome.repairAttempts, outcome.repaired, false);
       break;
@@ -791,6 +929,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
     case "dry_run":
       report.dry_run += 1;
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
+      report.fallback_used += outcome.extraFallbacks ?? 0;
       countVerify(report, outcome.review?.verify);
       countRepair(
         report,

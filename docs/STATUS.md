@@ -28,12 +28,13 @@
 - F4-T1: nowe modele runtime (`deepseek-v4-1-flash-1017` przez DeepSeek Chat Completions jako model decyzyjny z rollbackiem `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite` + `gemini-4-hydrogen` jako Redaktor/R1/R2/Repair) oraz hardening wywołań (pełna propagacja `AppConfig`, timeouty `LLM_TIMEOUT_MS` przez `AbortController`, kaskadowe cięcie tekstu `MAX_INPUT_CHARS`, `fetchHistoricalContext30d` z `ORDER BY created_at DESC LIMIT $1` i lazy cache w orchestratorze); 423 unit + 34 PG
 - F4-T2: DDL + idempotentna migracja `deploy/sql/migrate-f4-scaling.sql` + `@kombain/db` pod 30–50 źródeł i kolejkę `candidates` (`sources`: `priority`/`language`/`consecutive_errors`/`last_error`/`fetch_interval_minutes`, `articles.external_refs` JSONB + partial index `published_at`, tabela `candidates` 6 stanów + `packages/db/candidates.ts` z 9 funkcjami kolejki, `markSourceChecked`/`recordSourceError`, `batchCheckKnownUrls`, `countPublishedLast24h`, bezpieczny retry `draft`ów Wariant A); 460 unit + 55 PG
 - F4-T3: Etap 1 pipeline'u (`html-fetcher.ts` direct-`fetch`-first + rozszerzalny łańcuch `HtmlFetchProvider[]` z limiterem ScrapingAnt, `ingestion.ts` z `pubDate`/`snippet` i SPA fallbackiem, `triage.ts` batch scoring 1–10 + klastrowanie na DeepSeek z rollbackiem Gemini Lite, `orchestrator.ts` 2-etapowy z `isSourceDue` +5m, maintenance kolejki, maszyną stanów `candidates`, auto-pauzą źródeł bez pułapki `0`, brakiem głodzenia i dziennym capem `MAX_PUBLISHED_PER_DAY=3`, `notify.ts` alert `>=5`/`>=20%`/`sources_paused`, CLI `--kind triage`/`maskEnv`); 568 unit
+- F4-T4: Etap 2 pipeline'u (synteza wieloźródłowa 1–3 źródeł z klastra po Bramkarzu z graceful degradation, wspólnym budżetem `combinedSourceText` dla Redaktora i R2/repair, `fetchRecentClusters` 48h w `@kombain/db` dla spójności klastrów między runami, deterministyczny zapis `articles.external_refs` JSONB `cluster/verified/research` z capem 6, globalny research z dynamicznym `after:(rok-1)` i EN terminami 6 kategorii, R3 `buildVerifyQuery` PL→EN + SERP fallback wyłącznie przy błędzie DeepSeek, dostrojenie R2 pod komentarz analityczny + `researchBrief`); 635 unit + 56 PG
 
 ## W trakcie
 - (pusto)
 
 ## Następne (z plans.md TERAZ)
-- F4-T4: Etap 2 pipeline'u (synteza wieloźródłowa z TOP klastrów dnia, EN kwerendy i dynamiczny rok w researchu/R3, fallback ScrapingAnt SERP w R3 tylko przy błędzie DeepSeek, dostrojenie R2 pod komentarz analityczny, zapis `external_refs` w `articles`)
+- F4-T5: Web (`apps/web`): sekcja „Źródła i materiały uzupełniające” z `external_refs` na `/artykul/[slug]` + paginacja SSR na `/` i `/kategoria/[slug]` (`canonical`, `rel=prev/next`, zachowany cache)
 
 ## Hotfixy po pierwszym runie na VPS
 - dry_run loguje `stage/needsHumanCheck/issues`

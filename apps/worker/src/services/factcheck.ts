@@ -6,14 +6,15 @@ import { parseSynthesisJson } from "./ingestion.js";
 import { deepseekFetch, deepseekSearch, serpSearch } from "./search/deepseek.js";
 import type { SearchResult } from "./search/deepseek.js";
 import {
-  buildClaimQuery,
+  buildVerifyQuery,
   extractClaimEntities,
   isAcronym,
   significantWords,
   stem,
 } from "./search/query.js";
+import type { ClaimEntities } from "./search/query.js";
 
-export { buildClaimQuery, extractClaimEntities } from "./search/query.js";
+export { buildClaimQuery, buildVerifyQuery, extractClaimEntities } from "./search/query.js";
 
 export const R3_RESPONSE_SCHEMA = {
   type: "OBJECT",
@@ -63,7 +64,11 @@ export type VerifyReason =
   | "search_error"
   | "max_atoms_cap";
 
-export type FactcheckVerdict = R3Result["results"][number] & { reason?: VerifyReason };
+export type FactcheckVerdict = R3Result["results"][number] & {
+  reason?: VerifyReason;
+  /** Tytuł strony-dowodu (źródło dla `articles.external_refs`). */
+  evidence_title?: string;
+};
 
 export interface FactcheckResult {
   results: FactcheckVerdict[];
@@ -124,7 +129,8 @@ export function isRelevantEvidence(claim: string, evidence: EvidenceItem): boole
   const entities = extractClaimEntities(claim);
 
   if (entities.quoted.some((quoted) => text.includes(quoted.toLowerCase()))) return true;
-  if (entities.numeric.some((numeric) => text.includes(numeric.toLowerCase()))) return true;
+  // Ten sam fakt liczbowy zapisany po angielsku („250 mln USD” ↔ „$250 million”, „3,5%” ↔ „3.5 percent”).
+  if (entities.numeric.some((numeric) => numericEvidenceMatches(numeric, text, entities))) return true;
 
   const properHits = entities.proper.filter((proper) => text.includes(proper.toLowerCase()));
   if (properHits.length >= 2) return true;
@@ -160,7 +166,7 @@ async function verifyWithSearch(atoms: R2Atom[], deps: FactcheckDeps): Promise<F
       continue;
     }
 
-    const query = buildClaimQuery(atom.text);
+    const query = buildVerifyQuery(atom.text);
 
     let raw: EvidenceItem[] = [];
     let primaryFailed = false;
@@ -178,7 +184,8 @@ async function verifyWithSearch(atoms: R2Atom[], deps: FactcheckDeps): Promise<F
       .filter((evidence) => evidence.summary.trim().length > 0)
       .filter((evidence) => isRelevantEvidence(atom.text, evidence));
 
-    if (relevant.length === 0) {
+    // SERP to wyłącznie fallback awaryjny: brak trafień przy zdrowej odpowiedzi DeepSeek NIE woła SERP.
+    if (relevant.length === 0 && primaryFailed) {
       try {
         stats.serp += 1;
         const serpRaw = pickEvidence(await serp(query));
@@ -251,6 +258,93 @@ function needsFetch(claim: string, evidence: EvidenceItem[]): boolean {
   return !digits.some((digit) => top.includes(digit.toLowerCase()));
 }
 
+type NumericUnitFamily = "million" | "billion" | "thousand" | "percent" | "hectare" | "usd" | "eur";
+
+/** Rodziny jednostek PL/EN — mała liczba bez pasującej jednostki w dowodzie nie może dać trafienia. */
+const NUMERIC_UNIT_FAMILIES: Array<[NumericUnitFamily, RegExp]> = [
+  ["million", /\b(?:mln|million|millions)\b|(?:^|[^\d])\d\s?m\b/i],
+  ["billion", /\b(?:mld|billion|billions)\b|(?:^|[^\d])\d\s?b\b/i],
+  ["thousand", /\b(?:tys|thousand|thousands)\b|(?:^|[^\d])\d\s?k\b/i],
+  ["percent", /%|\b(?:percent|procent)\b/i],
+  ["hectare", /\b(?:ha|hectares?|hektar\w*)\b/i],
+  ["usd", /\$|\b(?:usd|dollars?)\b/i],
+  ["eur", /€|\b(?:eur|euros?)\b/i],
+];
+
+/**
+ * Liczba z claimu vs dowód. Duże liczby (rok, ≥3 cyfry całkowite, ułamek) decydują same,
+ * a małe („2 mln USD”, „3%”, „5 ha”) wymagają w dowodzie tej samej rodziny jednostki
+ * albo nazwy własnej/akronimu z claimu — inaczej goła cyfra dawałaby fałszywe trafienie.
+ */
+function numericEvidenceMatches(numeric: string, evidenceText: string, entities: ClaimEntities): boolean {
+  const needle = numeric.trim().toLowerCase();
+  if (!needle) return false;
+
+  const core = extractNumericCore(needle);
+  if (!core) return evidenceText.includes(needle);
+
+  const large = core.fractional || core.digits.length >= 3 || /^(?:19|20)\d{2}$/.test(core.digits);
+  const matchesCore = numericCoreMatches(core, evidenceText);
+  if (large) return evidenceText.includes(needle) || matchesCore;
+
+  if (!matchesCore && !evidenceText.includes(needle)) return false;
+  if (entities.proper.some((proper) => evidenceText.includes(proper.toLowerCase()))) return true;
+
+  const family = numericUnitFamily(needle);
+  return family !== null && evidenceHasUnitFamily(evidenceText, family);
+}
+
+function numericUnitFamily(value: string): NumericUnitFamily | null {
+  for (const [family, pattern] of NUMERIC_UNIT_FAMILIES) {
+    if (pattern.test(value)) return family;
+  }
+  return null;
+}
+
+function evidenceHasUnitFamily(evidenceText: string, family: NumericUnitFamily): boolean {
+  const entry = NUMERIC_UNIT_FAMILIES.find(([name]) => name === family);
+  return entry ? entry[1].test(evidenceText) : false;
+}
+
+/** Separator tysięcy dopuszczony w dowodzie w każdym miejscu grupy („1500” ↔ „1,500” ↔ „1 500”). */
+function groupedDigitsPattern(digits: string): string {
+  const groups: string[] = [];
+  let rest = digits;
+  while (rest.length > 3) {
+    groups.unshift(rest.slice(-3));
+    rest = rest.slice(0, -3);
+  }
+  groups.unshift(rest);
+  return groups.join("[.,\\s]?");
+}
+
+function numericCoreMatches(core: { digits: string; fractional: boolean }, evidenceText: string): boolean {
+  const pattern = core.fractional
+    ? new RegExp(`(^|[^\\d])${core.digits.replace(".", "[.,]")}(?![\\d])`)
+    : new RegExp(`(^|[^\\d])${groupedDigitsPattern(core.digits)}(?![\\d])`);
+  return pattern.test(evidenceText);
+}
+
+/**
+ * Rdzeń liczby: separatory tysięcy („250,000”, „1 500”, „1.500.000”, „1,500,000”) → pełna liczba
+ * całkowita, a prawdziwe ułamki („3,5”, „12.75”, „0,25”) → `digits` z kropką i `fractional: true`.
+ */
+function extractNumericCore(value: string): { digits: string; fractional: boolean } | null {
+  const raw = /(\d[\d.,\s]*\d|\d)/.exec(value)?.[1] ?? "";
+  const cleaned = raw.replace(/^[.,\s]+|[.,\s]+$/g, "");
+  if (!cleaned) return null;
+
+  const groups = cleaned.split(/[.,\s]+/).filter(Boolean);
+  if (groups.length === 0) return null;
+  if (groups.length === 1) return { digits: groups[0]!, fractional: false };
+
+  const tail = groups.slice(1);
+  // Każda grupa po pierwszej ma dokładnie 3 cyfry → separator tysięcy, nie ułamek.
+  if (tail.every((group) => group.length === 3)) return { digits: groups.join(""), fractional: false };
+  if (groups.length === 2) return { digits: `${groups[0]}.${groups[1]}`, fractional: true };
+  return { digits: groups.join(""), fractional: false };
+}
+
 function parseMaxAtoms(raw: string | undefined): number {
   const parsed = Number.parseInt(raw ?? "", 10);
   if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_MAX_ATOMS;
@@ -282,7 +376,14 @@ function reconcile(
   if (!source || !/^https?:\/\//i.test(source.url) || source.summary.trim().length === 0) {
     return { claim, verdict: "uncertain", evidence_url: "", reason: "judge_uncertain" };
   }
-  return { claim, verdict: judged.verdict, evidence_url: source.url, reason: judged.verdict };
+  const title = source.title.trim().slice(0, 160);
+  return {
+    claim,
+    verdict: judged.verdict,
+    evidence_url: source.url,
+    reason: judged.verdict,
+    ...(judged.verdict === "confirmed" && title ? { evidence_title: title } : {}),
+  };
 }
 
 async function verifyWithGemini(atoms: R2Atom[], deps: FactcheckDeps): Promise<FactcheckOutcome> {

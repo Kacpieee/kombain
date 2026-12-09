@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerateFn } from "./llm.js";
-import { buildResearchQueries, factsFromDistill, normalizeFacts, researchTopic } from "./research.js";
+import {
+  CATEGORY_SEARCH_TERMS_EN,
+  buildResearchQueries,
+  factsFromDistill,
+  normalizeFacts,
+  researchTopic,
+} from "./research.js";
+import { CATEGORIES } from "../prompts.js";
 import type { SearchResult } from "./search/deepseek.js";
 
 const MODEL_ENV_KEYS = [
@@ -63,15 +70,41 @@ function distill(facts: Array<{ claim: string; source_index: number }>): string 
 }
 
 describe("buildResearchQueries", () => {
-  it("buduje dwie krótkie kwerendy (tytuł + encje z tekstu/kategoria)", () => {
-    const queries = buildResearchQueries(INPUT);
+  const NOW_2026 = new Date("2026-02-01T00:00:00.000Z");
+
+  it("buduje dwie krótkie kwerendy: tytuł + EN terminy kategorii i encje z tekstu", () => {
+    const queries = buildResearchQueries(INPUT, NOW_2026);
     expect(queries).toHaveLength(2);
     expect(queries[0]).toBe("Drony RTK w sadownictwie");
-    expect(queries[1]).toContain("Inteligentne Maszyny i Drony");
+    expect(queries[1]).toContain("agricultural robotics autonomous tractor drone");
     expect(queries[1]).toContain("NOAA");
     expect(queries[1]).toContain("2025");
-    expect(queries[1]).toContain("after:2025");
     for (const query of queries) expect(query.length).toBeLessThanOrEqual(128);
+  });
+
+  it("rok w `after:` liczony z daty runu (2026 → 2025, 2028 → 2027), bez hardcode'u", () => {
+    const first = buildResearchQueries(INPUT, NOW_2026)[1] ?? "";
+    const later = buildResearchQueries(INPUT, new Date("2028-06-15T00:00:00.000Z"))[1] ?? "";
+
+    expect(first).toContain("after:2025");
+    expect(later).toContain("after:2027");
+    expect(later).not.toContain("after:2025");
+    for (const query of [first, later]) expect(query.length).toBeLessThanOrEqual(128);
+  });
+
+  it("każda z 6 kategorii ma krótkie terminy EN (≤128 znaków w kwerendzie)", () => {
+    for (const category of CATEGORIES) {
+      const terms = CATEGORY_SEARCH_TERMS_EN[category];
+      expect(terms.trim().length).toBeGreaterThan(10);
+      expect(terms.split(/\s+/).length).toBeGreaterThanOrEqual(3);
+      expect(terms.split(/\s+/).length).toBeLessThanOrEqual(6);
+      expect(terms.length).toBeLessThanOrEqual(50);
+      expect(terms).toMatch(/[a-z]/);
+
+      const query = buildResearchQueries({ title: "Nowy ciągnik", text: "", category }, NOW_2026)[1] ?? "";
+      expect(query).toContain(terms.split(" ")[0]!);
+      expect(query.length).toBeLessThanOrEqual(128);
+    }
   });
 });
 
@@ -86,7 +119,11 @@ describe("factsFromDistill", () => {
     );
 
     expect(facts).toHaveLength(1);
-    expect(facts[0]).toMatchObject({ url: "https://example.com/raport", source_type: "search:example.com" });
+    expect(facts[0]).toMatchObject({
+      url: "https://example.com/raport",
+      source_type: "search:example.com",
+      title: "Rynek dronów rolniczych",
+    });
   });
 
   it("odrzuca wyniki bez http(s) i puste URL", () => {

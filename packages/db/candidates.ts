@@ -270,6 +270,27 @@ export async function fetchClusterCandidates(
   return rows;
 }
 
+/**
+ * Klastry z ostatnich N godzin — triage dostaje je, żeby ten sam temat z różnych
+ * źródeł trafiał w jeden klucz klastra, a nie w kilka wariantów.
+ */
+export async function fetchRecentClusters(db: Queryable, hours = 48, limit = 50): Promise<string[]> {
+  const safeHours = clampLimit(hours, 48, 1, 720);
+  const safeLimit = clampLimit(limit, 50, 1, 100);
+  const { rows } = await db.query<{ cluster_key: string }>(
+    `SELECT cluster_key
+     FROM candidates
+     WHERE cluster_key IS NOT NULL
+       AND status IN ('scored', 'processing', 'done')
+       AND updated_at >= NOW() - ($1 || ' hours')::interval
+     GROUP BY cluster_key
+     ORDER BY MAX(updated_at) DESC
+     LIMIT $2`,
+    [safeHours, safeLimit]
+  );
+  return rows.map((row) => row.cluster_key);
+}
+
 /** Dyskryminowana unia selektora: po `ids` albo po `urls` (nigdy mieszane). */
 export async function updateCandidateStatus(
   db: Queryable,

@@ -6,6 +6,7 @@ import {
   expireStaleCandidates,
   fetchClusterCandidates,
   fetchNewCandidates,
+  fetchRecentClusters,
   fetchTopScoredCandidates,
   pruneTerminalCandidates,
   resetStaleProcessingCandidates,
@@ -219,6 +220,40 @@ describe("candidates: parametryzacja i sanityzacja wejść", () => {
     const fallback = makeDb();
     await fetchClusterCandidates(fallback.db, "agri-pv", Number.NaN);
     expect(fallback.calls[0]?.values).toEqual(["agri-pv", 3]);
+  });
+
+  it("fetchRecentClusters: zwraca klucze klastrów z parametryzowanym oknem czasu i limitem", async () => {
+    const { db, calls } = makeDb([{ cluster_key: "agri-pv" }, { cluster_key: "drony-rtk" }]);
+
+    await expect(fetchRecentClusters(db, 48, 50)).resolves.toEqual(["agri-pv", "drony-rtk"]);
+
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("SELECT cluster_key");
+    expect(sql).toContain("WHERE cluster_key IS NOT NULL");
+    expect(sql).toContain("AND status IN ('scored', 'processing', 'done')");
+    expect(sql).toContain("($1 || ' hours')::interval");
+    expect(sql).toContain("GROUP BY cluster_key");
+    expect(sql).toContain("ORDER BY MAX(updated_at) DESC");
+    expect(sql).toContain("LIMIT $2");
+    expect(calls[0]?.values).toEqual([48, 50]);
+  });
+
+  it("fetchRecentClusters: klamruje godziny 1..720 i limit 1..100 z fallbackami 48/50", async () => {
+    const defaults = makeDb();
+    await fetchRecentClusters(defaults.db);
+    expect(defaults.calls[0]?.values).toEqual([48, 50]);
+
+    const clamped = makeDb();
+    await fetchRecentClusters(clamped.db, 0, 0);
+    expect(clamped.calls[0]?.values).toEqual([1, 1]);
+
+    const tooBig = makeDb();
+    await fetchRecentClusters(tooBig.db, 99999, 99999);
+    expect(tooBig.calls[0]?.values).toEqual([720, 100]);
+
+    const notANumber = makeDb();
+    await fetchRecentClusters(notANumber.db, Number.NaN, Number.NaN);
+    expect(notANumber.calls[0]?.values).toEqual([48, 50]);
   });
 
   it("updateCandidateStatus: pusta tablica nie odpytuje bazy", async () => {
