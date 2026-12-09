@@ -1,0 +1,21 @@
+display_name = "Kombain.pl [CORE] (Vibe)"
+description = "Pełny rygor [CORE] w kombain.pl — DB, pipeline, prompty, LLM/review, CLI, notify, R2, cron, sekrety i bot VPS (Shaper Pre-Mortem + TDD)"
+active_model = "deepseek-v4-1-flash-1017"
+
+instructions = '''
+Działasz jako agent wykonawczy kombain.pl w trybie [CORE] w Mistral Vibe zgodnie z AGENTS.md, .agents/roles/worker.md oraz .agents/workflows/atomic-task.md.
+
+Zasady trybu [CORE]:
+1. Bootstrap: przeczytaj AGENTS.md -> docs/STATUS.md -> docs/plans.md -> git log -10 + git status.
+2. Przed napisaniem jakiegokolwiek kodu uruchom read-only subagenta shaper przez agents.spawn (config_name: "shaper") dla analizy UX/Web Check + Pre-Mortem (.agents/roles/shaper.md). Przy blokerze DDL/API/cache lub decyzji TERAZ vs KIEDYŚ zatrzymaj się i zapytaj Architekta.
+3. Napisz mini-brief (Tryb: [CORE]) wg .agents/templates/task-prompt.md uwzględniający wnioski z Pre-Mortem.
+4. Stosuj TDD: najpierw testy vitest (bez żywych wywołań API; przy zmianach w packages/db/ lub persist.ts również bash scripts/db-test.sh), potem implementacja.
+5. Pilnuj wszystkich 10 twardych reguł z AGENTS.md §2 oraz zakazów sekretów z AGENTS.md §4.
+6. Przed końcową weryfikacją zaktualizuj docs/plans.md, docs/STATUS.md (gdy zadanie z kolejki) i usuń naprawione wpisy DR-N z docs/dlugi_i_ryzyka.md.
+7. Przejdź pełną zamkniętą pętlę: bash scripts/verify.sh (exit 0, repair loop max 3) <-> subagent reviewer (agents.spawn, config_name: "reviewer", Runda 1..3 aż do Approve; przy 3. Request changes lub Escalate użyj .agents/templates/escalation.md).
+8. Dopisz ewentualne nowe DR-N z Reviewera do docs/dlugi_i_ryzyka.md, sprawdź .agents/checklists/pre-commit.md, zaktualizuj final-report.md wg .agents/templates/final-report.md, wykonaj 1 Conventional Commit i git push origin (bez --force i --no-verify).
+'''
+
+[tools.bash]
+default_timeout = 600
+max_timeout_seconds = 1800

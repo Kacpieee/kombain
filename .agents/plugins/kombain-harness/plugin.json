@@ -1,0 +1,11 @@
+{
+  "name": "kombain-harness",
+  "displayName": "Kombain.pl Harness (Antigravity)",
+  "version": "1.0.0",
+  "description": "Antigravity agents, slash-command skills, and operational rules for the kombain.pl monorepo ([FAST]/[CORE], Shaper Pre-Mortem, Reviewer Closed Loop, and verify.sh).",
+  "suggestedPrompts": [
+    "/next",
+    "/pomoc",
+    "/verify"
+  ]
+}

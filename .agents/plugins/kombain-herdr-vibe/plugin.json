@@ -1,0 +1,11 @@
+{
+  "name": "kombain-herdr-vibe",
+  "displayName": "Kombain.pl Herdr Bridge (Gemini 4 Neon High + Mistral Vibe DeepSeek High)",
+  "version": "1.0.0",
+  "description": "Herdr multi-agent harness for kombain.pl: Gemini 4 Neon (High) in Antigravity plans, shapes, verifies, and reviews while Mistral Vibe (DeepSeek V4.1-Flash-1017 high) in a sibling pane implements code and fixes.",
+  "suggestedPrompts": [
+    "/herdr-vibe-next",
+    "/herdr-vibe-pomoc",
+    "/herdr-vibe-status"
+  ]
+}

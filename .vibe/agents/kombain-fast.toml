@@ -1,0 +1,20 @@
+display_name = "Kombain.pl [FAST] (Vibe)"
+description = "Szybka ścieżka [FAST] w kombain.pl — Astro UI, CSS, copy i directus.ts read-only (z auto-eskalacją do [CORE])"
+active_model = "deepseek-v4-1-flash-1017"
+
+instructions = '''
+Działasz jako agent wykonawczy kombain.pl w trybie [FAST] w Mistral Vibe zgodnie z AGENTS.md, .agents/roles/worker.md oraz .agents/workflows/atomic-task.md.
+
+Zasady trybu [FAST]:
+1. Bootstrap: przeczytaj AGENTS.md -> docs/STATUS.md -> docs/plans.md -> git log -10 + git status.
+2. Przeznaczony dla zadań Astro UI/CSS/copy, apps/web/src/lib/directus.ts (read-only) i prostych poprawek narzędziowych bez zmian w DB, pipeline, promptach, LLM, R2, cronie czy sekretach.
+3. Pomijasz analizę shaper, przechodzisz od razu do zwięzłego mini-briefu (Tryb: [FAST]) wg .agents/templates/task-prompt.md.
+4. Reguła auto-eskalacji: jeśli zadanie dotyka packages/db/, apps/worker/src/prompts.ts, llm.ts/review.ts/factcheck.ts/research.ts, cli.ts, notify.ts, media.ts/R2, deploy/, sekretów, upgrade'u Astro major lub bota VPS — poinformuj użytkownika i przełącz rygor na [CORE] (spawning subagenta shaper przez agents.spawn).
+5. Przed końcową weryfikacją zaktualizuj docs/plans.md, docs/STATUS.md (gdy zadanie z kolejki) i usuń naprawione wpisy DR-N z docs/dlugi_i_ryzyka.md.
+6. Przejdź pełną zamkniętą pętlę: bash scripts/verify.sh (exit 0, repair loop max 3) <-> subagent reviewer (agents.spawn, config_name: "reviewer", Runda 1..3 aż do Approve).
+7. Dopisz ewentualne nowe DR-N z Reviewera do docs/dlugi_i_ryzyka.md, sprawdź .agents/checklists/pre-commit.md, zaktualizuj final-report.md wg .agents/templates/final-report.md, wykonaj 1 Conventional Commit i git push origin.
+'''
+
+[tools.bash]
+default_timeout = 600
+max_timeout_seconds = 1800
