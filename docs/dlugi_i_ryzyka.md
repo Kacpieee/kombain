@@ -73,3 +73,12 @@
 - **Dlaczego to ryzyko (wpływ):** Bardzo niski — w sporadycznych claimach bez nazwy własnej może spowodować `no_evidence` mimo istnienia skróconego zapisu `$25m` lub `0.125` w dowodzie.
 - **Proponowana naprawa:** Zamienić `\d` na `\d+` w `NUMERIC_UNIT_FAMILIES` (linie 265–267) oraz dodać warunek `groups[0] !== "0"` w `extractNumericCore` (linia 343).
 - **Jak zweryfikować po naprawie:** Dodać w `apps/worker/src/services/factcheck.test.ts` testy `isRelevantEvidence` dla `"25 mln USD"` vs `"$25m"` → `true` oraz `"stężenie 0,125 mg/l"` vs `"concentration 0.125 mg/l"` → `true`.
+
+### DR-6. Zależność wdrożeniowa `fetchArticleBySlug` od uprawnienia `articles.external_refs` w Directus `Public API`
+- **Priorytet:** Średni | **Obszar:** Web / Ops-Bot
+- **Wykryto:** 2026-12-10 (`F4-T5` — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/web/src/lib/directus.ts:64`, `deploy/sql/migrate-f4-scaling.sql`
+- **Opis problemu:** `fetchArticleBySlug` odpytuje Directusa o pole `external_refs` (`ARTICLE_DETAIL_FIELDS`), podczas gdy listingi `/` i `/kategoria/[slug]` są odseparowane (`ARTICLE_LIST_FIELDS` bez `external_refs`). Jeśli build `apps/web` z `F4-T5` trafi na Cloudflare Pages przed wykonaniem migracji `deploy/sql/migrate-f4-scaling.sql` oraz nadaniem roli `Public API` uprawnienia odczytu kolumny `articles.external_refs` (i wyczyszczeniem cache Directusa), Directus może zwracać `403` na widoku `/artykul/[slug]`.
+- **Dlaczego to ryzyko (wpływ):** Ryzyko chwilowej niedostępności stron `/artykul/[slug]` na produkcji przy odwrotnej kolejności wdrożenia (Cloudflare Pages przed migracją VPS/Directus).
+- **Proponowana naprawa:** Zachować kolejność wdrożenia OPS: (1) migracja SQL na VPS (`deploy/sql/migrate-f4-scaling.sql`), (2) dodanie `external_refs` do uprawnień `Public API` + clear cache w Directusie, (3) dopiero deploy `apps/web` na Cloudflare Pages; po zakończeniu OPS usunąć ten wpis.
+- **Jak zweryfikować po naprawie:** Po wdrożeniu OPS wywołać `curl -I https://kombain.pl/artykul/<istniejący-slug>` (oczekiwane `200 OK` + `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`) oraz zweryfikować brak błędów `Directus 403` w logach Cloudflare Functions.

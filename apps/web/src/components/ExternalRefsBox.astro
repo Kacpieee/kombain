@@ -1,0 +1,40 @@
+---
+import type { ExternalRef, ExternalRefKind } from "../lib/directus";
+
+interface Props {
+  refs: ExternalRef[];
+}
+
+const { refs } = Astro.props;
+
+const KIND_LABELS: Record<ExternalRefKind, string> = {
+  cluster: "Inne źródło",
+  verified: "Weryfikacja",
+  research: "Kontekst",
+};
+
+function kindLabel(kind: ExternalRefKind | null): string | null {
+  return kind ? KIND_LABELS[kind] : null;
+}
+---
+
+{
+  refs.length > 0 && (
+    <section class="external-refs" aria-labelledby="external-refs-heading">
+      <h2 id="external-refs-heading">Źródła i materiały uzupełniające</h2>
+      <ul class="external-refs-list">
+        {refs.map((ref) => (
+          <li class="external-refs-item">
+            <a class="external-refs-link" href={ref.url} target="_blank" rel="nofollow noopener noreferrer">
+              <span class="external-refs-title">{ref.title}</span>
+              <span class="external-refs-meta">
+                <span class="external-refs-host">{ref.source}</span>
+                {kindLabel(ref.kind) && <span class="external-refs-kind">{kindLabel(ref.kind)}</span>}
+              </span>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+}

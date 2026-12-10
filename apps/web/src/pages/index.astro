@@ -1,19 +1,25 @@
 ---
 import ArticleCard from "../components/ArticleCard.astro";
 import CategoryTiles from "../components/CategoryTiles.astro";
+import Pagination from "../components/Pagination.astro";
 import MainLayout from "../layouts/MainLayout.astro";
 import {
+  ARTICLES_PER_PAGE,
+  NO_STORE_CACHE_CONTROL,
   applyCacheHeaders,
   articleMetaDescription,
   categoryById,
   fetchCategories,
-  fetchPublishedArticles,
+  fetchPublishedArticlesPage,
   formatDate,
   isDefaultCategoryImageUrl,
   normalizeTldr,
   resolveArticleImage,
   resolveConfig,
+  type Category,
+  type PaginatedArticles,
 } from "../lib/directus";
+import { buildPaginationSeo, isPageOutOfRange, parsePageParam } from "../lib/pagination";
 
 const runtimeEnv = Astro.locals.runtime?.env ?? {};
 const config = resolveConfig(
@@ -21,13 +27,47 @@ const config = resolveConfig(
   runtimeEnv.DIRECTUS_PUBLIC_READ_TOKEN ?? import.meta.env.DIRECTUS_PUBLIC_READ_TOKEN
 );
 
-const [categories, articles] = await Promise.all([
-  fetchCategories(config),
-  fetchPublishedArticles(config, { limit: 24 }),
-]);
+const parsed = parsePageParam(Astro.url.searchParams.get("page"));
 
+if (parsed.kind === "redirect_first") {
+  const response = Astro.redirect("/", 301);
+  applyCacheHeaders(response.headers);
+  return response;
+}
+
+const requestedPage: number | null = parsed.kind === "ok" ? parsed.page : null;
+
+let categories: Category[] = [];
+let result: PaginatedArticles | null = null;
+
+if (requestedPage === null) {
+  categories = await fetchCategories(config);
+} else {
+  const [fetchedCategories, pageResult] = await Promise.all([
+    fetchCategories(config),
+    fetchPublishedArticlesPage(config, { page: requestedPage, pageSize: ARTICLES_PER_PAGE }),
+  ]);
+  categories = fetchedCategories;
+  result = pageResult;
+}
+
+const isNotFound = requestedPage === null || (result !== null && isPageOutOfRange(requestedPage, result.totalPages));
+
+if (isNotFound) {
+  applyCacheHeaders(Astro.response.headers, NO_STORE_CACHE_CONTROL);
+  Astro.response.status = 404;
+  // Astro 4 podmienia body każdej odpowiedzi 404 na `404.astro`; chcemy własny komunikat listingu.
+  Astro.response.headers.set("X-Astro-Reroute", "no");
+} else {
+  applyCacheHeaders(Astro.response.headers);
+}
+
+const siteUrl = Astro.site ?? Astro.url;
+const seo = result && !isNotFound ? buildPaginationSeo("/", siteUrl, result.page, result.totalPages) : null;
+
+const articles = result?.items ?? [];
 const cards = articles.map((article) => ({ article, category: categoryById(categories, article.category_id) }));
-const featured = cards[0] ?? null;
+const featured = result?.page === 1 ? cards[0] ?? null : null;
 const featuredTldr = featured ? normalizeTldr(featured.article.tldr) : [];
 const featuredSubtitle = featured ? articleMetaDescription(featured.article, featuredTldr) : null;
 const featuredImage = featured ? resolveArticleImage(featured.article, featured.category?.slug) : null;
@@ -38,91 +78,137 @@ const featuredHeroPhoto =
 const latestDate = articles[0]?.published_at ?? articles[0]?.created_at ?? null;
 const formattedLatest = formatDate(latestDate);
 
-applyCacheHeaders(Astro.response.headers);
+const isFirstPage = (result?.page ?? 1) === 1;
+const pageTitle = isNotFound
+  ? "Nie znaleziono strony"
+  : isFirstPage
+    ? "KombAIn.pl — technologia, która uprawia"
+    : `Najnowsze wpisy — strona ${result?.page}`;
 ---
-<MainLayout
-  title="KombAIn.pl — technologia, która uprawia"
-  categories={categories}
-  ogImage={featuredImage?.src ?? null}
->
-  <section class="home-hero-band" aria-label="Wyróżniony artykuł">
-    <div class="shell">
-      <div class="featured-hero">
-        {
-          featuredHeroPhoto && featured && (
-            <img
-              class="featured-hero-img"
-              src={featuredHeroPhoto}
-              alt={featured.article.title}
-              width="1200"
-              height="675"
-              loading="eager"
-              fetchpriority="high"
-              decoding="async"
-            />
-          )
-        }
-        <div class="featured-hero-content">
-          {
-            featured ? (
-              <>
-                <h1>{featured.article.title}</h1>
-                {featuredSubtitle && <p class="featured-hero-subtitle">{featuredSubtitle}</p>}
-                <a class="btn-outline-light" href={`/artykul/${featured.article.slug}`}>
-                  Przeczytaj artykuł
+{
+  isNotFound ? (
+    <MainLayout
+      title={pageTitle}
+      categories={categories}
+      noindex={true}
+      canonicalUrl={seo?.canonical}
+      prevUrl={seo?.prev}
+      nextUrl={seo?.next}
+    >
+      <section class="page-banner page-banner--centered">
+        <div class="shell">
+          <p class="eyebrow">404</p>
+          <h1>Nie ma takiej strony</h1>
+        </div>
+      </section>
+      <section class="not-found-wrap shell">
+        <div class="not-found-card">
+          <p>Ta strona listingu nie istnieje — wpisy kończą się wcześniej.</p>
+          <a class="btn-solid-brand" href="/">Wróć na stronę główną</a>
+        </div>
+      </section>
+    </MainLayout>
+  ) : (
+    <MainLayout
+      title={pageTitle}
+      categories={categories}
+      ogImage={featuredImage?.src ?? null}
+      canonicalUrl={seo?.canonical}
+      prevUrl={seo?.prev}
+      nextUrl={seo?.next}
+    >
+      {isFirstPage && (
+        <section class="home-hero-band" aria-label="Wyróżniony artykuł">
+          <div class="shell">
+            <div class="featured-hero">
+              {featuredHeroPhoto && featured && (
+                <img
+                  class="featured-hero-img"
+                  src={featuredHeroPhoto}
+                  alt={featured.article.title}
+                  width="1200"
+                  height="675"
+                  loading="eager"
+                  fetchpriority="high"
+                  decoding="async"
+                />
+              )}
+              <div class="featured-hero-content">
+                {featured ? (
+                  <>
+                    <h1>{featured.article.title}</h1>
+                    {featuredSubtitle && <p class="featured-hero-subtitle">{featuredSubtitle}</p>}
+                    <a class="btn-outline-light" href={`/artykul/${featured.article.slug}`}>
+                      Przeczytaj artykuł
+                    </a>
+                  </>
+                ) : (
+                  <>
+                    <h1>Technologia, która uprawia.</h1>
+                    <p class="featured-hero-subtitle">
+                      Rolnictwo precyzyjne, drony, biotechnologia i agroenergetyka. Każdy fakt z linkiem do źródła.
+                    </p>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {categories.length > 0 && (
+              <div class="hero-discover-wrap">
+                <a class="btn-solid-brand" href="#dzialy">
+                  <span>Odkryj tematy, które Cię zainteresują</span>
+                  <span aria-hidden="true">↓</span>
                 </a>
-              </>
-            ) : (
-              <>
-                <h1>Technologia, która uprawia.</h1>
-                <p class="featured-hero-subtitle">
-                  Rolnictwo precyzyjne, drony, biotechnologia i agroenergetyka. Każdy fakt z linkiem do źródła.
-                </p>
-              </>
-            )
-          }
-        </div>
-      </div>
-
-      {
-        categories.length > 0 && (
-          <div class="hero-discover-wrap">
-            <a class="btn-solid-brand" href="#dzialy">
-              <span>Odkryj tematy, które Cię zainteresują</span>
-              <span aria-hidden="true">↓</span>
-            </a>
+              </div>
+            )}
           </div>
-        )
-      }
-    </div>
-  </section>
+        </section>
+      )}
 
-  <CategoryTiles categories={categories} articles={articles} />
+      {isFirstPage && <CategoryTiles categories={categories} articles={articles} />}
 
-  <section class="posts-section shell" aria-labelledby="latest-heading">
-    <div class="posts-heading">
-      <h2 id="latest-heading">Najnowsze wpisy</h2>
-      {
-        latestDate && formattedLatest && (
-          <p class="posts-heading-meta">
-            Aktualizacja: <time datetime={latestDate}>{formattedLatest}</time>
-          </p>
-        )
-      }
-    </div>
+      {!isFirstPage && (
+        <section class="page-banner page-banner--centered">
+          <div class="shell">
+            <p class="eyebrow">Archiwum</p>
+            <h1>Najnowsze wpisy</h1>
+            <p class="page-banner-lead">
+              Strona {result?.page} z {result?.totalPages}
+            </p>
+          </div>
+        </section>
+      )}
 
-    {
-      cards.length > 0 ? (
-        <div class="card-grid">
-          {cards.map(({ article, category }) => (
-            <ArticleCard article={article} categoryName={category?.name} categorySlug={category?.slug} />
-          ))}
-        </div>
-      ) : (
-        <p class="muted empty-state">
-          Brak opublikowanych artykułów. Worker dopiero rozgrzewa kombajn.
-        </p>
-      )
-    }
-  </section>
-</MainLayout>
+      <section
+        class="posts-section shell"
+        aria-labelledby={isFirstPage ? "latest-heading" : undefined}
+        aria-label={isFirstPage ? undefined : "Najnowsze wpisy"}
+      >
+        {isFirstPage && (
+          <div class="posts-heading">
+            <h2 id="latest-heading">Najnowsze wpisy</h2>
+            {latestDate && formattedLatest && (
+              <p class="posts-heading-meta">
+                Aktualizacja: <time datetime={latestDate}>{formattedLatest}</time>
+              </p>
+            )}
+          </div>
+        )}
+
+        {cards.length > 0 ? (
+          <div class="card-grid">
+            {cards.map(({ article, category }) => (
+              <ArticleCard article={article} categoryName={category?.name} categorySlug={category?.slug} />
+            ))}
+          </div>
+        ) : (
+          <p class="muted empty-state">Brak opublikowanych artykułów. Worker dopiero rozgrzewa kombajn.</p>
+        )}
+
+        {result && (
+          <Pagination currentPage={result.page} totalPages={result.totalPages} basePath="/" />
+        )}
+      </section>
+    </MainLayout>
+  )
+}

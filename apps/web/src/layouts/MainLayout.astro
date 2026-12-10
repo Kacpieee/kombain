@@ -13,6 +13,9 @@ interface Props {
   ogImage?: string | null;
   publishedTime?: string | null;
   noindex?: boolean;
+  canonicalUrl?: string;
+  prevUrl?: string | null;
+  nextUrl?: string | null;
 }
 
 const {
@@ -24,9 +27,12 @@ const {
   ogImage = null,
   publishedTime = null,
   noindex = false,
+  canonicalUrl,
+  prevUrl = null,
+  nextUrl = null,
 } = Astro.props;
 
-const canonical = new URL(Astro.url.pathname, Astro.site ?? Astro.url).toString();
+const canonical = canonicalUrl ?? new URL(Astro.url.pathname, Astro.site ?? Astro.url).toString();
 const pageTitle = /kombain\.pl/i.test(title) ? title : `${title} — KombAIn.pl`;
 const twitterCard = ogImage ? "summary_large_image" : "summary";
 const currentYear = new Date().getFullYear();
@@ -41,6 +47,8 @@ const currentYear = new Date().getFullYear();
     <meta name="description" content={description} />
     {noindex && <meta name="robots" content="noindex" />}
     <link rel="canonical" href={canonical} />
+    {!noindex && prevUrl && <link rel="prev" href={prevUrl} />}
+    {!noindex && nextUrl && <link rel="next" href={nextUrl} />}
     <meta property="og:locale" content="pl_PL" />
     <meta property="og:type" content={ogType} />
     <meta property="og:site_name" content="kombAIn.pl" />

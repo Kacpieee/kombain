@@ -27,6 +27,18 @@ export interface Article {
   published_at: string | null;
   created_at: string;
   category_id: string | null;
+  /** JSONB `articles.external_refs` (budowane deterministycznie przez worker) — tylko na widoku artykułu. */
+  external_refs?: unknown;
+}
+
+/** Rodzaj linku zewnętrznego zapisywanego przez worker (`cluster` → `verified` → `research`). */
+export type ExternalRefKind = "cluster" | "verified" | "research";
+
+export interface ExternalRef {
+  title: string;
+  url: string;
+  source: string;
+  kind: ExternalRefKind | null;
 }
 
 export interface TechSummary {
@@ -41,11 +53,32 @@ export interface ArticleWithCategory extends Article {
 
 export interface ArticleQuery {
   limit?: number;
+  offset?: number;
   categoryId?: string;
 }
 
-const ARTICLE_FIELDS =
+/** Listingi (`/`, `/kategoria/[slug]`) nie ciągną `external_refs` — lżejszy payload i brak zależności od uprawnienia. */
+const ARTICLE_LIST_FIELDS =
   "id,title,slug,source_url,image_url,text_content,tldr,tech_summary,published_at,created_at,category_id";
+
+const ARTICLE_DETAIL_FIELDS = `${ARTICLE_LIST_FIELDS},external_refs`;
+
+/** Liczba kart na stronę — parzysta, pod 2-kolumnowy grid (mobile-first 320 px). */
+export const ARTICLES_PER_PAGE = 12;
+
+export interface PaginatedArticlesQuery {
+  page?: number;
+  pageSize?: number;
+  categoryId?: string;
+}
+
+export interface PaginatedArticles {
+  items: Article[];
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
+}
 
 export class DirectusError extends Error {
   constructor(
@@ -82,23 +115,69 @@ export async function fetchCategories(config: DirectusConfig): Promise<Category[
 
 export async function fetchPublishedArticles(
   config: DirectusConfig,
-  { limit = 20, categoryId }: ArticleQuery = {}
+  { limit = 20, offset, categoryId }: ArticleQuery = {}
 ): Promise<Article[]> {
   const params: Record<string, string | number> = {
-    fields: ARTICLE_FIELDS,
+    fields: ARTICLE_LIST_FIELDS,
     "filter[status][_eq]": "published",
     sort: "-published_at",
     limit,
   };
+  if (typeof offset === "number" && Number.isFinite(offset) && offset > 0) params.offset = Math.floor(offset);
   if (categoryId) params["filter[category_id][_eq]"] = categoryId;
 
   const body = await request<{ data: Article[] }>(config, "articles", params);
   return body.data;
 }
 
+/** Strona listingu z licznikiem `totalCount` (Directus `meta=filter_count`). */
+export async function fetchPublishedArticlesPage(
+  config: DirectusConfig,
+  { page = 1, pageSize = ARTICLES_PER_PAGE, categoryId }: PaginatedArticlesQuery = {}
+): Promise<PaginatedArticles> {
+  const safePageSize = Number.isFinite(pageSize) ? Math.max(1, Math.floor(pageSize)) : ARTICLES_PER_PAGE;
+  const safePage = Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+  const offset = (safePage - 1) * safePageSize;
+
+  const params: Record<string, string | number> = {
+    fields: ARTICLE_LIST_FIELDS,
+    "filter[status][_eq]": "published",
+    sort: "-published_at",
+    limit: safePageSize,
+    offset,
+    meta: "filter_count",
+  };
+  if (categoryId) params["filter[category_id][_eq]"] = categoryId;
+
+  const body = await request<{ data: Article[]; meta?: { filter_count?: unknown } }>(
+    config,
+    "articles",
+    params
+  );
+  const items = Array.isArray(body.data) ? body.data : [];
+  const totalCount = parseFilterCount(body.meta?.filter_count) ?? offset + items.length;
+  const totalPages = totalCount > 0 ? Math.ceil(totalCount / safePageSize) : 0;
+
+  return { items, page: safePage, pageSize: safePageSize, totalCount, totalPages };
+}
+
+/** `filter_count` bywa `number` lub numerycznym stringiem z drivera PG — inaczej fallback na `offset + items.length`. */
+function parseFilterCount(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : null;
+  }
+  return null;
+}
+
 export async function fetchArticleBySlug(config: DirectusConfig, slug: string): Promise<Article | null> {
   const body = await request<{ data: Article[] }>(config, "articles", {
-    fields: ARTICLE_FIELDS,
+    fields: ARTICLE_DETAIL_FIELDS,
     "filter[status][_eq]": "published",
     "filter[slug][_eq]": slug,
     limit: 1,
@@ -141,14 +220,97 @@ export function normalizeTechSummary(value: unknown): TechSummary | null {
   return { podmiot, technologia, cel_wdrozenia: cel };
 }
 
-/** Tylko http(s) — link „Źródło:” doklejany w kodzie, nigdy z LLM. */
+/** Tylko http(s) bez Basic Auth — link „Źródło:” doklejany w kodzie, nigdy z LLM. */
 export function safeSourceUrl(value: string): string | null {
   try {
     const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:" ? url.toString() : null;
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password) return null;
+    return url.toString();
   } catch {
     return null;
   }
+}
+
+/** Twardy cap linków zewnętrznych — zgodny z `MAX_EXTERNAL_REFS` w workerze. */
+export const MAX_EXTERNAL_REFS = 6;
+
+const EXTERNAL_REF_MAX_TITLE = 160;
+const EXTERNAL_REF_MAX_SOURCE = 80;
+const EXTERNAL_REF_KINDS = new Set<ExternalRefKind>(["cluster", "verified", "research"]);
+
+/**
+ * Bezpieczna normalizacja JSONB `articles.external_refs` do renderu SSR:
+ * tylko http(s) bez Basic Auth, dedup po znormalizowanym URL, bez URL-a głównego źródła, cap 6 wpisów.
+ */
+export function normalizeExternalRefs(value: unknown, excludeUrl?: string | null): ExternalRef[] {
+  const list = toExternalRefList(value);
+  if (list.length === 0) return [];
+
+  const excludedKey = typeof excludeUrl === "string" ? externalRefKey(excludeUrl) : null;
+  const seen = new Set<string>();
+  const refs: ExternalRef[] = [];
+
+  for (const item of list) {
+    if (refs.length >= MAX_EXTERNAL_REFS) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.url !== "string") continue;
+
+    const key = externalRefKey(record.url);
+    if (!key) continue;
+    const safeUrl = safeSourceUrl(record.url.trim());
+    if (!safeUrl) continue;
+    if (excludedKey !== null && key === excludedKey) continue;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const source = trimmedText(record.source, EXTERNAL_REF_MAX_SOURCE) || sourceHost(safeUrl);
+    const title = trimmedText(record.title, EXTERNAL_REF_MAX_TITLE) || source;
+    const kind = typeof record.kind === "string" && EXTERNAL_REF_KINDS.has(record.kind as ExternalRefKind)
+      ? (record.kind as ExternalRefKind)
+      : null;
+
+    refs.push({ title: title || "źródło", url: safeUrl, source, kind });
+  }
+
+  return refs;
+}
+
+/** JSONB bywa tablicą, stringiem JSON (defensywnie) albo śmieciem — zawsze kończymy na tablicy. */
+function toExternalRefList(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value === "string") {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+/** Klucz dedup: origin + ścieżka bez końcowego `/` dla roota + query, lowercase. */
+function externalRefKey(rawUrl: string): string | null {
+  const safeUrl = safeSourceUrl(rawUrl.trim());
+  if (!safeUrl) return null;
+  try {
+    const url = new URL(safeUrl);
+    const path = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");
+    return `${url.origin}${path}${url.search}`.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function trimmedText(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
 }
 
 export function sourceHost(value: string): string {

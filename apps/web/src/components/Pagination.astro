@@ -1,0 +1,70 @@
+---
+import { buildPagePath, buildPageRange } from "../lib/pagination";
+
+interface Props {
+  currentPage: number;
+  totalPages: number;
+  basePath: string;
+  ariaLabel?: string;
+}
+
+const { currentPage, totalPages, basePath, ariaLabel = "Paginacja artykułów" } = Astro.props;
+
+const pages = buildPageRange(currentPage, totalPages);
+const hasPrev = currentPage > 1;
+const hasNext = currentPage < totalPages;
+---
+
+{
+  totalPages > 1 && (
+    <nav class="pagination" aria-label={ariaLabel}>
+      <ul class="pagination-list">
+        <li class="pagination-item">
+          {hasPrev ? (
+            <a class="pagination-nav" href={buildPagePath(basePath, currentPage - 1)} rel="prev">
+              <span aria-hidden="true">←</span>
+              <span>Poprzednia</span>
+            </a>
+          ) : (
+            <span class="pagination-nav is-disabled" aria-disabled="true">
+              <span aria-hidden="true">←</span>
+              <span>Poprzednia</span>
+            </span>
+          )}
+        </li>
+
+        {pages.map((item) => (
+          <li class="pagination-item">
+            {item === "ellipsis" ? (
+              <span class="pagination-ellipsis" aria-hidden="true">
+                …
+              </span>
+            ) : item === currentPage ? (
+              <span class="pagination-page is-current" aria-current="page">
+                {item}
+              </span>
+            ) : (
+              <a class="pagination-page" href={buildPagePath(basePath, item)} aria-label={`Strona ${item}`}>
+                {item}
+              </a>
+            )}
+          </li>
+        ))}
+
+        <li class="pagination-item">
+          {hasNext ? (
+            <a class="pagination-nav" href={buildPagePath(basePath, currentPage + 1)} rel="next">
+              <span>Następna</span>
+              <span aria-hidden="true">→</span>
+            </a>
+          ) : (
+            <span class="pagination-nav is-disabled" aria-disabled="true">
+              <span>Następna</span>
+              <span aria-hidden="true">→</span>
+            </span>
+          )}
+        </li>
+      </ul>
+    </nav>
+  )
+}

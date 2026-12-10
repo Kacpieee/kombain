@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ARTICLES_PER_PAGE,
   DEFAULT_MEDIA_BASE_URL,
   DirectusError,
+  MAX_EXTERNAL_REFS,
   NO_STORE_CACHE_CONTROL,
   SSR_CACHE_CONTROL,
   applyCacheHeaders,
@@ -13,7 +15,9 @@ import {
   fetchArticleBySlug,
   fetchCategories,
   fetchPublishedArticles,
+  fetchPublishedArticlesPage,
   formatDate,
+  normalizeExternalRefs,
   normalizeTechSummary,
   normalizeTldr,
   pluralizeMaterials,
@@ -260,5 +264,194 @@ describe("cache", () => {
     const notFoundHeaders = new Headers();
     applyCacheHeaders(notFoundHeaders, NO_STORE_CACHE_CONTROL);
     expect(notFoundHeaders.get("Cache-Control")).toBe("no-store");
+  });
+});
+
+describe("normalizeExternalRefs", () => {
+  it("mapuje poprawną tablicę wraz z rodzajami linków", () => {
+    const refs = normalizeExternalRefs([
+      { title: "Raport rynkowy", url: "https://a.example/raport", source: "a.example", kind: "cluster" },
+      { title: "Weryfikacja faktu", url: "https://b.example/x", source: "b.example", kind: "verified" },
+      { title: "Kontekst", url: "https://c.example/y", source: "c.example", kind: "research" },
+    ]);
+
+    expect(refs).toEqual([
+      { title: "Raport rynkowy", url: "https://a.example/raport", source: "a.example", kind: "cluster" },
+      { title: "Weryfikacja faktu", url: "https://b.example/x", source: "b.example", kind: "verified" },
+      { title: "Kontekst", url: "https://c.example/y", source: "c.example", kind: "research" },
+    ]);
+  });
+
+  it("null / undefined / nie-tablica / uszkodzony JSON → pusta lista", () => {
+    expect(normalizeExternalRefs(null)).toEqual([]);
+    expect(normalizeExternalRefs(undefined)).toEqual([]);
+    expect(normalizeExternalRefs([])).toEqual([]);
+    expect(normalizeExternalRefs({ url: "https://a.example" })).toEqual([]);
+    expect(normalizeExternalRefs("{nie-json")).toEqual([]);
+    expect(normalizeExternalRefs("{}")).toEqual([]);
+    expect(normalizeExternalRefs(42)).toEqual([]);
+  });
+
+  it("parsuje defensywnie string JSON z bazy", () => {
+    const json = JSON.stringify([{ title: "Z JSON", url: "https://d.example/z", source: "d.example", kind: "cluster" }]);
+    expect(normalizeExternalRefs(json)).toEqual([
+      { title: "Z JSON", url: "https://d.example/z", source: "d.example", kind: "cluster" },
+    ]);
+  });
+
+  it("odrzuca javascript:, ftp:, puste i Basic Auth", () => {
+    const refs = normalizeExternalRefs([
+      { url: "javascript:alert(1)" },
+      { url: "ftp://example.com/plik" },
+      { url: "   " },
+      { url: "https://user:pass@example.com/ukryte" },
+      { url: "https://ok.example/artykul" },
+    ]);
+
+    expect(refs).toHaveLength(1);
+    expect(refs[0]?.url).toBe("https://ok.example/artykul");
+  });
+
+  it("deduplikuje po znormalizowanym URL i zachowuje kolejność", () => {
+    const refs = normalizeExternalRefs([
+      { title: "Pierwszy", url: "https://a.example/x", kind: "cluster" },
+      { title: "Duplikat", url: "https://a.example/x/", kind: "verified" },
+      { title: "Drugi", url: "https://b.example/y", kind: "research" },
+    ]);
+
+    expect(refs.map((ref) => ref.title)).toEqual(["Pierwszy", "Drugi"]);
+  });
+
+  it("wyklucza URL głównego źródła (także różnicę końcowego ukośnika w root)", () => {
+    const refs = normalizeExternalRefs(
+      [
+        { title: "To samo źródło", url: "https://main.example/art" },
+        { title: "Root", url: "https://main.example/" },
+        { title: "Inne", url: "https://other.example/x" },
+      ],
+      "https://main.example/art"
+    );
+
+    expect(refs.map((ref) => ref.title)).toEqual(["Root", "Inne"]);
+
+    expect(
+      normalizeExternalRefs([{ title: "Root", url: "https://main.example/" }], "https://main.example").map(
+        (ref) => ref.title
+      )
+    ).toEqual([]);
+  });
+
+  it("fallback source z hosta i title z source", () => {
+    const [ref] = normalizeExternalRefs([{ url: "https://www.example.com/raport" }]);
+
+    expect(ref).toEqual({
+      title: "example.com",
+      url: "https://www.example.com/raport",
+      source: "example.com",
+      kind: null,
+    });
+  });
+
+  it("nieznany lub brakujący kind → null, przycinanie i limit długości", () => {
+    const [ref] = normalizeExternalRefs([
+      { title: `${"T".repeat(200)}`, url: "https://a.example/x", source: `  ${"s".repeat(120)}  `, kind: "promocja" },
+    ]);
+
+    expect(ref?.kind).toBeNull();
+    expect(ref?.title).toHaveLength(160);
+    expect(ref?.source).toHaveLength(80);
+  });
+
+  it("twardy cap 6 wpisów zgodny z workerem", () => {
+    const many = Array.from({ length: 9 }, (_, index) => ({ url: `https://a.example/${index}` }));
+
+    expect(MAX_EXTERNAL_REFS).toBe(6);
+    expect(normalizeExternalRefs(many)).toHaveLength(6);
+  });
+});
+
+describe("pola zapytań i paginacja Directusa", () => {
+  it("widok artykułu prosi o external_refs, listingi nie", async () => {
+    const detailFetch = mockFetch({ data: [ARTICLE] });
+    await fetchArticleBySlug(CONFIG, "drony-w-rolnictwie");
+    const [detailUrl] = detailFetch.mock.calls[0] as unknown as [URL];
+    expect(detailUrl.searchParams.get("fields")).toContain("external_refs");
+
+    const listFetch = mockFetch({ data: [ARTICLE] });
+    await fetchPublishedArticles(CONFIG);
+    const [listUrl] = listFetch.mock.calls[0] as unknown as [URL];
+    expect(listUrl.searchParams.get("fields")).not.toContain("external_refs");
+
+    const pageFetch = mockFetch({ data: [ARTICLE], meta: { filter_count: 1 } });
+    await fetchPublishedArticlesPage(CONFIG);
+    const [pageUrl] = pageFetch.mock.calls[0] as unknown as [URL];
+    expect(pageUrl.searchParams.get("fields")).not.toContain("external_refs");
+  });
+
+  it("fetchPublishedArticlesPage: limit, offset, meta i licznik stron", async () => {
+    const fetchMock = mockFetch({ data: [ARTICLE], meta: { filter_count: 25 } });
+
+    const page = await fetchPublishedArticlesPage(CONFIG, { page: 2, pageSize: ARTICLES_PER_PAGE });
+
+    const [url] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(ARTICLES_PER_PAGE).toBe(12);
+    expect(url.searchParams.get("limit")).toBe("12");
+    expect(url.searchParams.get("offset")).toBe("12");
+    expect(url.searchParams.get("meta")).toBe("filter_count");
+    expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
+    expect(url.searchParams.get("sort")).toBe("-published_at");
+    expect(url.searchParams.get("filter[category_id][_eq]")).toBeNull();
+    expect(page).toMatchObject({ page: 2, pageSize: 12, totalCount: 25, totalPages: 3 });
+    expect(page.items).toHaveLength(1);
+  });
+
+  it("fetchPublishedArticlesPage: categoryId w filtrze", async () => {
+    const fetchMock = mockFetch({ data: [], meta: { filter_count: 0 } });
+
+    await fetchPublishedArticlesPage(CONFIG, { categoryId: "c1" });
+
+    const [url] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(url.searchParams.get("filter[category_id][_eq]")).toBe("c1");
+  });
+
+  it("fetchPublishedArticlesPage: filter_count jako numeryczny string z PG", async () => {
+    mockFetch({ data: [ARTICLE], meta: { filter_count: "25" } });
+
+    await expect(fetchPublishedArticlesPage(CONFIG, { page: 1, pageSize: 12 })).resolves.toMatchObject({
+      totalCount: 25,
+      totalPages: 3,
+    });
+  });
+
+  it("fetchPublishedArticlesPage: brak meta → fallback offset + items.length", async () => {
+    mockFetch({ data: [ARTICLE] });
+
+    await expect(fetchPublishedArticlesPage(CONFIG, { page: 2, pageSize: 12 })).resolves.toMatchObject({
+      totalCount: 13,
+      totalPages: 2,
+    });
+  });
+
+  it("fetchPublishedArticlesPage: pusty listing → totalPages 0", async () => {
+    mockFetch({ data: [], meta: { filter_count: 0 } });
+
+    await expect(fetchPublishedArticlesPage(CONFIG, { page: 1 })).resolves.toMatchObject({
+      totalCount: 0,
+      totalPages: 0,
+      items: [],
+    });
+  });
+
+  it("fetchPublishedArticlesPage: normalizuje błędne page/pageSize", async () => {
+    const fetchMock = mockFetch({ data: [], meta: { filter_count: 0 } });
+
+    await expect(fetchPublishedArticlesPage(CONFIG, { page: 0, pageSize: 0 })).resolves.toMatchObject({
+      page: 1,
+      pageSize: 1,
+    });
+
+    const [url] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(url.searchParams.get("limit")).toBe("1");
+    expect(url.searchParams.get("offset")).toBe("0");
   });
 });

@@ -1,16 +1,21 @@
 ---
 import ArticleCard from "../../components/ArticleCard.astro";
+import Pagination from "../../components/Pagination.astro";
 import MainLayout from "../../layouts/MainLayout.astro";
 import {
+  ARTICLES_PER_PAGE,
   NO_STORE_CACHE_CONTROL,
   applyCacheHeaders,
   categoryBySlug,
   categoryDefaultImage,
   fetchCategories,
-  fetchPublishedArticles,
+  fetchPublishedArticlesPage,
   pluralizeMaterials,
   resolveConfig,
+  type Category,
+  type PaginatedArticles,
 } from "../../lib/directus";
+import { buildPaginationSeo, isPageOutOfRange, parsePageParam } from "../../lib/pagination";
 
 const slug = Astro.params.slug ?? "";
 const runtimeEnv = Astro.locals.runtime?.env ?? {};
@@ -20,27 +25,66 @@ const config = resolveConfig(
 );
 
 const categories = await fetchCategories(config);
-const category = categoryBySlug(categories, slug);
-const articles = category ? await fetchPublishedArticles(config, { categoryId: category.id, limit: 30 }) : [];
+const category: Category | null = categoryBySlug(categories, slug);
 
-if (category) applyCacheHeaders(Astro.response.headers);
-else applyCacheHeaders(Astro.response.headers, NO_STORE_CACHE_CONTROL);
+const basePath = category ? `/kategoria/${category.slug}` : "";
+const parsed = category ? parsePageParam(Astro.url.searchParams.get("page")) : null;
 
-if (!category) Astro.response.status = 404;
+if (category && parsed?.kind === "redirect_first") {
+  const response = Astro.redirect(basePath, 301);
+  applyCacheHeaders(response.headers);
+  return response;
+}
 
+const requestedPage: number | null = parsed?.kind === "ok" ? parsed.page : null;
+
+const result: PaginatedArticles | null =
+  category && requestedPage !== null
+    ? await fetchPublishedArticlesPage(config, {
+        categoryId: category.id,
+        page: requestedPage,
+        pageSize: ARTICLES_PER_PAGE,
+      })
+    : null;
+
+const isNotFound =
+  !category || requestedPage === null || (result !== null && isPageOutOfRange(requestedPage, result.totalPages));
+
+if (isNotFound) {
+  applyCacheHeaders(Astro.response.headers, NO_STORE_CACHE_CONTROL);
+  Astro.response.status = 404;
+  // Astro 4 podmienia body każdej odpowiedzi 404 na `404.astro`; chcemy komunikat zależny od działu.
+  Astro.response.headers.set("X-Astro-Reroute", "no");
+} else {
+  applyCacheHeaders(Astro.response.headers);
+}
+
+const siteUrl = Astro.site ?? Astro.url;
+const seo = category && result && !isNotFound ? buildPaginationSeo(basePath, siteUrl, result.page, result.totalPages) : null;
+
+const articles = result?.items ?? [];
+const isFirstPage = (result?.page ?? 1) === 1;
+const title = isNotFound
+  ? "Nie znaleziono kategorii"
+  : category && isFirstPage
+    ? category.name
+    : `${category?.name} — strona ${result?.page}`;
 const description = category?.description ?? "Kategoria na KombAIn.pl";
 const ogImage = category ? categoryDefaultImage(category.slug) : null;
 ---
 <MainLayout
-  title={category ? category.name : "Nie znaleziono kategorii"}
+  title={title}
   description={description}
   categories={categories}
   activeCategory={category?.slug}
   ogImage={ogImage}
-  noindex={!category}
+  noindex={isNotFound}
+  canonicalUrl={seo?.canonical}
+  prevUrl={seo?.prev}
+  nextUrl={seo?.next}
 >
   {
-    category ? (
+    category && !isNotFound && result ? (
       <>
         <section class="page-banner page-banner--centered">
           <div class="shell">
@@ -54,7 +98,8 @@ const ogImage = category ? categoryDefaultImage(category.slug) : null;
           <div class="section-heading">
             <h2 id="category-articles">Artykuły</h2>
             <span class="section-meta">
-              {articles.length} {pluralizeMaterials(articles.length)}
+              {result.totalCount} {pluralizeMaterials(result.totalCount)}
+              {result.totalPages > 1 && ` · strona ${result.page} z ${result.totalPages}`}
             </span>
           </div>
 
@@ -72,6 +117,13 @@ const ogImage = category ? categoryDefaultImage(category.slug) : null;
           ) : (
             <p class="muted">Brak opublikowanych artykułów w tym dziale.</p>
           )}
+
+          <Pagination
+            currentPage={result.page}
+            totalPages={result.totalPages}
+            basePath={basePath}
+            ariaLabel={`Paginacja działu ${category.name}`}
+          />
         </section>
       </>
     ) : (
@@ -79,13 +131,24 @@ const ogImage = category ? categoryDefaultImage(category.slug) : null;
         <section class="page-banner page-banner--centered">
           <div class="shell">
             <p class="eyebrow">404</p>
-            <h1>Nie ma takiego działu</h1>
+            <h1>{category ? "Nie ma takiej strony w tym dziale" : "Nie ma takiego działu"}</h1>
           </div>
         </section>
         <section class="not-found-wrap shell">
           <div class="not-found-card">
-            <p>Sprawdź adres lub wybierz jeden z działów w nawigacji.</p>
-            <a class="btn-solid-brand" href="/">Wróć na stronę główną</a>
+            {category ? (
+              <>
+                <p>Ta strona listingu nie istnieje — artykuły działu kończą się wcześniej.</p>
+                <a class="btn-solid-brand" href={basePath}>
+                  Wróć do działu {category.name}
+                </a>
+              </>
+            ) : (
+              <>
+                <p>Sprawdź adres lub wybierz jeden z działów w nawigacji.</p>
+                <a class="btn-solid-brand" href="/">Wróć na stronę główną</a>
+              </>
+            )}
           </div>
         </section>
       </>

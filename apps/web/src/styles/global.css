@@ -1087,6 +1087,185 @@ img {
 }
 
 /* ==========================================================================
+ * Źródła uzupełniające (external_refs) i paginacja SSR
+ * ========================================================================== */
+
+/* Źródła i materiały uzupełniające (external_refs z workera, czysty SSR) */
+
+.external-refs {
+  min-inline-size: 0;
+  margin-block-start: 1.5rem;
+  padding: clamp(1rem, 2.5vw, 1.35rem);
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.external-refs h2 {
+  margin: 0 0 0.75rem;
+  font-size: var(--text-sm);
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-brand-primary);
+}
+
+.external-refs-list {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.external-refs-item {
+  min-inline-size: 0;
+}
+
+.external-refs-link {
+  display: grid;
+  gap: 0.2rem;
+  min-block-size: var(--tap-min);
+  padding: 0.55rem 0.7rem;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  color: var(--color-ink);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.external-refs-link:hover {
+  background: var(--color-surface-section);
+  border-color: var(--color-border-strong);
+  color: var(--color-brand-primary);
+}
+
+.external-refs-link:focus-visible {
+  outline: 3px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.external-refs-title {
+  font-weight: 600;
+  color: var(--color-ink-strong);
+  overflow-wrap: anywhere;
+}
+
+.external-refs-link:hover .external-refs-title {
+  color: var(--color-brand-primary);
+}
+
+.external-refs-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.5rem;
+  font-size: var(--text-xs);
+  color: var(--color-muted);
+}
+
+.external-refs-kind {
+  padding: 0.15rem 0.45rem;
+  background: var(--color-surface-section);
+  border: 1px solid var(--color-border-strong);
+  border-radius: 999px;
+  color: var(--color-brand-primary);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+/* Paginacja SSR (bez JS, cele dotykowe >= 44px) */
+
+.pagination {
+  margin-block-start: clamp(2rem, 4vw, 3rem);
+  min-inline-size: 0;
+}
+
+.pagination-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pagination-item {
+  display: flex;
+  min-inline-size: 0;
+}
+
+.pagination-page,
+.pagination-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-inline-size: var(--tap-min);
+  min-block-size: var(--tap-min);
+  padding-inline: 0.55rem;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--color-ink-strong);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-decoration: none;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.pagination-page:hover,
+.pagination-nav:hover {
+  background: var(--color-surface-section);
+  border-color: var(--color-brand-primary);
+  color: var(--color-brand-primary);
+}
+
+.pagination-page:focus-visible,
+.pagination-nav:focus-visible {
+  outline: 3px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.pagination-page.is-current {
+  background: var(--color-brand-primary);
+  border-color: var(--color-brand-primary);
+  color: var(--color-on-dark);
+  font-weight: 800;
+}
+
+.pagination-nav {
+  padding-inline: 0.75rem;
+}
+
+.pagination-nav.is-disabled {
+  background: var(--color-bg);
+  border-color: var(--color-border);
+  color: var(--color-muted);
+  font-weight: 500;
+}
+
+.pagination-ellipsis {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 1.5rem;
+  min-block-size: var(--tap-min);
+  color: var(--color-muted);
+}
+
+/* ==========================================================================
  * Scentralizowane breakpointy (mobile-first)
  * ========================================================================== */
 
@@ -1283,8 +1462,22 @@ img {
   .box,
   .card,
   .category-tile,
-  .article-surface {
+  .article-surface,
+  .external-refs,
+  .external-refs-link,
+  .pagination-page,
+  .pagination-nav {
     border: 1px solid CanvasText;
+  }
+
+  .pagination-page.is-current {
+    background: Highlight;
+    color: HighlightText;
+    outline: 2px solid Highlight;
+  }
+
+  .pagination-nav.is-disabled {
+    color: GrayText;
   }
 }
 

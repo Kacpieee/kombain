@@ -29,12 +29,13 @@
 - F4-T2: DDL + idempotentna migracja `deploy/sql/migrate-f4-scaling.sql` + `@kombain/db` pod 30–50 źródeł i kolejkę `candidates` (`sources`: `priority`/`language`/`consecutive_errors`/`last_error`/`fetch_interval_minutes`, `articles.external_refs` JSONB + partial index `published_at`, tabela `candidates` 6 stanów + `packages/db/candidates.ts` z 9 funkcjami kolejki, `markSourceChecked`/`recordSourceError`, `batchCheckKnownUrls`, `countPublishedLast24h`, bezpieczny retry `draft`ów Wariant A); 460 unit + 55 PG
 - F4-T3: Etap 1 pipeline'u (`html-fetcher.ts` direct-`fetch`-first + rozszerzalny łańcuch `HtmlFetchProvider[]` z limiterem ScrapingAnt, `ingestion.ts` z `pubDate`/`snippet` i SPA fallbackiem, `triage.ts` batch scoring 1–10 + klastrowanie na DeepSeek z rollbackiem Gemini Lite, `orchestrator.ts` 2-etapowy z `isSourceDue` +5m, maintenance kolejki, maszyną stanów `candidates`, auto-pauzą źródeł bez pułapki `0`, brakiem głodzenia i dziennym capem `MAX_PUBLISHED_PER_DAY=3`, `notify.ts` alert `>=5`/`>=20%`/`sources_paused`, CLI `--kind triage`/`maskEnv`); 568 unit
 - F4-T4: Etap 2 pipeline'u (synteza wieloźródłowa 1–3 źródeł z klastra po Bramkarzu z graceful degradation, wspólnym budżetem `combinedSourceText` dla Redaktora i R2/repair, `fetchRecentClusters` 48h w `@kombain/db` dla spójności klastrów między runami, deterministyczny zapis `articles.external_refs` JSONB `cluster/verified/research` z capem 6, globalny research z dynamicznym `after:(rok-1)` i EN terminami 6 kategorii, R3 `buildVerifyQuery` PL→EN + SERP fallback wyłącznie przy błędzie DeepSeek, dostrojenie R2 pod komentarz analityczny + `researchBrief`); 635 unit + 56 PG
+- F4-T5: Web (`apps/web`): sekcja „Źródła i materiały uzupełniające” (`ExternalRefsBox.astro`, `normalizeExternalRefs` z walidacją http(s) bez Basic Auth, dedupem, wykluczeniem `source_url` i capem 6, rozdział `ARTICLE_LIST_FIELDS` vs `ARTICLE_DETAIL_FIELDS`) na `/artykul/[slug]` + paginacja SSR (`Pagination.astro`, `pagination.ts`, `fetchPublishedArticlesPage` z `meta=filter_count`, 301 z `?page=1`, 404+`no-store`+`noindex` poza zakresem/błędne `?page=`, `<link rel="canonical|prev|next">` w `MainLayout.astro`, zachowany `SSR_CACHE_CONTROL`) na `/` i `/kategoria/[slug]`; 669 unit
 
 ## W trakcie
 - (pusto)
 
 ## Następne (z plans.md TERAZ)
-- F4-T5: Web (`apps/web`): sekcja „Źródła i materiały uzupełniające” z `external_refs` na `/artykul/[slug]` + paginacja SSR na `/` i `/kategoria/[slug]` (`canonical`, `rel=prev/next`, zachowany cache)
+- OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (plus migracja `deploy/sql/migrate-f4-scaling.sql` i uprawnienie `external_refs` w Directus `Public API`)
 
 ## Hotfixy po pierwszym runie na VPS
 - dry_run loguje `stage/needsHumanCheck/issues`
