@@ -139,6 +139,29 @@ describe("maskEnv", () => {
     expect(maskEnv({}).GEMINI_API_KEY).toBe("not set");
   });
 
+  it("maskuje FAL_API_KEY i pokazuje parametry generowania okładek", () => {
+    const masked = maskEnv({});
+    expect(masked.IMAGE_PROVIDER).toBe("gemini");
+    expect(masked.IMAGE_MODEL).toBe("gemini-3.1-flash-lite-image");
+    expect(masked.FAL_IMAGE_MODEL).toBe("fal-ai/flux/schnell");
+    expect(masked.IMAGE_TIMEOUT_MS).toBe("45000");
+    expect(masked.FAL_API_KEY).toBe("not set");
+
+    const overridden = maskEnv({
+      IMAGE_PROVIDER: "fal",
+      IMAGE_MODEL: " gemini-custom-image ",
+      FAL_API_KEY: "fal-super-secret",
+      FAL_IMAGE_MODEL: " fal-ai/flux/dev ",
+      IMAGE_TIMEOUT_MS: "60000",
+    });
+    expect(overridden.IMAGE_PROVIDER).toBe("fal");
+    expect(overridden.IMAGE_MODEL).toBe("gemini-custom-image");
+    expect(overridden.FAL_IMAGE_MODEL).toBe("fal-ai/flux/dev");
+    expect(overridden.IMAGE_TIMEOUT_MS).toBe("60000");
+    expect(overridden.FAL_API_KEY).toBe("set(len=16)");
+    expect(JSON.stringify(overridden)).not.toContain("fal-super-secret");
+  });
+
   it("pokazuje parametry etapu 1 z domyślnymi wartościami", () => {
     const masked = maskEnv({});
     expect(masked.MAX_PUBLISHED_PER_DAY).toBe("3");
@@ -267,6 +290,11 @@ describe("runCli", () => {
       R2_ACCESS_KEY_ID: undefined,
       R2_SECRET_ACCESS_KEY: undefined,
       R2_PUBLIC_BASE_URL: "https://media.kombain.pl",
+      IMAGE_PROVIDER: "gemini" as const,
+      IMAGE_MODEL: "gemini-3.1-flash-lite-image",
+      FAL_API_KEY: undefined,
+      FAL_IMAGE_MODEL: "fal-ai/flux/schnell",
+      IMAGE_TIMEOUT_MS: 45_000,
     };
 
     const dry = buildRunOptions(

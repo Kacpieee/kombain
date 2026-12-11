@@ -42,6 +42,11 @@ const CONFIG: AppConfig = {
   R2_ACCESS_KEY_ID: undefined,
   R2_SECRET_ACCESS_KEY: undefined,
   R2_PUBLIC_BASE_URL: "https://media.kombain.pl",
+  IMAGE_PROVIDER: "gemini",
+  IMAGE_MODEL: "gemini-3.1-flash-lite-image",
+  FAL_API_KEY: undefined,
+  FAL_IMAGE_MODEL: "fal-ai/flux/schnell",
+  IMAGE_TIMEOUT_MS: 45_000,
 };
 
 
@@ -236,7 +241,7 @@ const SOURCES: SourceForIngestion[] = [
 const candidate = (id: string, url: string) => ({ sourceId: id, originalTitle: `T ${url}`, sourceUrl: url });
 
 function published(): ArticleOutcome {
-  return { status: "published", articleId: "a", slug: "s", via: "direct", imageVia: "r2" };
+  return { status: "published", articleId: "a", slug: "s", via: "direct", imageVia: "ai" };
 }
 function draft(): ArticleOutcome {
   return { status: "draft", articleId: "d", slug: "s", via: "scrapingant" };
@@ -660,7 +665,7 @@ describe("runOnce", () => {
           articleId: "a",
           slug: "s",
           via: "direct",
-          imageVia: "r2",
+          imageVia: "ai",
           verify,
         })
       ),
@@ -731,7 +736,7 @@ describe("runOnce", () => {
           articleId: "a1",
           slug: "s1",
           via: "direct",
-          imageVia: "r2",
+          imageVia: "ai",
           repairAttempts: 1,
           repaired: true,
         };
@@ -1168,7 +1173,7 @@ describe("runOnce — lazy cache historii 30d", () => {
   it("invaliduje cache po publikacji (kolejny artykuł widzi świeży tekst)", async () => {
     const fetchHistory = vi.fn(async () => [{ title: "Historia", tech_summary: null }]);
     const outcomes: ArticleOutcome[] = [
-      { status: "published", articleId: "a", slug: "s", via: "direct", imageVia: "r2" },
+      { status: "published", articleId: "a", slug: "s", via: "direct", imageVia: "ai" },
       { status: "draft", articleId: "d", slug: "s", via: "direct" },
     ];
     let index = 0;
@@ -2169,7 +2174,7 @@ describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
         articleId: "a",
         slug: "s",
         via: "direct",
-        imageVia: "r2",
+        imageVia: "ai",
         extraFallbacks: 2,
       })
     );

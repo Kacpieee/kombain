@@ -11,6 +11,7 @@ import type { RawArticleCandidate } from "./services/ingestion.js";
 import { classifyArticle, resolveDecisionModel, synthesizeArticle } from "./services/llm.js";
 import type { EditorDeps, GatekeeperDeps } from "./services/llm.js";
 import { processArticleImage } from "./services/media.js";
+import type { ImageGenerationConfig, ProcessedImage } from "./services/media.js";
 import { researchTopic } from "./services/research.js";
 import type { ResearchDeps } from "./services/research.js";
 import { reviewArticle } from "./services/review.js";
@@ -55,7 +56,7 @@ export type ArticleOutcome =
       articleId: string;
       slug: string;
       via: string | null;
-      imageVia: "r2" | "default";
+      imageVia: ProcessedImage["via"];
       verify?: VerifyStats;
       repairAttempts?: number;
       repaired?: boolean;
@@ -68,7 +69,7 @@ export type ArticleOutcome =
       articleId: string;
       slug: string;
       via: string | null;
-      imageVia?: "r2" | "default";
+      imageVia?: ProcessedImage["via"];
       verify?: VerifyStats;
       repairAttempts?: number;
       repaired?: boolean;
@@ -385,9 +386,11 @@ export async function processArticle(
 
   const image = await media({
     slug: reviewed.article.slug,
-    ogImage: scraped.article.ogImage,
+    sourceUrl: candidate.sourceUrl,
+    title: reviewed.article.title,
     category,
-    ...(config ? { r2: r2OptionsFrom(config) } : {}),
+    techSummary: reviewed.article.tech_summary,
+    ...(config ? { image: imageOptionsFrom(config), r2: r2OptionsFrom(config) } : {}),
   });
 
   const saved = await save(pool, {
@@ -710,6 +713,17 @@ function reviewDepsFrom(config: AppConfig, decisionModel: string): ReviewDeps {
     deepSeekBaseUrl: config.DEEPSEEK_BASE_URL,
     scrapingAntKey: config.SCRAPINGANT_API_KEY,
     timeoutMs: config.LLM_TIMEOUT_MS,
+  };
+}
+
+function imageOptionsFrom(config: AppConfig): ImageGenerationConfig {
+  return {
+    provider: config.IMAGE_PROVIDER,
+    geminiModel: config.IMAGE_MODEL,
+    geminiApiKey: config.GEMINI_API_KEY,
+    falModel: config.FAL_IMAGE_MODEL,
+    falApiKey: config.FAL_API_KEY,
+    timeoutMs: config.IMAGE_TIMEOUT_MS,
   };
 }
 

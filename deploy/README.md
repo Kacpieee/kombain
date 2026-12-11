@@ -269,6 +269,11 @@ RUN_TIMEOUT_MS=1500000
 TELEGRAM_BOT_TOKEN=<token>
 TELEGRAM_CHAT_ID=<chat_id>
 HEALTHCHECKS_PING_URL=<url>
+# Okładki: wyłącznie generowane przez AI (IMAGE_PROVIDER=gemini|fal|off).
+IMAGE_PROVIDER=gemini
+IMAGE_MODEL=gemini-3.1-flash-lite-image
+IMAGE_TIMEOUT_MS=45000
+# fal.ai po zasileniu konta: IMAGE_PROVIDER=fal + FAL_API_KEY=<klucz> (FAL_IMAGE_MODEL=fal-ai/flux/schnell)
 R2_ENDPOINT=https://<account>.r2.cloudflarestorage.com
 R2_BUCKET=articles
 R2_ACCESS_KEY_ID=<klucz>
@@ -280,7 +285,7 @@ chmod 600 deploy/worker.env
 
 ### 11.3 Pierwszy run (limit 1, ręcznie)
 
-Przed pierwszym runem wgraj defaulty kategorii (§15.2) — inaczej publikacje bez `og:image` dostaną URL defaultu, którego jeszcze nie ma na R2.
+Przed pierwszym runem wgraj defaulty kategorii (§15.2) — inaczej fallback przy błędzie generowania grafiki AI (`IMAGE_PROVIDER`, timeout, safety filter) wskaże URL defaultu, którego jeszcze nie ma na R2.
 
 ```bash
 cd ~/kombain
@@ -412,7 +417,7 @@ curl -s https://kombain.pl/ | grep -o '<title>[^<]*' | head -1
    `R2_ENDPOINT`, `R2_BUCKET=articles`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
    `R2_PUBLIC_BASE_URL=https://media.kombain.pl`.
 
-Worker wgrywa artykuły jako `articles/{slug}.webp` z `Cache-Control: public, max-age=31536000, immutable`.
+Worker wgrywa wygenerowane ilustracje AI jako `articles/{slug}-{hash8}.webp` z `Cache-Control: public, max-age=31536000, immutable` (zero re-hostingu cudzych `og:image`).
 
 ### 15.2 Defaulty 6 kategorii
 
@@ -431,7 +436,7 @@ set -a; . deploy/worker.env; set +a
 bun apps/worker/src/scripts/upload-defaults.ts
 ```
 
-Zrób to **przed pierwszym runem workera** — publikacja bez `og:image` dostaje URL defaultu, a bez wgranych plików będzie 404.
+Zrób to **przed pierwszym runem workera** — w razie błędu generowania grafiki AI artykuł dostaje URL defaultu kategorii, a bez wgranych plików będzie 404.
 
 Oczekiwane: 6 linii `OK <kategoria>: https://media.kombain.pl/defaults/<slug>.webp`.
 

@@ -42,7 +42,7 @@ Remote: `git@github.com:Kacpieee/kombain.git` (SSH). Po każdym tasku: zamknięt
 | Scrape listy | `ScrapingAnt API` + `cheerio` |
 | Scrape artykułu | `fetch` UA Chrome 10s → fallback ScrapingAnt przy `403/429/CF-Just a moment` → `linkedom + @mozilla/readability` → `sanitize-html` |
 | LLM | **DeepSeek Chat API** `deepseek-flash` (DeepSeek-V4.1-Flash — decyzyjny: triage, gate, dystylacja researchu, sędzia R3; rollback `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite`) + `@google/genai` **`gemini-4-hydrogen`** (Redaktor, R1/R2/Repair, rollback search/verify grounding); **DeepSeek Search/Fetch** (`api.deepseek.com/v1/tools/*`), fallback SERP (ScrapingAnt + DuckDuckGo HTML), walidacja `zod`, timeouty `AbortController` |
-| Media | `sharp` 1200x675 `webp q80` → S3 SDK na R2 `articles/{slug}.webp` + `defaults/{slug}.webp` |
+| Media | 100% generowane AI (`IMAGE_PROVIDER=gemini` domyślnie `gemini-3.1-flash-lite-image`, opcjonalnie `fal` REST `fal-ai/flux/schnell`, lub `off`; zero re-hostingu cudzych `og:image`) → `sharp` 1200x675 `webp q80` → S3 SDK na R2 `articles/{slug}-{hash8}.webp` + fallback `defaults/{slug}.webp` |
 | Web | Astro 4 + `@astrojs/cloudflare`, `output: "server"` |
 | Lint/test | `tsc --noEmit`, `vitest`, `scripts/db-test.sh` (PG 16 Docker), `scripts/verify.sh` |
 
@@ -51,7 +51,7 @@ Remote: `git@github.com:Kacpieee/kombain.git` (SSH). Po każdym tasku: zamknięt
 1. **Limity:** `MAX_PUBLISHED_PER_RUN=2`, max 15 URL/źródło, `p-limit(5)` na fan-out.
 2. **URL:** względne → bezwzględne, strip `utm_*/fbclid/&amp;`, dedup w pamięci + `SELECT 1 FROM articles WHERE source_url=$1` przed scrapem.
 3. **Scrape:** standardowy `fetch` najpierw, ScrapingAnt tylko jako fallback. Licznik `scrape_fallback_used` na run.
-4. **Ekstrakcja:** `og:image` na bok, czysty tekst ≥800 znaków, inaczej `rejected` z `rejection_reason='Tekst zbyt krótki'`. Bez regex-stripów menu/stopek.
+4. **Ekstrakcja:** czysty tekst ≥800 znaków, inaczej `rejected` z `rejection_reason='Tekst zbyt krótki'`. Bez regex-stripów menu/stopek. Cudze `og:image` ze stron źródłowych nigdy nie są pobierane ani hostowane na R2 (okładki wyłącznie AI lub własny `defaults/{slug}.webp`).
 5. **Bramkarz (`deepseek-flash` / rollback `gemini-3.1-flash-lite`, historia 30d z limitem i lazy cache):** schema `{is_duplicate,is_relevant,reason,category: enum 6}`. `is_duplicate||!is_relevant` → `rejected` z `reason`. Kategoria spoza enuma → blokada persist.
 6. **Redaktor (`gemini-4-hydrogen`, 1 szablon × 6 person CATEGORY_PERSONAS):** `content_html` tylko `p/h2/h3/strong/em/ul/ol/li`, `title≤60`, `slug` bez PL, `tldr` 3-5, `tags≤4` lowercase, `tech_summary{podmiot,technologia,cel_wdrozenia}`. Link `Źródło:` doklejany z `source_url` w kodzie, nigdy z LLM. Redaktor zwraca też `external_refs[]` do review.
 7. **Review 3-stopniowe (`gemini-4-hydrogen` dla R1/R2/Repair + DeepSeek dla sędziego R3, blokujące do `draft`, nie do `rejected`):**
@@ -76,8 +76,8 @@ Remote: `git@github.com:Kacpieee/kombain.git` (SSH). Po każdym tasku: zamknięt
 
 ## 4. Sekrety (twarde)
 
-Nigdy w repo ani w diffie: `.env`, `.env.*` (poza `.env.example`), `deploy/worker.env`, `deploy/*.local.yml`, `docs/vps-inventory.md`, `GEMINI_API_KEY`, `SCRAPINGANT_API_KEY`, `DEEPSEEK_API_KEY`, `DIRECTUS_PUBLIC_READ_TOKEN`, `TELEGRAM_BOT_TOKEN`, `R2_SECRET_ACCESS_KEY`, JWT, `*.pem`, `*.key`, `*.sqlite`.
-`GEMINI/SCRAPINGANT/DEEPSEEK/R2/TELEGRAM` tylko VPS/Docker env. `DATABASE_URL` (reader) vs `DIRECT_DATABASE_URL` (writer TCP). Strona/Functions używa wyłącznie Directus REST read-only po stronie serwera.
+Nigdy w repo ani w diffie: `.env`, `.env.*` (poza `.env.example`), `deploy/worker.env`, `deploy/*.local.yml`, `docs/vps-inventory.md`, `GEMINI_API_KEY`, `SCRAPINGANT_API_KEY`, `DEEPSEEK_API_KEY`, `FAL_API_KEY`, `DIRECTUS_PUBLIC_READ_TOKEN`, `TELEGRAM_BOT_TOKEN`, `R2_SECRET_ACCESS_KEY`, JWT, `*.pem`, `*.key`, `*.sqlite`.
+`GEMINI/SCRAPINGANT/DEEPSEEK/FAL/R2/TELEGRAM` tylko VPS/Docker env. `DATABASE_URL` (reader) vs `DIRECT_DATABASE_URL` (writer TCP). Strona/Functions używa wyłącznie Directus REST read-only po stronie serwera.
 
 ## 5. Git, commity, kolejka i długi techniczne
 

@@ -82,3 +82,12 @@
 - **Dlaczego to ryzyko (wpływ):** Ryzyko chwilowej niedostępności stron `/artykul/[slug]` na produkcji przy odwrotnej kolejności wdrożenia (Cloudflare Pages przed migracją VPS/Directus).
 - **Proponowana naprawa:** Zachować kolejność wdrożenia OPS: (1) migracja SQL na VPS (`deploy/sql/migrate-f4-scaling.sql`), (2) dodanie `external_refs` do uprawnień `Public API` + clear cache w Directusie, (3) dopiero deploy `apps/web` na Cloudflare Pages; po zakończeniu OPS usunąć ten wpis.
 - **Jak zweryfikować po naprawie:** Po wdrożeniu OPS wywołać `curl -I https://kombain.pl/artykul/<istniejący-slug>` (oczekiwane `200 OK` + `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`) oraz zweryfikować brak błędów `Directus 403` w logach Cloudflare Functions.
+
+### DR-7. Cichy `catch {}` w `processArticleImage` nie loguje przyczyny fallbacku grafiki AI
+- **Priorytet:** Niski | **Obszar:** Media-R2 / Worker
+- **Wykryto:** 2026-12-11 (Etap B — Reviewer Runda 2/3)
+- **Lokalizacja:** `apps/worker/src/services/media.ts:403-405`
+- **Opis problemu:** `processArticleImage` przechwytuje wszystkie błędy generowania obrazu AI (`gemini`/`fal`), konwersji `sharp` oraz uploadu na R2 w cichym `catch {}` i zwraca `{ url: fallbackUrl, via: "default" }` bez zapisania przyczyny błędu.
+- **Dlaczego to ryzyko (wpływ):** Na VPS w `run_summary` widać wzrost `image_fallback_used`, ale brak w logu JSONL informacji, czy zawiódł model (`400`/`404`), limit `429`, safety filter, brak `FAL_API_KEY`, czy upload R2 — wydłuża diagnostykę.
+- **Proponowana naprawa:** Dodać opcjonalne, zredagowane z sekretów pole `fallbackReason?: string` w `ProcessedImage` (lub callback logujący) i wypisywać je w evencie JSONL orchestratora przy `imageVia === "default"`.
+- **Jak zweryfikować po naprawie:** Dodać test w `apps/worker/src/services/media.test.ts` i `apps/worker/src/orchestrator.test.ts` potwierdzający zwrócenie czytelnego, zredagowanego `fallbackReason` bez wycieku kluczy API.

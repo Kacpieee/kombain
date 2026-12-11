@@ -145,4 +145,50 @@ describe("loadConfig", () => {
   it("DEEPSEEK_API_KEY jest opcjonalny (błąd dopiero przy wywołaniu API)", () => {
     expect(loadConfig(BASE as NodeJS.ProcessEnv).DEEPSEEK_API_KEY).toBeUndefined();
   });
+
+  it("ustawia domyślne parametry generowania okładek (Etap B)", () => {
+    const config = loadConfig(BASE as NodeJS.ProcessEnv);
+
+    expect(config.IMAGE_PROVIDER).toBe("gemini");
+    expect(config.IMAGE_MODEL).toBe("gemini-3.1-flash-lite-image");
+    expect(config.FAL_IMAGE_MODEL).toBe("fal-ai/flux/schnell");
+    expect(config.IMAGE_TIMEOUT_MS).toBe(45_000);
+    expect(config.FAL_API_KEY).toBeUndefined();
+  });
+
+  it("puste lub whitespace wartości obrazów wracają do domyślnych", () => {
+    const config = loadConfig({
+      ...BASE,
+      IMAGE_PROVIDER: "",
+      IMAGE_MODEL: "   ",
+      FAL_IMAGE_MODEL: "  ",
+      IMAGE_TIMEOUT_MS: "",
+    } as NodeJS.ProcessEnv);
+
+    expect(config.IMAGE_PROVIDER).toBe("gemini");
+    expect(config.IMAGE_MODEL).toBe("gemini-3.1-flash-lite-image");
+    expect(config.FAL_IMAGE_MODEL).toBe("fal-ai/flux/schnell");
+    expect(config.IMAGE_TIMEOUT_MS).toBe(45_000);
+  });
+
+  it("IMAGE_PROVIDER przyjmuje tylko gemini, fal albo off", () => {
+    for (const provider of ["gemini", "fal", "off"] as const) {
+      expect(loadConfig({ ...BASE, IMAGE_PROVIDER: provider } as NodeJS.ProcessEnv).IMAGE_PROVIDER).toBe(provider);
+    }
+    expect(() => loadConfig({ ...BASE, IMAGE_PROVIDER: "openai" } as NodeJS.ProcessEnv)).toThrow();
+  });
+
+  it("IMAGE_MODEL i FAL_IMAGE_MODEL są trimowane, IMAGE_TIMEOUT_MS waliduje granice", () => {
+    expect(
+      loadConfig({ ...BASE, IMAGE_MODEL: "  gemini-custom-image  " } as NodeJS.ProcessEnv).IMAGE_MODEL
+    ).toBe("gemini-custom-image");
+    expect(
+      loadConfig({ ...BASE, FAL_IMAGE_MODEL: " fal-ai/flux/dev " } as NodeJS.ProcessEnv).FAL_IMAGE_MODEL
+    ).toBe("fal-ai/flux/dev");
+
+    expect(loadConfig({ ...BASE, IMAGE_TIMEOUT_MS: "10000" } as NodeJS.ProcessEnv).IMAGE_TIMEOUT_MS).toBe(10_000);
+    expect(loadConfig({ ...BASE, IMAGE_TIMEOUT_MS: "120000" } as NodeJS.ProcessEnv).IMAGE_TIMEOUT_MS).toBe(120_000);
+    expect(() => loadConfig({ ...BASE, IMAGE_TIMEOUT_MS: "9999" } as NodeJS.ProcessEnv)).toThrow();
+    expect(() => loadConfig({ ...BASE, IMAGE_TIMEOUT_MS: "120001" } as NodeJS.ProcessEnv)).toThrow();
+  });
 });

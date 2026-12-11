@@ -14,6 +14,12 @@ import type { Category, EditorOut } from "./prompts.js";
 import { loadConfig } from "./config.js";
 import { runOnce } from "./orchestrator.js";
 import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
+import {
+  DEFAULT_FAL_IMAGE_MODEL,
+  DEFAULT_GEMINI_IMAGE_MODEL,
+  DEFAULT_IMAGE_PROVIDER,
+  DEFAULT_IMAGE_TIMEOUT_MS,
+} from "./services/media.js";
 import { notify, notifyDepsFromConfig, pingHealthcheck } from "./services/notify.js";
 
 type PreviewKind = "gate" | "editor" | "r1" | "r2" | "r3" | "triage";
@@ -180,6 +186,11 @@ export function maskEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     HEALTHCHECKS_PING_URL: secret("HEALTHCHECKS_PING_URL"),
     R2_ENDPOINT: secret("R2_ENDPOINT"),
     R2_BUCKET: env.R2_BUCKET ?? "articles",
+    IMAGE_PROVIDER: env.IMAGE_PROVIDER?.trim() || DEFAULT_IMAGE_PROVIDER,
+    IMAGE_MODEL: env.IMAGE_MODEL?.trim() || DEFAULT_GEMINI_IMAGE_MODEL,
+    FAL_API_KEY: secret("FAL_API_KEY"),
+    FAL_IMAGE_MODEL: env.FAL_IMAGE_MODEL?.trim() || DEFAULT_FAL_IMAGE_MODEL,
+    IMAGE_TIMEOUT_MS: env.IMAGE_TIMEOUT_MS || String(DEFAULT_IMAGE_TIMEOUT_MS),
     MAX_PUBLISHED_PER_RUN: env.MAX_PUBLISHED_PER_RUN ?? "2",
     MAX_LINKS_PER_SOURCE: env.MAX_LINKS_PER_SOURCE ?? "15",
     FETCH_CONCURRENCY: env.FETCH_CONCURRENCY ?? "5",

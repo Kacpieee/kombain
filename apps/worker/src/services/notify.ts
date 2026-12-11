@@ -34,6 +34,7 @@ export interface NotifyConfig {
   GEMINI_API_KEY?: string;
   SCRAPINGANT_API_KEY?: string;
   DEEPSEEK_API_KEY?: string;
+  FAL_API_KEY?: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
 }
@@ -47,6 +48,7 @@ export function notifyDepsFromConfig(config: NotifyConfig): NotifyDeps {
       config.GEMINI_API_KEY,
       config.SCRAPINGANT_API_KEY,
       config.DEEPSEEK_API_KEY,
+      config.FAL_API_KEY,
       config.TELEGRAM_BOT_TOKEN,
       config.R2_ACCESS_KEY_ID,
       config.R2_SECRET_ACCESS_KEY,
@@ -153,6 +155,7 @@ function envSecrets(): string[] {
     process.env.GEMINI_API_KEY,
     process.env.SCRAPINGANT_API_KEY,
     process.env.DEEPSEEK_API_KEY,
+    process.env.FAL_API_KEY,
     process.env.TELEGRAM_BOT_TOKEN,
     process.env.R2_ACCESS_KEY_ID,
     process.env.R2_SECRET_ACCESS_KEY,

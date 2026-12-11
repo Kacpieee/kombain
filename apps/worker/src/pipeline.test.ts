@@ -67,7 +67,7 @@ function base(overrides: PipelineOverrides = {}): PipelineOverrides {
       external: [],
       article: ARTICLE,
     })),
-    media: vi.fn(async () => ({ url: "https://media.kombain.pl/articles/drony-rtk.webp", via: "r2" as const })),
+    media: vi.fn(async () => ({ url: "https://media.kombain.pl/articles/drony-rtk.webp", via: "ai" as const })),
     save: vi.fn(async () => ({ status: "published" as const, articleId: "art-1", slug: "drony-rtk" })),
     reject: vi.fn(async () => ({ status: "rejected" as const, articleId: "rej-1", dropped: false })),
     ...overrides,
@@ -185,10 +185,17 @@ describe("processArticle — ścieżki", () => {
     const deps = base();
     const result = await processArticle(POOL, CANDIDATE, deps);
 
-    expect(result).toMatchObject({ status: "published", articleId: "art-1", via: "direct" });
+    expect(result).toMatchObject({ status: "published", articleId: "art-1", via: "direct", imageVia: "ai" });
     expect(deps.media).toHaveBeenCalledWith(
-      expect.objectContaining({ slug: "drony-rtk", ogImage: "https://cdn.example.com/a.jpg" })
+      expect.objectContaining({
+        slug: "drony-rtk",
+        sourceUrl: CANDIDATE.sourceUrl,
+        title: "Drony RTK",
+        category: "Inteligentne Maszyny i Drony",
+        techSummary: ARTICLE.tech_summary,
+      })
     );
+    expect(vi.mocked(deps.media!).mock.calls[0]?.[0]).not.toHaveProperty("ogImage");
     expect(deps.save).toHaveBeenCalledWith(
       POOL,
       expect.objectContaining({
@@ -557,6 +564,11 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
     R2_ACCESS_KEY_ID: "r2-key",
     R2_SECRET_ACCESS_KEY: "r2-secret",
     R2_PUBLIC_BASE_URL: "https://media.kombain.pl",
+    IMAGE_PROVIDER: "gemini",
+    IMAGE_MODEL: "gemini-3.1-flash-lite-image",
+    FAL_API_KEY: undefined,
+    FAL_IMAGE_MODEL: "fal-ai/flux/schnell",
+    IMAGE_TIMEOUT_MS: 45_000,
   };
 
   const longText = `${"Akapit o dronach RTK. ".repeat(400)}`;
@@ -651,13 +663,21 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
     );
   });
 
-  it("przekazuje limit historii, verifyMaxAtoms, repair i konfigurację R2 z AppConfig", async () => {
+  it("przekazuje limit historii, verifyMaxAtoms, repair oraz konfigurację obrazu i R2 z AppConfig", async () => {
     const { deps } = depsFor(CONFIG);
     await processArticle(POOL, CANDIDATE, deps);
 
     expect(deps.history).toHaveBeenCalledWith(POOL, CONFIG.HISTORY_30D_LIMIT);
     expect(deps.media).toHaveBeenCalledWith(
       expect.objectContaining({
+        image: {
+          provider: CONFIG.IMAGE_PROVIDER,
+          geminiModel: CONFIG.IMAGE_MODEL,
+          geminiApiKey: CONFIG.GEMINI_API_KEY,
+          falModel: CONFIG.FAL_IMAGE_MODEL,
+          falApiKey: CONFIG.FAL_API_KEY,
+          timeoutMs: CONFIG.IMAGE_TIMEOUT_MS,
+        },
         r2: {
           endpoint: CONFIG.R2_ENDPOINT,
           bucket: CONFIG.R2_BUCKET,
@@ -763,7 +783,77 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
     expect(vi.mocked(deps.classify!).mock.calls[0]).toHaveLength(1);
     expect(vi.mocked(deps.synthesize!).mock.calls[0]).toHaveLength(1);
     expect(vi.mocked(deps.research!).mock.calls[0]).toHaveLength(1);
-    expect(vi.mocked(deps.media!).mock.calls[0]?.[0]).not.toHaveProperty("r2");
+    const mediaArg = vi.mocked(deps.media!).mock.calls[0]?.[0] as unknown as Record<string, unknown>;
+    expect(mediaArg).not.toHaveProperty("r2");
+    expect(mediaArg).not.toHaveProperty("image");
+    expect(mediaArg).not.toHaveProperty("ogImage");
+  });
+});
+
+describe("processArticle — okładka AI tylko przy publikacji", () => {
+  it("review=draft → media nie jest wołane, zapis bez obrazu", async () => {
+    const deps = base({
+      save: vi.fn(async () => ({ status: "draft" as const, articleId: "draft-1", slug: "drony-rtk" })),
+      review: vi.fn(async () => ({
+        status: "draft" as const,
+        needsHumanCheck: true,
+        stage: "R3" as const,
+        issues: ["uncertain: fakt"],
+        cleanedHtml: ARTICLE.content_html,
+        removedInferences: [],
+        external: [],
+        article: ARTICLE,
+      })),
+    });
+
+    const result = await processArticle(POOL, CANDIDATE, deps);
+
+    expect(result).toMatchObject({ status: "draft" });
+    expect(deps.media).not.toHaveBeenCalled();
+    expect(deps.save).toHaveBeenCalledWith(POOL, expect.objectContaining({ status: "draft", imageUrl: null }));
+  });
+
+  it("rejected (scrape < 800 i Bramkarz) → media nie jest wołane", async () => {
+    const short = base({
+      scrape: vi.fn(async (): Promise<ScrapeOutcome> => ({
+        status: "rejected",
+        sourceUrl: CANDIDATE.sourceUrl,
+        title: "Krótki",
+        reason: "Tekst zbyt krótki (<800 znaków)",
+        charCount: 100,
+        text: "krótki",
+        fetchedVia: "direct",
+      })),
+    });
+    await processArticle(POOL, CANDIDATE, short);
+
+    const irrelevant = base({
+      classify: vi.fn(
+        async (): Promise<GatekeeperOutcome> => ({
+          status: "rejected",
+          reason: "Ceny płodów rolnych",
+          decision: { is_duplicate: false, is_relevant: false, reason: "Ceny płodów rolnych", category: "Agroenergetyka" },
+        })
+      ),
+    });
+    await processArticle(POOL, CANDIDATE, irrelevant);
+
+    expect(short.media).not.toHaveBeenCalled();
+    expect(irrelevant.media).not.toHaveBeenCalled();
+  });
+
+  it("published: media dostaje sourceUrl kandydata i techSummary redaktora (bez og:image)", async () => {
+    const deps = base();
+    await processArticle(POOL, CANDIDATE, deps);
+
+    const mediaArg = vi.mocked(deps.media!).mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(mediaArg.sourceUrl).toBe(CANDIDATE.sourceUrl);
+    expect(mediaArg.techSummary).toEqual(ARTICLE.tech_summary);
+    expect(mediaArg).not.toHaveProperty("ogImage");
+    expect(deps.save).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({ status: "published", imageUrl: "https://media.kombain.pl/articles/drony-rtk.webp" })
+    );
   });
 });
 
@@ -1224,6 +1314,11 @@ describe("processArticle — synteza wieloźródłowa", () => {
       R2_ACCESS_KEY_ID: undefined,
       R2_SECRET_ACCESS_KEY: undefined,
       R2_PUBLIC_BASE_URL: "https://media.kombain.pl",
+      IMAGE_PROVIDER: "gemini",
+      IMAGE_MODEL: "gemini-3.1-flash-lite-image",
+      FAL_API_KEY: undefined,
+      FAL_IMAGE_MODEL: "fal-ai/flux/schnell",
+      IMAGE_TIMEOUT_MS: 45_000,
     };
     const seenEditor: string[] = [];
     const deps = base({

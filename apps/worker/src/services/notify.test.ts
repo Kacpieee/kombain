@@ -229,4 +229,63 @@ describe("notifyDepsFromConfig", () => {
     const deps = notifyDepsFromConfig({ GEMINI_API_KEY: "", DEEPSEEK_API_KEY: undefined });
     expect(deps.secrets).toEqual([]);
   });
+
+  it("redaguje FAL_API_KEY z AppConfig (Etap B)", async () => {
+    resetNotifyRateLimit();
+    const sent: string[] = [];
+    const deps = notifyDepsFromConfig({
+      TELEGRAM_BOT_TOKEN: "bot-token",
+      TELEGRAM_CHAT_ID: "chat-1",
+      FAL_API_KEY: "fal-secret-key",
+    });
+
+    expect(deps.secrets).toContain("fal-secret-key");
+
+    const ok = await notify("błąd generowania: fal-secret-key", {
+      ...deps,
+      now: () => 1_000_000,
+      send: async (text) => {
+        sent.push(text);
+      },
+    });
+
+    expect(ok).toBe(true);
+    expect(sent.join(" ")).not.toContain("fal-secret-key");
+    expect(sent.join(" ")).toContain("[redacted]");
+  });
+
+  it("redaguje FAL_API_KEY także przez domyślne envSecrets()", async () => {
+    resetNotifyRateLimit();
+    const saved = {
+      token: process.env.TELEGRAM_BOT_TOKEN,
+      chat: process.env.TELEGRAM_CHAT_ID,
+      fal: process.env.FAL_API_KEY,
+    };
+    process.env.TELEGRAM_BOT_TOKEN = "bot-token";
+    process.env.TELEGRAM_CHAT_ID = "chat-1";
+    process.env.FAL_API_KEY = "fal-env-secret";
+
+    try {
+      const sent: string[] = [];
+      const ok = await notify("błąd: fal-env-secret", {
+        now: () => 2_000_000,
+        send: async (text) => {
+          sent.push(text);
+        },
+      });
+
+      expect(ok).toBe(true);
+      expect(sent.join(" ")).not.toContain("fal-env-secret");
+      expect(sent.join(" ")).toContain("[redacted]");
+    } finally {
+      restore("TELEGRAM_BOT_TOKEN", saved.token);
+      restore("TELEGRAM_CHAT_ID", saved.chat);
+      restore("FAL_API_KEY", saved.fal);
+    }
+  });
 });
+
+function restore(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}

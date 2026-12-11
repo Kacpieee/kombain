@@ -1,5 +1,11 @@
 import { z } from "zod";
 import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
+import {
+  DEFAULT_FAL_IMAGE_MODEL,
+  DEFAULT_GEMINI_IMAGE_MODEL,
+  DEFAULT_IMAGE_PROVIDER,
+  DEFAULT_IMAGE_TIMEOUT_MS,
+} from "./services/media.js";
 
 const envSchema = z.object({
   DIRECT_DATABASE_URL: z.string().min(1),
@@ -66,6 +72,24 @@ const envSchema = z.object({
   TELEGRAM_BOT_TOKEN: z.string().optional(),
   TELEGRAM_CHAT_ID: z.string().optional(),
   HEALTHCHECKS_PING_URL: z.string().optional(),
+  // Okładki: wyłącznie generowane przez AI (gemini/fal) albo grafika domyślna kategorii (off).
+  IMAGE_PROVIDER: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z.enum(["gemini", "fal", "off"]).default(DEFAULT_IMAGE_PROVIDER)
+  ),
+  IMAGE_MODEL: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z.string().trim().min(1).default(DEFAULT_GEMINI_IMAGE_MODEL)
+  ),
+  FAL_API_KEY: z.string().optional(),
+  FAL_IMAGE_MODEL: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z.string().trim().min(1).default(DEFAULT_FAL_IMAGE_MODEL)
+  ),
+  IMAGE_TIMEOUT_MS: z.preprocess(
+    (value) => (value === "" ? undefined : value),
+    z.coerce.number().int().min(10_000).max(120_000).default(DEFAULT_IMAGE_TIMEOUT_MS)
+  ),
   R2_ENDPOINT: z.string().optional(),
   R2_BUCKET: z.string().default("articles"),
   R2_ACCESS_KEY_ID: z.string().optional(),
