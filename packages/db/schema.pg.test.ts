@@ -436,31 +436,47 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     expect(rows[0]!.count).toBe("1");
   });
 
-  it("seed-sources.sql: 3 źródła RSS i re-run bez dubli", async () => {
+  it("seed-sources.sql: 31 źródeł RSS (30 aktywnych + 1 wyciszone) i re-run bez dubli", async () => {
     const seed = readFileSync(new URL("../../deploy/sql/seed-sources.sql", import.meta.url), "utf8");
 
     await db.query(seed);
     await db.query(seed);
 
-    const { rows } = await db.query<{ name: string; type: string; is_active: boolean }>(
-      "SELECT name, type, is_active FROM sources ORDER BY name"
-    );
-    expect(rows.map((r) => r.name)).toEqual(["AgFunderNews", "Future Farming", "PrecisionAg"]);
-    expect(rows.every((r) => r.type === "rss" && r.is_active)).toBe(true);
+    const { rows } = await db.query<{
+      name: string;
+      type: string;
+      priority: number;
+      language: string;
+      fetch_interval_minutes: number;
+      is_active: boolean;
+    }>("SELECT name, type, priority, language, fetch_interval_minutes, is_active FROM sources ORDER BY name");
+
+    expect(rows).toHaveLength(31);
+    expect(rows.every((r) => r.type === "rss")).toBe(true);
+    expect(rows.every((r) => r.priority >= 1 && r.priority <= 10)).toBe(true);
+    expect(rows.every((r) => r.language.length >= 2 && r.fetch_interval_minutes >= 15)).toBe(true);
+
+    const active = rows.filter((r) => r.is_active);
+    const inactive = rows.filter((r) => !r.is_active);
+    expect(active).toHaveLength(30);
+    expect(inactive.map((r) => r.name)).toEqual(["AgFunderNews"]);
+    expect(rows.some((r) => r.name === "Future Farming" && r.priority === 9)).toBe(true);
+    expect(rows.some((r) => r.name === "Global AgTech Initiative" && r.priority === 9)).toBe(true);
+    expect(rows.some((r) => r.name === "Agricolus" && r.language === "it")).toBe(true);
   });
 
   it("seed nie nadpisuje ręcznie wyłączonego źródła", async () => {
     const seed = readFileSync(new URL("../../deploy/sql/seed-sources.sql", import.meta.url), "utf8");
 
     await db.query(seed);
-    await db.query("UPDATE sources SET is_active = false WHERE name = 'PrecisionAg'");
+    await db.query("UPDATE sources SET is_active = false WHERE name = 'Future Farming'");
     await db.query(seed);
 
     const { rows } = await db.query<{ is_active: boolean; total: string }>(
-      "SELECT is_active, (SELECT COUNT(*)::text FROM sources) AS total FROM sources WHERE name = 'PrecisionAg'"
+      "SELECT is_active, (SELECT COUNT(*)::text FROM sources) AS total FROM sources WHERE name = 'Future Farming'"
     );
     expect(rows[0]!.is_active).toBe(false);
-    expect(rows[0]!.total).toBe("3");
+    expect(rows[0]!.total).toBe("31");
   });
 
   it("saveArticle: published z tagami, obrazem i published_at", async () => {
