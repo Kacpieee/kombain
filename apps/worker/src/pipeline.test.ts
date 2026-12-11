@@ -527,7 +527,7 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
     GEMINI_LITE_MODEL: "gemini-3.1-flash-lite",
     GEMINI_PRO_MODEL: "gemini-4-hydrogen",
     DECISION_PROVIDER: "deepseek",
-    DECISION_MODEL: "deepseek-v4-1-flash-1017",
+    DECISION_MODEL: "deepseek-flash",
     LLM_TIMEOUT_MS: 90_000,
     MAX_INPUT_CHARS: 2_000,
     HISTORY_30D_LIMIT: 100,
@@ -628,7 +628,7 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
       expect.objectContaining({ title: "Drony RTK" }),
       expect.objectContaining({
         provider: "deepseek",
-        model: "deepseek-v4-1-flash-1017",
+        model: "deepseek-flash",
         apiKey: "gemini-key",
         deepSeekApiKey: "ds-key",
         deepSeekBaseUrl: "https://api.deepseek.com",
@@ -669,7 +669,7 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
     );
     expect(vi.mocked(deps.review!).mock.calls[0]?.[2]).toMatchObject({
       model: "gemini-4-hydrogen",
-      judgeModel: "deepseek-v4-1-flash-1017",
+      judgeModel: "deepseek-flash",
       decisionProvider: "deepseek",
       verifyProvider: "deepseek",
       verifyMaxAtoms: CONFIG.VERIFY_MAX_ATOMS,
@@ -700,9 +700,9 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
       vi.mocked(deps.research!).mock.calls[0]?.[1],
       vi.mocked(deps.review!).mock.calls[0]?.[2],
     ]) {
-      expect(call).not.toMatchObject({ model: "deepseek-v4-1-flash-1017" });
-      expect(call).not.toMatchObject({ judgeModel: "deepseek-v4-1-flash-1017" });
-      expect(call).not.toMatchObject({ decisionModel: "deepseek-v4-1-flash-1017" });
+      expect(call).not.toMatchObject({ model: "deepseek-flash" });
+      expect(call).not.toMatchObject({ judgeModel: "deepseek-flash" });
+      expect(call).not.toMatchObject({ decisionModel: "deepseek-flash" });
     }
   });
 
@@ -1197,7 +1197,7 @@ describe("processArticle — synteza wieloźródłowa", () => {
       GEMINI_LITE_MODEL: "lite",
       GEMINI_PRO_MODEL: "gemini-4-hydrogen",
       DECISION_PROVIDER: "deepseek",
-      DECISION_MODEL: "deepseek-v4-1-flash-1017",
+      DECISION_MODEL: "deepseek-flash",
       LLM_TIMEOUT_MS: 90_000,
       MAX_INPUT_CHARS: 2_000,
       HISTORY_30D_LIMIT: 100,

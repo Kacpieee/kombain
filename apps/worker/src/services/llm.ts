@@ -11,7 +11,7 @@ import { parseSynthesisJson } from "./ingestion.js";
 import { slugify } from "./ingestion.js";
 
 export const DEFAULT_DECISION_PROVIDER = "deepseek";
-export const DEFAULT_DECISION_MODEL = "deepseek-v4-1-flash-1017";
+export const DEFAULT_DECISION_MODEL = "deepseek-flash";
 export const DEFAULT_GEMINI_LITE_MODEL = "gemini-3.1-flash-lite";
 export const DEFAULT_GATEKEEPER_MODEL = DEFAULT_DECISION_MODEL;
 export const DEFAULT_EDITOR_MODEL = "gemini-4-hydrogen";

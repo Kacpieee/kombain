@@ -851,7 +851,7 @@ describe("verifyExternalAtoms — sędzia R3 (DeepSeek) vs rollout Gemini", () =
     });
 
     expect(result.status).toBe("ok");
-    expect(seen[0]).toBe("deepseek-v4-1-flash-1017");
+    expect(seen[0]).toBe("deepseek-flash");
   });
 
   it("rollback VERIFY_PROVIDER=gemini nie woła sędziego (grounding Gemini Pro)", async () => {

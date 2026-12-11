@@ -429,9 +429,9 @@ describe("createGenerator (Gemini) — timeout", () => {
 });
 
 describe("createDecisionGenerator / resolveDecisionModel", () => {
-  it("domyślnie DeepSeek deepseek-v4-1-flash-1017", () => {
+  it("domyślnie DeepSeek deepseek-flash", () => {
     expect(resolveDecisionModel()).toBe(DEFAULT_DECISION_MODEL);
-    expect(resolveDecisionModel()).toBe("deepseek-v4-1-flash-1017");
+    expect(resolveDecisionModel()).toBe("deepseek-flash");
   });
 
   it("rollback gemini → gemini-3.1-flash-lite", () => {

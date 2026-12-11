@@ -334,8 +334,8 @@ describe("triageCandidates — rollback Gemini", () => {
   it("domyślnie używa modelu decyzyjnego DeepSeek", async () => {
     const generate = vi.fn<GenerateFn>(async () => reply([]));
 
-    await triageCandidates([candidate(0)], { generate, provider: "deepseek", model: "deepseek-v4-1-flash-1017" });
+    await triageCandidates([candidate(0)], { generate, provider: "deepseek", model: "deepseek-flash" });
 
-    expect(generate.mock.calls[0]?.[0]).toMatchObject({ model: "deepseek-v4-1-flash-1017" });
+    expect(generate.mock.calls[0]?.[0]).toMatchObject({ model: "deepseek-flash" });
   });
 });

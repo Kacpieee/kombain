@@ -251,7 +251,9 @@ cat > deploy/worker.env <<'EOF'
 DIRECT_DATABASE_URL=postgresql://kombain_user:<haslo>@n8n-docker-postgres-1:5432/kombain
 GEMINI_API_KEY=<klucz>
 GEMINI_LITE_MODEL=gemini-3.1-flash-lite
-GEMINI_PRO_MODEL=gemini-3.8-flash
+GEMINI_PRO_MODEL=gemini-4-hydrogen
+DECISION_PROVIDER=deepseek
+DECISION_MODEL=deepseek-flash
 SCRAPINGANT_API_KEY=<klucz>
 DEEPSEEK_API_KEY=<klucz>
 DEEPSEEK_BASE_URL=https://api.deepseek.com

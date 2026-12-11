@@ -13,6 +13,7 @@ import {
 import type { Category, EditorOut } from "./prompts.js";
 import { loadConfig } from "./config.js";
 import { runOnce } from "./orchestrator.js";
+import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
 import { notify, notifyDepsFromConfig, pingHealthcheck } from "./services/notify.js";
 
 type PreviewKind = "gate" | "editor" | "r1" | "r2" | "r3" | "triage";
@@ -163,7 +164,7 @@ export function maskEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     GEMINI_LITE_MODEL: env.GEMINI_LITE_MODEL ?? "gemini-3.1-flash-lite",
     GEMINI_PRO_MODEL: env.GEMINI_PRO_MODEL ?? "gemini-4-hydrogen",
     DECISION_PROVIDER: env.DECISION_PROVIDER ?? "deepseek",
-    DECISION_MODEL: env.DECISION_MODEL ?? "deepseek-v4-1-flash-1017",
+    DECISION_MODEL: env.DECISION_MODEL?.trim() || DEFAULT_DECISION_MODEL,
     SCRAPINGANT_API_KEY: secret("SCRAPINGANT_API_KEY"),
     DEEPSEEK_API_KEY: secret("DEEPSEEK_API_KEY"),
     DEEPSEEK_BASE_URL: env.DEEPSEEK_BASE_URL ?? "https://api.deepseek.com",

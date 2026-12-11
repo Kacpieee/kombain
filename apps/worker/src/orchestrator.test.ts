@@ -15,7 +15,7 @@ const CONFIG: AppConfig = {
   GEMINI_LITE_MODEL: "lite",
   GEMINI_PRO_MODEL: "gemini-4-hydrogen",
   DECISION_PROVIDER: "deepseek",
-  DECISION_MODEL: "deepseek-v4-1-flash-1017",
+  DECISION_MODEL: "deepseek-flash",
   LLM_TIMEOUT_MS: 90_000,
   MAX_INPUT_CHARS: 20_000,
   HISTORY_30D_LIMIT: 100,

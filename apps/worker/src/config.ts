@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
 
 const envSchema = z.object({
   DIRECT_DATABASE_URL: z.string().min(1),
@@ -6,7 +7,10 @@ const envSchema = z.object({
   GEMINI_LITE_MODEL: z.string().default("gemini-3.1-flash-lite"),
   GEMINI_PRO_MODEL: z.string().default("gemini-4-hydrogen"),
   DECISION_PROVIDER: z.enum(["deepseek", "gemini"]).default("deepseek"),
-  DECISION_MODEL: z.string().default("deepseek-v4-1-flash-1017"),
+  DECISION_MODEL: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z.string().trim().min(1).default(DEFAULT_DECISION_MODEL)
+  ),
   LLM_TIMEOUT_MS: z.preprocess(
     (value) => (value === "" ? undefined : value),
     z.coerce.number().int().min(10_000).max(300_000).default(90_000)

@@ -15,7 +15,7 @@ describe("loadConfig", () => {
     expect(config.GEMINI_LITE_MODEL).toBe("gemini-3.1-flash-lite");
     expect(config.GEMINI_PRO_MODEL).toBe("gemini-4-hydrogen");
     expect(config.DECISION_PROVIDER).toBe("deepseek");
-    expect(config.DECISION_MODEL).toBe("deepseek-v4-1-flash-1017");
+    expect(config.DECISION_MODEL).toBe("deepseek-flash");
     expect(config.LLM_TIMEOUT_MS).toBe(90_000);
     expect(config.MAX_INPUT_CHARS).toBe(20_000);
     expect(config.HISTORY_30D_LIMIT).toBe(100);
@@ -56,6 +56,14 @@ describe("loadConfig", () => {
     expect(config.LLM_TIMEOUT_MS).toBe(90_000);
     expect(config.MAX_INPUT_CHARS).toBe(20_000);
     expect(config.HISTORY_30D_LIMIT).toBe(100);
+  });
+
+  it("puste lub whitespace DECISION_MODEL wraca do domyślnego, wartość trimowana zostaje", () => {
+    expect(loadConfig({ ...BASE, DECISION_MODEL: "" } as NodeJS.ProcessEnv).DECISION_MODEL).toBe("deepseek-flash");
+    expect(loadConfig({ ...BASE, DECISION_MODEL: "   " } as NodeJS.ProcessEnv).DECISION_MODEL).toBe("deepseek-flash");
+    expect(
+      loadConfig({ ...BASE, DECISION_MODEL: "  deepseek-v4-pro  " } as NodeJS.ProcessEnv).DECISION_MODEL
+    ).toBe("deepseek-v4-pro");
   });
 
   it("waliduje granice nowych zmiennych", () => {

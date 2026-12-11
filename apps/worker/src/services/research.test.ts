@@ -264,7 +264,7 @@ describe("researchTopic — rozdzielenie generatorów", () => {
 
     await researchTopic(INPUT, { provider: "deepseek", search, generate });
 
-    expect(seen[0]).toBe("deepseek-v4-1-flash-1017");
+    expect(seen[0]).toBe("deepseek-flash");
   });
 
   it("rollback decisionProvider=gemini przełącza dystylację na Gemini Lite", async () => {

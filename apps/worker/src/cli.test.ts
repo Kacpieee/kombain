@@ -170,7 +170,7 @@ describe("maskEnv", () => {
     const masked = maskEnv({});
     expect(masked.GEMINI_PRO_MODEL).toBe("gemini-4-hydrogen");
     expect(masked.DECISION_PROVIDER).toBe("deepseek");
-    expect(masked.DECISION_MODEL).toBe("deepseek-v4-1-flash-1017");
+    expect(masked.DECISION_MODEL).toBe("deepseek-flash");
     expect(masked.DEEPSEEK_BASE_URL).toBe("https://api.deepseek.com");
     expect(masked.LLM_TIMEOUT_MS).toBe("90000");
     expect(masked.MAX_INPUT_CHARS).toBe("20000");
@@ -188,6 +188,12 @@ describe("maskEnv", () => {
     expect(overridden.LLM_TIMEOUT_MS).toBe("15000");
     expect(overridden.MAX_INPUT_CHARS).toBe("5000");
     expect(overridden.HISTORY_30D_LIMIT).toBe("20");
+  });
+
+  it("puste lub whitespace DECISION_MODEL wraca do domyślnego modelu decyzyjnego", () => {
+    expect(maskEnv({ DECISION_MODEL: "" }).DECISION_MODEL).toBe("deepseek-flash");
+    expect(maskEnv({ DECISION_MODEL: "   " }).DECISION_MODEL).toBe("deepseek-flash");
+    expect(maskEnv({ DECISION_MODEL: "  deepseek-v4-pro  " }).DECISION_MODEL).toBe("deepseek-v4-pro");
   });
 });
 
@@ -234,7 +240,7 @@ describe("runCli", () => {
       GEMINI_LITE_MODEL: "lite",
       GEMINI_PRO_MODEL: "gemini-4-hydrogen",
       DECISION_PROVIDER: "deepseek" as const,
-      DECISION_MODEL: "deepseek-v4-1-flash-1017",
+      DECISION_MODEL: "deepseek-flash",
       LLM_TIMEOUT_MS: 90_000,
       MAX_INPUT_CHARS: 20_000,
       HISTORY_30D_LIMIT: 100,

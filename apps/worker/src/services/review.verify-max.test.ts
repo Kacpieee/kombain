@@ -105,12 +105,12 @@ describe("reviewArticle — rozdzielenie generatorów", () => {
     await reviewArticle(ARTICLE, "źródło", {
       runR1: async () => ({ pass: true, issues: [] }),
       runR2: async () => [ATOM],
-      judgeModel: "deepseek-v4-1-flash-1017",
+      judgeModel: "deepseek-flash",
     });
 
     expect(verifySpy).toHaveBeenCalledWith(
       [ATOM],
-      expect.objectContaining({ judgeModel: "deepseek-v4-1-flash-1017" })
+      expect.objectContaining({ judgeModel: "deepseek-flash" })
     );
   });
 
