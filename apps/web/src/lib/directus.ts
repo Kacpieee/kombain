@@ -63,8 +63,14 @@ const ARTICLE_LIST_FIELDS =
 
 const ARTICLE_DETAIL_FIELDS = `${ARTICLE_LIST_FIELDS},external_refs`;
 
-/** Liczba kart na stronę — parzysta, pod 2-kolumnowy grid (mobile-first 320 px). */
+/** Liczba kart na stronę — podzielna przez 3 (desktop), 2 (tablet) i 1 (mobile). */
 export const ARTICLES_PER_PAGE = 12;
+
+export interface RelatedArticlesQuery {
+  excludeId: string;
+  categoryId?: string | null;
+  limit?: number;
+}
 
 export interface PaginatedArticlesQuery {
   page?: number;
@@ -185,6 +191,53 @@ export async function fetchArticleBySlug(config: DirectusConfig, slug: string): 
   return body.data[0] ?? null;
 }
 
+/**
+ * Powiązane artykuły do sekcji „Czytaj dalej”: najpierw z tej samej kategorii,
+ * w razie niedoboru uzupełnione najnowszymi wpisami z innych działów (wyłącznie `ARTICLE_LIST_FIELDS`).
+ */
+export async function fetchRelatedArticles(
+  config: DirectusConfig,
+  { excludeId, categoryId = null, limit = 3 }: RelatedArticlesQuery
+): Promise<Article[]> {
+  const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : 3;
+  const seen = new Set<string>([excludeId]);
+  const collected: Article[] = [];
+
+  const appendUnique = (items: Article[]) => {
+    for (const item of items) {
+      if (collected.length >= safeLimit) break;
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      collected.push(item);
+    }
+  };
+
+  if (categoryId) {
+    const sameCategory = await request<{ data: Article[] }>(config, "articles", {
+      fields: ARTICLE_LIST_FIELDS,
+      "filter[status][_eq]": "published",
+      "filter[category_id][_eq]": categoryId,
+      "filter[id][_neq]": excludeId,
+      sort: "-published_at",
+      limit: safeLimit,
+    });
+    appendUnique(Array.isArray(sameCategory.data) ? sameCategory.data : []);
+  }
+
+  if (collected.length < safeLimit) {
+    const fallback = await request<{ data: Article[] }>(config, "articles", {
+      fields: ARTICLE_LIST_FIELDS,
+      "filter[status][_eq]": "published",
+      "filter[id][_neq]": excludeId,
+      sort: "-published_at",
+      limit: safeLimit + collected.length,
+    });
+    appendUnique(Array.isArray(fallback.data) ? fallback.data : []);
+  }
+
+  return collected;
+}
+
 export function categoryById(categories: Category[], id: string | null): Category | null {
   if (!id) return null;
   return categories.find((category) => category.id === id) ?? null;
@@ -241,14 +294,17 @@ const EXTERNAL_REF_KINDS = new Set<ExternalRefKind>(["cluster", "verified", "res
 
 /**
  * Bezpieczna normalizacja JSONB `articles.external_refs` do renderu SSR:
- * tylko http(s) bez Basic Auth, dedup po znormalizowanym URL, bez URL-a głównego źródła, cap 6 wpisów.
+ * tylko http(s) bez Basic Auth, dedup po znormalizowanym URL i wariantach językowych (`/zh/...`),
+ * bez URL-a głównego źródła, cap 6 wpisów.
  */
 export function normalizeExternalRefs(value: unknown, excludeUrl?: string | null): ExternalRef[] {
   const list = toExternalRefList(value);
   if (list.length === 0) return [];
 
   const excludedKey = typeof excludeUrl === "string" ? externalRefKey(excludeUrl) : null;
+  const excludedLang = typeof excludeUrl === "string" ? languageVariantKey(excludeUrl) : null;
   const seen = new Set<string>();
+  const seenLangKeys = new Map<string, boolean>();
   const refs: ExternalRef[] = [];
 
   for (const item of list) {
@@ -262,8 +318,24 @@ export function normalizeExternalRefs(value: unknown, excludeUrl?: string | null
     const safeUrl = safeSourceUrl(record.url.trim());
     if (!safeUrl) continue;
     if (excludedKey !== null && key === excludedKey) continue;
+
+    const lang = languageVariantKey(safeUrl);
+    if (
+      lang &&
+      excludedLang &&
+      lang.key === excludedLang.key &&
+      (lang.hadLocale || excludedLang.hadLocale)
+    ) {
+      continue;
+    }
+
     if (seen.has(key)) continue;
+    if (lang && seenLangKeys.has(lang.key) && (lang.hadLocale || seenLangKeys.get(lang.key))) {
+      continue;
+    }
+
     seen.add(key);
+    if (lang) seenLangKeys.set(lang.key, lang.hadLocale || Boolean(seenLangKeys.get(lang.key)));
 
     const source = trimmedText(record.source, EXTERNAL_REF_MAX_SOURCE) || sourceHost(safeUrl);
     const title = trimmedText(record.title, EXTERNAL_REF_MAX_TITLE) || source;
@@ -275,6 +347,29 @@ export function normalizeExternalRefs(value: unknown, excludeUrl?: string | null
   }
 
   return refs;
+}
+
+const LOCALE_PREFIX_RE =
+  /^\/(?:zh(?:-(?:cn|tw|hk|hans|hant))?|en(?:-(?:us|gb|au|ca))?|pt(?:-(?:br|pt))?|es(?:-(?:es|mx|419))?|fr(?:-(?:fr|ca))?|de(?:-(?:de|at|ch))?|pl|it|nl|ru|uk|ja|ko|ar|tr|vi|hi|cs|sk|ro|hu|sv|da|no|fi)(\/.+)$/i;
+
+/** Klucz wykrywania wariantów językowych tego samego artykułu na tym samym hoście (np. `/zh/slug` vs `/slug`). */
+function languageVariantKey(rawUrl: string): { key: string; hadLocale: boolean } | null {
+  const safeUrl = safeSourceUrl(rawUrl.trim());
+  if (!safeUrl) return null;
+  try {
+    const url = new URL(safeUrl);
+    const host = url.hostname.replace(/^www\./i, "").toLowerCase();
+    const cleanPath = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");
+    if (!cleanPath) return null;
+    const match = cleanPath.match(LOCALE_PREFIX_RE);
+    const canonicalPath = (match ? match[1] : cleanPath).toLowerCase();
+    return {
+      key: `${host}${canonicalPath}${url.search.toLowerCase()}`,
+      hadLocale: Boolean(match),
+    };
+  } catch {
+    return null;
+  }
 }
 
 /** JSONB bywa tablicą, stringiem JSON (defensywnie) albo śmieciem — zawsze kończymy na tablicy. */
@@ -402,10 +497,11 @@ export function pluralizeMaterials(count: number): string {
   return "materiałów";
 }
 
-/** Zajawka z HTML redaktora; bez tagów, encje basic, cięcie na granicy słowa. */
-export function excerpt(html: string | null, max = 160): string {
+const WORDS_PER_MINUTE = 200;
+
+function stripHtmlText(html: string | null): string {
   if (!html) return "";
-  const text = html
+  return html
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")
@@ -415,6 +511,25 @@ export function excerpt(html: string | null, max = 160): string {
     .replace(/&#39;/gi, "'")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** Szacowany czas czytania artykułu w minutach (~200 słów/min, 0 dla pustego tekstu). */
+export function estimateReadingTime(html: string | null): number {
+  const text = stripHtmlText(html);
+  if (!text) return 0;
+  const words = text.split(/\s+/).filter(Boolean).length;
+  return Math.max(1, Math.ceil(words / WORDS_PER_MINUTE));
+}
+
+export function formatReadingTime(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes <= 0) return "";
+  return `${Math.floor(minutes)} min czytania`;
+}
+
+/** Zajawka z HTML redaktora; bez tagów, encje basic, cięcie na granicy słowa. */
+export function excerpt(html: string | null, max = 160): string {
+  const text = stripHtmlText(html);
+  if (!text) return "";
   if (text.length <= max) return text;
   const cut = text.slice(0, max);
   const boundary = cut.lastIndexOf(" ");

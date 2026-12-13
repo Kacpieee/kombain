@@ -18,6 +18,8 @@
 - [ ] OPT: metryki R3 — `fetch_attempts/fetch_fail` — `[FAST]`
 - [ ] OPT: indeks `article_tags(tag_id)` (przyszłe „artykuły po tagu”) — `[CORE]`
 - [ ] OPT: czyszczenie wygasłych `article_failures` (>30 dni) — `[FAST]`
+- [ ] OPT: filtr wariantów językowych tego samego artykułu w workerze (np. `agribusinessglobal.com/zh/...` względem `source_url` przy budowaniu `external_refs`, żeby duplikat nie zajmował slotu z capu 6) — `[CORE]`
+- [ ] OPT: dopracowanie stylu promptu Redaktora (eliminacja zachowawczych parafraz pod listami i spójne spolszczanie terminów typu „canola” w TL;DR) — `[CORE]`
 - [ ] WEB: upgrade Astro 4 → Astro 5 + `@astrojs/cloudflare` (uzasadnienie: Astro 4 EOL; wymaga Pre-Mortem i testu regresji SSR/adaptera) — `[CORE]`
 - [ ] WEB: dark mode (`prefers-color-scheme: dark`, podmiana tokenów `--color-*` razem z decyzją o marce) — `[FAST]`
 - [ ] BOT: bot operacyjny 24/7 na VPS (ZeroClaw + Telegram) po dopracowaniu frontendu i workflow — rozmowa o harmonogramie publikacji, odkrywanie/zarządzanie źródłami i uruchamianie workflow wyłącznie przez deterministyczne CLI workera (`apps/worker/src/cli.ts`), z twardą allowlistą `TELEGRAM_CHAT_ID`, dziennym capem kosztów API i bez surowego SQL — `[CORE]`

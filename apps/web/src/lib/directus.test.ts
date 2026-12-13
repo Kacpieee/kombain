@@ -11,12 +11,15 @@ import {
   categoryById,
   categoryBySlug,
   categoryDefaultImage,
+  estimateReadingTime,
   excerpt,
   fetchArticleBySlug,
   fetchCategories,
   fetchPublishedArticles,
   fetchPublishedArticlesPage,
+  fetchRelatedArticles,
   formatDate,
+  formatReadingTime,
   normalizeExternalRefs,
   normalizeTechSummary,
   normalizeTldr,
@@ -191,6 +194,16 @@ describe("mapowanie i normalizacja", () => {
     expect(cut.length).toBeLessThanOrEqual(51);
     expect(cut).not.toContain("<");
     expect(excerpt(null)).toBe("");
+  });
+
+  it("estimateReadingTime i formatReadingTime: liczy słowa po zdjęciu HTML", () => {
+    expect(estimateReadingTime(null)).toBe(0);
+    expect(estimateReadingTime("<p>   </p>")).toBe(0);
+    expect(formatReadingTime(0)).toBe("");
+    expect(estimateReadingTime("<p>Krótki wpis o dronach.</p>")).toBe(1);
+    expect(formatReadingTime(1)).toBe("1 min czytania");
+    expect(estimateReadingTime(`<p>${"słowo ".repeat(650)}</p>`)).toBe(4);
+    expect(formatReadingTime(4)).toBe("4 min czytania");
   });
 });
 
@@ -368,6 +381,39 @@ describe("normalizeExternalRefs", () => {
     expect(MAX_EXTERNAL_REFS).toBe(6);
     expect(normalizeExternalRefs(many)).toHaveLength(6);
   });
+
+  it("wyklucza warianty językowe tego samego artykułu względem source_url i między sobą", () => {
+    const refs = normalizeExternalRefs(
+      [
+        {
+          title: "Chińska kopia głównego",
+          url: "https://agribusinessglobal.com/zh/crop-protection/corn-report/",
+          kind: "research",
+        },
+        {
+          title: "Inny artykuł z tej samej domeny",
+          url: "https://agribusinessglobal.com/zh/markets/soy-outlook/",
+          kind: "research",
+        },
+        {
+          title: "Angielska wersja innego artykułu",
+          url: "https://www.agribusinessglobal.com/markets/soy-outlook",
+          kind: "cluster",
+        },
+        {
+          title: "Niezależne źródło",
+          url: "https://other.example/report",
+          kind: "verified",
+        },
+      ],
+      "https://www.agribusinessglobal.com/crop-protection/corn-report"
+    );
+
+    expect(refs.map((ref) => ref.title)).toEqual([
+      "Inny artykuł z tej samej domeny",
+      "Niezależne źródło",
+    ]);
+  });
 });
 
 describe("pola zapytań i paginacja Directusa", () => {
@@ -453,5 +499,62 @@ describe("pola zapytań i paginacja Directusa", () => {
     const [url] = fetchMock.mock.calls[0] as unknown as [URL];
     expect(url.searchParams.get("limit")).toBe("1");
     expect(url.searchParams.get("offset")).toBe("0");
+  });
+
+  it("fetchRelatedArticles: pobiera z tej samej kategorii bez external_refs i bez bieżącego id", async () => {
+    const related = [
+      { ...ARTICLE, id: "a2", slug: "wpis-2" },
+      { ...ARTICLE, id: "a3", slug: "wpis-3" },
+      { ...ARTICLE, id: "a4", slug: "wpis-4" },
+    ];
+    const fetchMock = mockFetch({ data: related });
+
+    const items = await fetchRelatedArticles(CONFIG, { excludeId: "a1", categoryId: "c1", limit: 3 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(items.map((item) => item.id)).toEqual(["a2", "a3", "a4"]);
+    const [url] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(url.searchParams.get("fields")).not.toContain("external_refs");
+    expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
+    expect(url.searchParams.get("filter[category_id][_eq]")).toBe("c1");
+    expect(url.searchParams.get("filter[id][_neq]")).toBe("a1");
+    expect(url.searchParams.get("limit")).toBe("3");
+  });
+
+  it("fetchRelatedArticles: uzupełnia brakujące sloty najnowszymi z innych kategorii z deduplikacją", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ data: [{ ...ARTICLE, id: "a2", slug: "wpis-2" }] }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: [
+            { ...ARTICLE, id: "a2", slug: "wpis-2" },
+            { ...ARTICLE, id: "a3", slug: "wpis-3", category_id: "c2" },
+            { ...ARTICLE, id: "a4", slug: "wpis-4", category_id: "c3" },
+          ],
+        })
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const items = await fetchRelatedArticles(CONFIG, { excludeId: "a1", categoryId: "c1", limit: 3 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(items.map((item) => item.id)).toEqual(["a2", "a3", "a4"]);
+    const [fallbackUrl] = fetchMock.mock.calls[1] as unknown as [URL];
+    expect(fallbackUrl.searchParams.get("filter[category_id][_eq]")).toBeNull();
+    expect(fallbackUrl.searchParams.get("filter[id][_neq]")).toBe("a1");
+    expect(fallbackUrl.searchParams.get("limit")).toBe("4");
+  });
+
+  it("fetchRelatedArticles: bez categoryId od razu pobiera najnowsze globalnie", async () => {
+    const fetchMock = mockFetch({ data: [{ ...ARTICLE, id: "a2" }] });
+
+    const items = await fetchRelatedArticles(CONFIG, { excludeId: "a1", categoryId: null, limit: 2 });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(items.map((item) => item.id)).toEqual(["a2"]);
+    const [url] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(url.searchParams.get("filter[category_id][_eq]")).toBeNull();
+    expect(url.searchParams.get("limit")).toBe("2");
   });
 });

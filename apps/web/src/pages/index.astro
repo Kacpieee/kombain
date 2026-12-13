@@ -14,6 +14,7 @@ import {
   formatDate,
   isDefaultCategoryImageUrl,
   normalizeTldr,
+  publishedDate,
   resolveArticleImage,
   resolveConfig,
   type Category,
@@ -67,7 +68,10 @@ const seo = result && !isNotFound ? buildPaginationSeo("/", siteUrl, result.page
 
 const articles = result?.items ?? [];
 const cards = articles.map((article) => ({ article, category: categoryById(categories, article.category_id) }));
-const featured = result?.page === 1 ? cards[0] ?? null : null;
+const isFirstPage = (result?.page ?? 1) === 1;
+const featured = isFirstPage ? cards[0] ?? null : null;
+const radarCards = isFirstPage && cards.length >= 2 ? cards.slice(1, 5) : [];
+const latestGridCards = isFirstPage && cards.length > 5 ? cards.slice(5) : cards;
 const featuredTldr = featured ? normalizeTldr(featured.article.tldr) : [];
 const featuredSubtitle = featured ? articleMetaDescription(featured.article, featuredTldr) : null;
 const featuredImage = featured ? resolveArticleImage(featured.article, featured.category?.slug) : null;
@@ -78,7 +82,6 @@ const featuredHeroPhoto =
 const latestDate = articles[0]?.published_at ?? articles[0]?.created_at ?? null;
 const formattedLatest = formatDate(latestDate);
 
-const isFirstPage = (result?.page ?? 1) === 1;
 const pageTitle = isNotFound
   ? "Nie znaleziono strony"
   : isFirstPage
@@ -118,54 +121,95 @@ const pageTitle = isNotFound
       nextUrl={seo?.next}
     >
       {isFirstPage && (
-        <section class="home-hero-band" aria-label="Wyróżniony artykuł">
+        <section class="home-hero-section" aria-label="Wyróżniony artykuł i najnowsze tematy">
           <div class="shell">
-            <div class="featured-hero">
-              {featuredHeroPhoto && featured && (
-                <img
-                  class="featured-hero-img"
-                  src={featuredHeroPhoto}
-                  alt={featured.article.title}
-                  width="1200"
-                  height="675"
-                  loading="eager"
-                  fetchpriority="high"
-                  decoding="async"
-                />
-              )}
-              <div class="featured-hero-content">
-                {featured ? (
-                  <>
-                    <h1>{featured.article.title}</h1>
-                    {featuredSubtitle && <p class="featured-hero-subtitle">{featuredSubtitle}</p>}
-                    <a class="btn-outline-light" href={`/artykul/${featured.article.slug}`}>
-                      Przeczytaj artykuł
-                    </a>
-                  </>
-                ) : (
-                  <>
-                    <h1>Technologia, która uprawia.</h1>
-                    <p class="featured-hero-subtitle">
-                      Rolnictwo precyzyjne, drony, biotechnologia i agroenergetyka. Każdy fakt z linkiem do źródła.
-                    </p>
-                  </>
+            <div class="hero-bento">
+              <article class="hero-featured">
+                {featuredHeroPhoto && featured && (
+                  <img
+                    class="hero-featured-img"
+                    src={featuredHeroPhoto}
+                    alt={featured.article.title}
+                    width="1200"
+                    height="675"
+                    loading="eager"
+                    fetchpriority="high"
+                    decoding="async"
+                  />
                 )}
-              </div>
-            </div>
+                <div class="hero-featured-content">
+                  {featured ? (
+                    <>
+                      {featured.category && <span class="hero-badge">{featured.category.name}</span>}
+                      <h1>
+                        <a class="hero-featured-link" href={`/artykul/${featured.article.slug}`}>
+                          {featured.article.title}
+                        </a>
+                      </h1>
+                      {featuredSubtitle && <p class="hero-featured-lead">{featuredSubtitle}</p>}
+                    </>
+                  ) : (
+                    <>
+                      <span class="hero-badge">KombAIn.pl</span>
+                      <h1>Technologia, która uprawia.</h1>
+                      <p class="hero-featured-lead">
+                        Nowoczesne rolnictwo oparte na danych, nie na broszurach. Rolnictwo precyzyjne, drony, AI,
+                        biotechnologia i agroenergetyka.
+                      </p>
+                    </>
+                  )}
+                </div>
+              </article>
 
-            {categories.length > 0 && (
-              <div class="hero-discover-wrap">
-                <a class="btn-solid-brand" href="#dzialy">
-                  <span>Odkryj tematy, które Cię zainteresują</span>
-                  <span aria-hidden="true">↓</span>
-                </a>
-              </div>
-            )}
+              {radarCards.length > 0 ? (
+                <aside class="hero-radar" aria-labelledby="radar-heading">
+                  <div class="hero-radar-header">
+                    <h2 id="radar-heading" class="hero-radar-title">Ostatnio na radarze</h2>
+                  </div>
+                  <ol class="hero-radar-list">
+                    {radarCards.map(({ article, category }) => {
+                      const iso = publishedDate(article);
+                      const formatted = formatDate(iso);
+                      return (
+                        <li class="hero-radar-item">
+                          <a class="hero-radar-link" href={`/artykul/${article.slug}`}>
+                            {category && <span class="hero-radar-category">{category.name}</span>}
+                            <span class="hero-radar-item-title">{article.title}</span>
+                            {formatted && (
+                              <time class="hero-radar-date" datetime={iso ?? undefined}>
+                                {formatted}
+                              </time>
+                            )}
+                          </a>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </aside>
+              ) : (
+                <aside class="hero-about" aria-labelledby="about-portal-heading">
+                  <p class="hero-about-eyebrow">O portalu</p>
+                  <h2 id="about-portal-heading" class="hero-about-title">KombAIn.pl</h2>
+                  <p class="hero-about-text">
+                    Nowoczesne rolnictwo oparte na danych, nie na broszurach. Śledzimy wdrożenia w rolnictwie
+                    precyzyjnym, AI, dronach, biotechnologii i agroenergetyce.
+                  </p>
+                  <p class="hero-about-text">
+                    Każdy materiał zawiera zwięzłe podsumowanie, kartę technologii oraz odnośniki do opracowań
+                    źródłowych.
+                  </p>
+                  {categories.length > 0 && (
+                    <a class="hero-about-link" href="#dzialy">
+                      <span>Przeglądaj działy</span>
+                      <span aria-hidden="true">→</span>
+                    </a>
+                  )}
+                </aside>
+              )}
+            </div>
           </div>
         </section>
       )}
-
-      {isFirstPage && <CategoryTiles categories={categories} articles={articles} />}
 
       {!isFirstPage && (
         <section class="page-banner page-banner--centered">
@@ -185,7 +229,7 @@ const pageTitle = isNotFound
         aria-label={isFirstPage ? undefined : "Najnowsze wpisy"}
       >
         {isFirstPage && (
-          <div class="posts-heading">
+          <div class="section-heading posts-heading">
             <h2 id="latest-heading">Najnowsze wpisy</h2>
             {latestDate && formattedLatest && (
               <p class="posts-heading-meta">
@@ -195,9 +239,9 @@ const pageTitle = isNotFound
           </div>
         )}
 
-        {cards.length > 0 ? (
+        {latestGridCards.length > 0 ? (
           <div class="card-grid">
-            {cards.map(({ article, category }) => (
+            {latestGridCards.map(({ article, category }) => (
               <ArticleCard article={article} categoryName={category?.name} categorySlug={category?.slug} />
             ))}
           </div>
@@ -209,6 +253,8 @@ const pageTitle = isNotFound
           <Pagination currentPage={result.page} totalPages={result.totalPages} basePath="/" />
         )}
       </section>
+
+      {isFirstPage && <CategoryTiles categories={categories} articles={articles} />}
     </MainLayout>
   )
 }

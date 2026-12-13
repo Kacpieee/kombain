@@ -1,6 +1,13 @@
 ---
 import type { Article, ArticleWithCategory } from "../lib/directus";
-import { excerpt, formatDate, publishedDate, resolveArticleImage } from "../lib/directus";
+import {
+  estimateReadingTime,
+  excerpt,
+  formatDate,
+  formatReadingTime,
+  publishedDate,
+  resolveArticleImage,
+} from "../lib/directus";
 
 interface Props {
   article: Article | ArticleWithCategory;
@@ -13,7 +20,9 @@ const { article, categoryName, categorySlug, priority = false } = Astro.props;
 const image = resolveArticleImage(article, categorySlug);
 const publishedIso = publishedDate(article);
 const date = formatDate(publishedIso);
-const summary = excerpt(article.text_content, 220);
+const readingTime = formatReadingTime(estimateReadingTime(article.text_content));
+const summary = excerpt(article.text_content, 200);
+const hasMeta = Boolean(date) || Boolean(readingTime);
 ---
 <article class="card">
   <div class="card-media">
@@ -36,7 +45,7 @@ const summary = excerpt(article.text_content, 220);
   <div class="card-body">
     {
       categoryName && categorySlug && (
-        <a class="card-category" href={`/kategoria/${categorySlug}`}>
+        <a class="card-badge" href={`/kategoria/${categorySlug}`}>
           {categoryName}
         </a>
       )
@@ -44,8 +53,15 @@ const summary = excerpt(article.text_content, 220);
     <h3 class="card-title">
       <a href={`/artykul/${article.slug}`}>{article.title}</a>
     </h3>
-    {date && <time class="card-date" datetime={publishedIso ?? undefined}>{date}</time>}
     {summary && <p class="card-excerpt">{summary}</p>}
-    <span class="card-more" aria-hidden="true">Dowiedz się więcej →</span>
+    {
+      hasMeta && (
+        <div class="card-meta">
+          {date && <time datetime={publishedIso ?? undefined}>{date}</time>}
+          {date && readingTime && <span aria-hidden="true">•</span>}
+          {readingTime && <span>{readingTime}</span>}
+        </div>
+      )
+    }
   </div>
 </article>

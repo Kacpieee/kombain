@@ -3,13 +3,14 @@ import type { ExternalRef, ExternalRefKind } from "../lib/directus";
 
 interface Props {
   refs: ExternalRef[];
+  embedded?: boolean;
 }
 
-const { refs } = Astro.props;
+const { refs, embedded = false } = Astro.props;
 
 const KIND_LABELS: Record<ExternalRefKind, string> = {
   cluster: "Inne źródło",
-  verified: "Weryfikacja",
+  verified: "Opracowanie",
   research: "Kontekst",
 };
 
@@ -21,7 +22,11 @@ function kindLabel(kind: ExternalRefKind | null): string | null {
 {
   refs.length > 0 && (
     <section class="external-refs" aria-labelledby="external-refs-heading">
-      <h2 id="external-refs-heading">Źródła i materiały uzupełniające</h2>
+      {embedded ? (
+        <h3 id="external-refs-heading" class="external-refs-heading">Źródła i opracowania:</h3>
+      ) : (
+        <h2 id="external-refs-heading" class="external-refs-heading">Źródła i opracowania:</h2>
+      )}
       <ul class="external-refs-list">
         {refs.map((ref) => (
           <li class="external-refs-item">

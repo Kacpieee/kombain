@@ -38,13 +38,11 @@ const orderedCategories = [...categories].sort((a, b) => {
 {
   orderedCategories.length > 0 && (
     <div id="dzialy" class="categories-wrapper">
-      <svg class="band-chevron band-chevron--top" viewBox="0 0 1200 40" preserveAspectRatio="none" aria-hidden="true">
-        <polygon fill="currentColor" points="0,0 1200,0 600,40" />
-      </svg>
-
       <section class="categories-band" aria-labelledby="dzialy-heading">
         <div class="shell">
-          <h2 id="dzialy-heading" class="visually-hidden">Kategorie tematyczne</h2>
+          <div class="section-heading">
+            <h2 id="dzialy-heading">Przeglądaj według kategorii</h2>
+          </div>
           <div class="category-tiles-grid">
             {orderedCategories.map((category) => {
               const bgImage = resolveCategoryTileImage(category, articles);
@@ -65,26 +63,15 @@ const orderedCategories = [...categories].sort((a, b) => {
                   )}
                   <span class="category-tile-icon" aria-hidden="true">
                     {hasPngIcon ? (
-                      <>
-                        <img
-                          class="icon-wht"
-                          src={`/images/categories/${category.slug}-wht.png`}
-                          alt=""
-                          width="300"
-                          height="300"
-                          loading="lazy"
-                          decoding="async"
-                        />
-                        <img
-                          class="icon-blk"
-                          src={`/images/categories/${category.slug}-blk.png`}
-                          alt=""
-                          width="300"
-                          height="300"
-                          loading="lazy"
-                          decoding="async"
-                        />
-                      </>
+                      <img
+                        class="icon-wht"
+                        src={`/images/categories/${category.slug}-wht.png`}
+                        alt=""
+                        width="300"
+                        height="300"
+                        loading="lazy"
+                        decoding="async"
+                      />
                     ) : (
                       <svg
                         class="icon-svg"
@@ -110,10 +97,6 @@ const orderedCategories = [...categories].sort((a, b) => {
           </div>
         </div>
       </section>
-
-      <svg class="band-chevron band-chevron--bottom" viewBox="0 0 1200 40" preserveAspectRatio="none" aria-hidden="true">
-        <polygon fill="currentColor" points="0,0 1200,0 600,40" />
-      </svg>
     </div>
   )
 }

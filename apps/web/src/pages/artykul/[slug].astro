@@ -1,4 +1,5 @@
 ---
+import ArticleCard from "../../components/ArticleCard.astro";
 import ExternalRefsBox from "../../components/ExternalRefsBox.astro";
 import TechSummaryBox from "../../components/TechSummaryBox.astro";
 import TldrBox from "../../components/TldrBox.astro";
@@ -8,9 +9,12 @@ import {
   applyCacheHeaders,
   articleMetaDescription,
   categoryById,
+  estimateReadingTime,
   fetchArticleBySlug,
   fetchCategories,
+  fetchRelatedArticles,
   formatDate,
+  formatReadingTime,
   normalizeExternalRefs,
   normalizeTechSummary,
   normalizeTldr,
@@ -33,6 +37,19 @@ const [categories, article] = await Promise.all([
   fetchArticleBySlug(config, slug),
 ]);
 
+const relatedArticles = article
+  ? await fetchRelatedArticles(config, {
+      excludeId: article.id,
+      categoryId: article.category_id,
+      limit: 3,
+    }).catch(() => [])
+  : [];
+
+const relatedCards = relatedArticles.map((item) => ({
+  article: item,
+  category: categoryById(categories, item.category_id),
+}));
+
 const category = article ? categoryById(categories, article.category_id) : null;
 const image = article ? resolveArticleImage(article, category?.slug) : null;
 const sourceUrl = article ? safeSourceUrl(article.source_url) : null;
@@ -41,6 +58,8 @@ const tldr = article ? normalizeTldr(article.tldr) : [];
 const techSummary = article ? normalizeTechSummary(article.tech_summary) : null;
 const publishedIso = article ? publishedDate(article) : null;
 const date = formatDate(publishedIso);
+const readingTime = article ? formatReadingTime(estimateReadingTime(article.text_content)) : "";
+const hasMeta = Boolean(date) || Boolean(readingTime);
 const description = article ? articleMetaDescription(article, tldr) : "Nie znaleziono artykułu";
 const hasSummary = tldr.length > 0 || techSummary !== null;
 const hasFooter = Boolean(sourceUrl) || externalRefs.length > 0;
@@ -62,65 +81,95 @@ if (!article) Astro.response.status = 404;
 >
   {
     article ? (
-      <article>
-        <header class="page-banner">
-          <div class="shell">
-            <div class="article-container">
-              {category && (
-                <a class="article-category-link" href={`/kategoria/${category.slug}`}>
-                  {category.name}
-                </a>
-              )}
-              <h1>{article.title}</h1>
-              <div class="article-meta">
-                {date && <time datetime={publishedIso ?? undefined}>{date}</time>}
-                <span>Zweryfikowano względem źródeł</span>
+      <>
+        <article>
+          <header class="page-banner">
+            <div class="shell">
+              <div class="article-container">
+                {category && (
+                  <a class="article-category-link" href={`/kategoria/${category.slug}`}>
+                    {category.name}
+                  </a>
+                )}
+                <h1>{article.title}</h1>
+                {hasMeta && (
+                  <div class="article-meta">
+                    {date && <time datetime={publishedIso ?? undefined}>{date}</time>}
+                    {date && readingTime && <span aria-hidden="true">•</span>}
+                    {readingTime && <span>{readingTime}</span>}
+                  </div>
+                )}
               </div>
             </div>
+          </header>
+
+          <div class="article-main-wrap shell">
+            <div class="article-container article-surface">
+              {image && (
+                <figure class="article-hero">
+                  <img
+                    src={image.src}
+                    alt={article.title}
+                    width="1200"
+                    height="675"
+                    loading="eager"
+                    fetchpriority="high"
+                    decoding="async"
+                  />
+                </figure>
+              )}
+
+              {hasSummary && (
+                <aside class="article-summary" aria-label="Podsumowanie artykułu">
+                  <TldrBox items={tldr} />
+                  <TechSummaryBox summary={techSummary} />
+                </aside>
+              )}
+
+              <div class="article-body" set:html={article.text_content ?? "<p>Brak treści.</p>"} />
+
+              {hasFooter && (
+                <footer
+                  class="article-footer"
+                  aria-labelledby={sourceUrl ? "article-sources-heading" : "external-refs-heading"}
+                >
+                  {sourceUrl && (
+                    <>
+                      <h2 id="article-sources-heading" class="article-sources-heading">Źródła</h2>
+                      <p class="source-line">
+                        <span>Źródło:</span>
+                        <a href={sourceUrl} target="_blank" rel="noopener noreferrer">
+                          {sourceHost(sourceUrl)}
+                        </a>
+                      </p>
+                    </>
+                  )}
+                  <ExternalRefsBox refs={externalRefs} embedded={Boolean(sourceUrl)} />
+                </footer>
+              )}
+            </div>
           </div>
-        </header>
+        </article>
 
-        <div class="article-main-wrap shell">
-          <div class="article-container article-surface">
-            {image && (
-              <figure class="article-hero">
-                <img
-                  src={image.src}
-                  alt={article.title}
-                  width="1200"
-                  height="675"
-                  loading="eager"
-                  fetchpriority="high"
-                  decoding="async"
-                />
-              </figure>
-            )}
-
-            {hasSummary && (
-              <aside class="article-summary" aria-label="Podsumowanie artykułu">
-                <TldrBox items={tldr} />
-                <TechSummaryBox summary={techSummary} />
-              </aside>
-            )}
-
-            <div class="article-body" set:html={article.text_content ?? "<p>Brak treści.</p>"} />
-
-            {hasFooter && (
-              <footer class="article-footer">
-                {sourceUrl && (
-                  <p class="source-line">
-                    <span>Źródło:</span>
-                    <a href={sourceUrl} target="_blank" rel="noopener noreferrer">
-                      {sourceHost(sourceUrl)}
-                    </a>
-                  </p>
-                )}
-                <ExternalRefsBox refs={externalRefs} />
-              </footer>
-            )}
-          </div>
-        </div>
-      </article>
+        {relatedCards.length > 0 && (
+          <section class="related-section" aria-labelledby="related-heading">
+            <div class="shell">
+              <div class="section-heading">
+                <h2 id="related-heading">Czytaj dalej</h2>
+              </div>
+              <div class="card-grid">
+                {relatedCards.map(({ article: relatedArticle, category: relatedCategory }) => (
+                  <ArticleCard
+                    article={relatedArticle}
+                    categoryName={relatedCategory?.name}
+                    categorySlug={relatedCategory?.slug}
+                  />
+                ))}
+              </div>
+            </div>
+          </section>
+        )}
+      </>
     ) : (
       <>
         <section class="page-banner page-banner--centered">
