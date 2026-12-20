@@ -73,16 +73,26 @@ export async function markSourceChecked(db: Queryable, sourceId: string): Promis
 }
 
 export interface RecordSourceErrorOptions {
-  /** Auto-pauza po tylu kolejnych błędach; brak/niepoprawna wartość = bez auto-pauzy. */
+  /**
+   * Auto-pauza po tylu kolejnych błędach.
+   * Brak opcji albo wartość niefinitywna (`undefined`/`NaN`/`±Infinity`) wyłącza auto-pauzę;
+   * każda skończona liczba (w tym `0` lub ujemna) jest obcinana i klamrowana do `>= 1`.
+   */
   autoPauseAfter?: number;
 }
 
 const SECRET_QUERY_KEYS = ["x-api-key", "api_key", "apikey", "access_token", "token", "key"];
 const MAX_SOURCE_ERROR_LENGTH = 2000;
 
-/** Redakcja sekretów z query stringów (ScrapingAnt/RSS potrafią odbić URL z kluczem w błędzie). */
+/**
+ * Redakcja sekretów przed zapisem do `sources.last_error` (widoczne w Directusie):
+ * query stringi, Basic Auth w URL oraz nagłówki `Authorization` / `x-api-key` / `x-goog-api-key`.
+ */
 function redactSecrets(text: string): string {
   let out = text;
+  out = out.replace(/(https?:\/\/)[^/\s:?#@"'`]*:[^/\s?#@"'`]+@/gi, "$1***:***@");
+  out = out.replace(/(\bAuthorization["']?\s*:\s*["']?(?:Bearer|Basic|Key)\s+)[^\s"',;}\]]+/gi, "$1***");
+  out = out.replace(/(\b(?:x-api-key|x-goog-api-key)["']?\s*:\s*["']?)[^\s"',;}\]]+/gi, "$1***");
   for (const key of SECRET_QUERY_KEYS) {
     const escaped = key.replace(/-/g, "\\-");
     out = out.replace(new RegExp("(" + escaped + "=)[^&\\s]*", "gi"), "$1***");

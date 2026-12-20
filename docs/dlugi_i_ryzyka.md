@@ -47,15 +47,6 @@
 - **Proponowana naprawa:** Dodać skrypt testowy lub test `vitest` z macierzą przypadków `allow`/`deny` dla `bash`, `read_file`, `write_file` i `edit` wywołujący `herdr-vibe-guard.sh` przez `stdin`.
 - **Jak zweryfikować po naprawie:** Uruchomienie testu zwraca 100% pass dla całej macierzy i jest spięte z `npx vitest run` / `scripts/verify.sh`.
 
-### DR-3. `redactSecrets` w `recordSourceError` nie maskuje Basic Auth w URL ani nagłówków `Authorization` / `x-api-key:`
-- **Priorytet:** Niski | **Obszar:** Security / DB
-- **Wykryto:** 2026-12-09 (`F4-T2` — Reviewer Runda 1/3)
-- **Lokalizacja:** `packages/db/queries.ts:80-91`
-- **Opis problemu:** Helper `redactSecrets` redaguje parametry query string (`x-api-key=`, `api_key=`, `apikey=`, `access_token=`, `token=`, `key=`), ale nie maskuje poświadczeń Basic Auth w URL (`https://user:pass@host`) ani nagłówków z dwukropkiem (`Authorization: Bearer ...`, `x-api-key: ...`). Dodatkowo JSDoc w `packages/db/queries.ts:76` sugeruje, że niepoprawna wartość `autoPauseAfter` wyłącza auto-pauzę, podczas gdy `0`/liczby ujemne są klamrowane do `1`.
-- **Dlaczego to ryzyko (wpływ):** Przy dodaniu w przyszłości płatnego źródła RSS/scraper z autoryzacją w URL-u lub nagłówku sekret mógłby trafić do kolumny `sources.last_error` (widocznej w Directusie).
-- **Proponowana naprawa:** Rozszerzyć `redactSecrets` o redakcję `https?://[^/\s:@]+:[^/\s@]+@` oraz `Authorization:\s*(Bearer|Basic)\s+\S+` / `x-api-key:\s*\S+` i zsynchronizować JSDoc `recordSourceError`.
-- **Jak zweryfikować po naprawie:** Dodać w `packages/db/queries.test.ts` test `recordSourceError` z `https://user:tajne@feed.example/rss` oraz `Authorization: Bearer sk-secret` i potwierdzić brak przecieku w `values[1]`.
-
 ### DR-4. Filtrowanie `--source-id` dla `candidates` działa w JS dopiero po `LIMIT` w SQL
 - **Priorytet:** Niski | **Obszar:** Worker / DB
 - **Wykryto:** 2026-12-09 (`F4-T3` / `F4-T4` — Reviewer)
@@ -65,15 +56,6 @@
 - **Proponowana naprawa:** Dodać opcjonalny parametr `sourceId?: string` z predykatem SQL (`($N::uuid IS NULL OR c.source_id = $N::uuid)`) w `fetchNewCandidates`, `fetchTopScoredCandidates` i `fetchClusterCandidates` w `packages/db/candidates.ts` oraz przekazywać `deps.sourceId` z `apps/worker/src/orchestrator.ts`.
 - **Jak zweryfikować po naprawie:** Dodać test PG w `packages/db/schema.pg.test.ts` (2 źródła, `limit=1`, wyższy `score` drugiego źródła + filtr `sourceId` zwraca kandydata pierwszego źródła) oraz test unit w `apps/worker/src/orchestrator.test.ts` weryfikujący przekazanie `sourceId` do zapytań.
 
-### DR-5. Brzegowe dopasowanie liczb w pre-filtrze R3 (`$25m` i ułamek `0,125`)
-- **Priorytet:** Niski | **Obszar:** LLM-Review
-- **Wykryto:** 2026-12-09 (`F4-T4` — Reviewer Runda 2/3)
-- **Lokalizacja:** `apps/worker/src/services/factcheck.ts:265-267,343`
-- **Opis problemu:** (1) W `NUMERIC_UNIT_FAMILIES` skróty jednoliterowe (`(?:^|[^\d])\d\s?m\b`, `\d\s?b\b`, `\d\s?k\b`) dopasowują wyłącznie 1-cyfrowe zapisy (np. `$2m`), przez co 2-cyfrowy zapis bez pełnego słowa jednostki i bez nazwy własnej (np. `"25 mln USD"` vs `"$25m"`) nie przechodzi pre-filtra `isRelevantEvidence`. (2) W `extractNumericCore` ułamek z trzema cyframi po przecinku zaczynający się od zera (np. `"0,125"`) spełnia `tail.every(g => g.length === 3)` i jest traktowany jako liczba całkowita `"0125"` zamiast ułamka.
-- **Dlaczego to ryzyko (wpływ):** Bardzo niski — w sporadycznych claimach bez nazwy własnej może spowodować `no_evidence` mimo istnienia skróconego zapisu `$25m` lub `0.125` w dowodzie.
-- **Proponowana naprawa:** Zamienić `\d` na `\d+` w `NUMERIC_UNIT_FAMILIES` (linie 265–267) oraz dodać warunek `groups[0] !== "0"` w `extractNumericCore` (linia 343).
-- **Jak zweryfikować po naprawie:** Dodać w `apps/worker/src/services/factcheck.test.ts` testy `isRelevantEvidence` dla `"25 mln USD"` vs `"$25m"` → `true` oraz `"stężenie 0,125 mg/l"` vs `"concentration 0.125 mg/l"` → `true`.
-
 ### DR-6. Zależność wdrożeniowa `fetchArticleBySlug` od uprawnienia `articles.external_refs` w Directus `Public API`
 - **Priorytet:** Średni | **Obszar:** Web / Ops-Bot
 - **Wykryto:** 2026-12-10 (`F4-T5` — Reviewer Runda 1/3)
@@ -82,3 +64,12 @@
 - **Dlaczego to ryzyko (wpływ):** Ryzyko chwilowej niedostępności stron `/artykul/[slug]` na produkcji przy odwrotnej kolejności wdrożenia (Cloudflare Pages przed migracją VPS/Directus).
 - **Proponowana naprawa:** Zachować kolejność wdrożenia OPS: (1) migracja SQL na VPS (`deploy/sql/migrate-f4-scaling.sql`), (2) dodanie `external_refs` do uprawnień `Public API` + clear cache w Directusie, (3) dopiero deploy `apps/web` na Cloudflare Pages; po zakończeniu OPS usunąć ten wpis.
 - **Jak zweryfikować po naprawie:** Po wdrożeniu OPS wywołać `curl -I https://kombain.pl/artykul/<istniejący-slug>` (oczekiwane `200 OK` + `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`) oraz zweryfikować brak błędów `Directus 403` w logach Cloudflare Functions.
+
+### DR-8. Regex ekstrakcji liczb w `extractClaimEntities` dzieli liczby z wieloma separatorami tysięcy (`1.000.000`)
+- **Priorytet:** Niski | **Obszar:** LLM-Review
+- **Wykryto:** 2026-12-20 (Pakiet higieny VPS `DR-3`/`DR-5` — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/worker/src/services/search/query.ts:95`
+- **Opis problemu:** Regex `\b\d+(?:[.,]\d+)?` w `extractClaimEntities` dopuszcza tylko jedną grupę po separatorze `[.,]`, przez co liczby z wieloma separatorami tysięcy (np. `1.000.000`, `1,250,000`) są dzielone na dwa tokeny (`"1.000"` oraz `"000"`).
+- **Dlaczego to ryzyko (wpływ):** W sporadycznych claimach R3 z wieloseparatorowymi liczbami dowód ze sklejonym zapisem `1000000` może nie dopasować się do tokenu `"1.000"`, a token `"000"` wnosi szum.
+- **Proponowana naprawa:** Rozszerzyć wzorzec o `(?:[.,]\d+)+` (lub powtarzane grupy 3-cyfrowe przy separatorach tysięcy).
+- **Jak zweryfikować po naprawie:** Dodać w `apps/worker/src/services/factcheck.test.ts` test `isRelevantEvidence("Produkcja osiągnęła 1.000.000 ton.", ev("Output reached 1000000 tonnes."))` → `true` oraz negatywny `"Output reached 1,000 tonnes."` → `false`.

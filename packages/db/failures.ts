@@ -3,6 +3,8 @@ import type { Queryable } from "./queries.js";
 
 export const FAILURE_MAX_ATTEMPTS = 3;
 export const FAILURE_BACKOFF_DAYS = 7;
+export const FAILURE_PRUNE_DAYS = 30;
+const FAILURE_PRUNE_MAX_DAYS = 365;
 
 export interface FailureRow {
   source_url: string;
@@ -51,4 +53,23 @@ export async function recordFailure(
 
 export async function clearFailure(db: FailureQueryable, sourceUrl: string): Promise<void> {
   await db.query(`DELETE FROM article_failures WHERE source_url = $1`, [sourceUrl]);
+}
+
+/**
+ * Retencja `article_failures`: usuwa wygasłe wpisy starsze niż `olderThanDays` (domyślnie 30 dni).
+ * Dolny próg jest klamrowany do `FAILURE_BACKOFF_DAYS` (7 dni), aby nigdy nie skasować aktywnego backoffu.
+ */
+export async function pruneExpiredFailures(
+  db: FailureQueryable,
+  olderThanDays: number = FAILURE_PRUNE_DAYS
+): Promise<number> {
+  const days = Number.isFinite(olderThanDays)
+    ? Math.min(FAILURE_PRUNE_MAX_DAYS, Math.max(FAILURE_BACKOFF_DAYS, Math.trunc(olderThanDays)))
+    : FAILURE_PRUNE_DAYS;
+
+  const result = await db.query(
+    `DELETE FROM article_failures WHERE last_seen_at < NOW() - ($1 || ' days')::interval`,
+    [days]
+  );
+  return result.rowCount ?? 0;
 }

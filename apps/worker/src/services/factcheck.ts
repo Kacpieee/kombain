@@ -262,9 +262,9 @@ type NumericUnitFamily = "million" | "billion" | "thousand" | "percent" | "hecta
 
 /** Rodziny jednostek PL/EN — mała liczba bez pasującej jednostki w dowodzie nie może dać trafienia. */
 const NUMERIC_UNIT_FAMILIES: Array<[NumericUnitFamily, RegExp]> = [
-  ["million", /\b(?:mln|million|millions)\b|(?:^|[^\d])\d\s?m\b/i],
-  ["billion", /\b(?:mld|billion|billions)\b|(?:^|[^\d])\d\s?b\b/i],
-  ["thousand", /\b(?:tys|thousand|thousands)\b|(?:^|[^\d])\d\s?k\b/i],
+  ["million", /\b(?:mln|million|millions)\b|(?:^|[^\d])\d+\s?m\b/i],
+  ["billion", /\b(?:mld|billion|billions)\b|(?:^|[^\d])\d+\s?b\b/i],
+  ["thousand", /\b(?:tys|thousand|thousands)\b|(?:^|[^\d])\d+\s?k\b/i],
   ["percent", /%|\b(?:percent|procent)\b/i],
   ["hectare", /\b(?:ha|hectares?|hektar\w*)\b/i],
   ["usd", /\$|\b(?:usd|dollars?)\b/i],
@@ -339,8 +339,10 @@ function extractNumericCore(value: string): { digits: string; fractional: boolea
   if (groups.length === 1) return { digits: groups[0]!, fractional: false };
 
   const tail = groups.slice(1);
-  // Każda grupa po pierwszej ma dokładnie 3 cyfry → separator tysięcy, nie ułamek.
-  if (tail.every((group) => group.length === 3)) return { digits: groups.join(""), fractional: false };
+  // Pierwsza grupa 1–3 cyfr bez wiodącego zera i każda kolejna dokładnie 3 cyfry → separator tysięcy, nie ułamek.
+  if (/^[1-9]\d{0,2}$/.test(groups[0]!) && tail.every((group) => group.length === 3)) {
+    return { digits: groups.join(""), fractional: false };
+  }
   if (groups.length === 2) return { digits: `${groups[0]}.${groups[1]}`, fractional: true };
   return { digits: groups.join(""), fractional: false };
 }

@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 import pLimit from "p-limit";
 import {
+  FAILURE_PRUNE_DAYS,
   batchCheckKnownUrls,
   clearFailure,
   countPublishedLast24h,
@@ -13,6 +14,7 @@ import {
   fetchTopScoredCandidates,
   getFailure,
   markSourceChecked,
+  pruneExpiredFailures,
   pruneTerminalCandidates,
   recordFailure,
   recordSourceError,
@@ -106,6 +108,7 @@ export interface OrchestratorDeps {
   getFailure?: typeof getFailure;
   recordFailure?: typeof recordFailure;
   clearFailure?: typeof clearFailure;
+  pruneExpiredFailures?: typeof pruneExpiredFailures;
   markSourceChecked?: typeof markSourceChecked;
   recordSourceError?: typeof recordSourceError;
   batchCheckKnownUrls?: typeof batchCheckKnownUrls;
@@ -184,6 +187,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     getFailure: deps.getFailure ?? getFailure,
     recordFailure: deps.recordFailure ?? recordFailure,
     clearFailure: deps.clearFailure ?? clearFailure,
+    pruneExpiredFailures: deps.pruneExpiredFailures ?? pruneExpiredFailures,
   };
 
   const htmlProviders = resolveHtmlProviders(deps, config);
@@ -573,6 +577,13 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
       ["resetStaleProcessingCandidates", () => db.resetStaleProcessingCandidates(pool, CANDIDATE_PROCESSING_STALE_MINUTES)],
       ["expireStaleCandidates", () => db.expireStaleCandidates(pool, CANDIDATE_EXPIRE_DAYS)],
       ["pruneTerminalCandidates", () => db.pruneTerminalCandidates(pool, CANDIDATE_PRUNE_DAYS)],
+      [
+        "pruneExpiredFailures",
+        async () => {
+          const pruned = await db.pruneExpiredFailures(pool, FAILURE_PRUNE_DAYS);
+          if (pruned > 0) log({ event: "failures_pruned", pruned, olderThanDays: FAILURE_PRUNE_DAYS });
+        },
+      ],
     ];
     for (const [op, run] of maintenance) {
       try {

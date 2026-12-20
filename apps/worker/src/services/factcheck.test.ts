@@ -891,3 +891,23 @@ describe("verifyExternalAtoms — sędzia R3 (DeepSeek) vs rollout Gemini", () =
     expect(seen).toHaveLength(1);
   });
 });
+
+describe("isRelevantEvidence — regresja DR-5 ($25m i ułamki z zerem 0,125)", () => {
+  const ev = (summary: string) => ({ title: "Raport", url: "https://example.com/r", summary, authority: 3 });
+
+  it("dopasowuje wielocyfrowe skróty jednostek ($25m, $12b, €12k) i odrzuca km/gołe liczby", () => {
+    expect(isRelevantEvidence("Firma pozyskała 25 mln USD.", ev("Company raised $25m in Series A."))).toBe(true);
+    expect(isRelevantEvidence("Inwestycja wyniosła 12 mld USD.", ev("The project cost $12b globally."))).toBe(true);
+    expect(isRelevantEvidence("Dotacja wyniosła 12 tys. EUR.", ev("Grant reached €12k for farms."))).toBe(true);
+    expect(isRelevantEvidence("Firma pozyskała 25 mln USD.", ev("The drone flew 25 km north."))).toBe(false);
+    expect(isRelevantEvidence("Firma pozyskała 25 mln USD.", ev("Top 25 farming tips for spring."))).toBe(false);
+  });
+
+  it("traktuje ułamki z zerem (0,125 / 0,000) jako ułamek, zachowując separatory tysięcy (1.000.000)", () => {
+    expect(isRelevantEvidence("Stężenie wyniosło 0,125 mg/l.", ev("Concentration reached 0.125 mg/l."))).toBe(true);
+    expect(isRelevantEvidence("Stężenie wyniosło 0,125 mg/l.", ev("Code 0125 was assigned."))).toBe(false);
+    expect(isRelevantEvidence("Stężenie wyniosło 0,125 mg/l.", ev("Sample 125 mg/l."))).toBe(false);
+    expect(isRelevantEvidence("Wartość wyniosła 0,000 jednostek.", ev("Total 0000 items."))).toBe(false);
+    expect(isRelevantEvidence("Produkcja osiągnęła 1.000.000 ton.", ev("Output reached 1,000,000 tonnes."))).toBe(true);
+  });
+});

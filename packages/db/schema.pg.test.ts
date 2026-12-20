@@ -28,7 +28,7 @@ import {
   upsertCandidates,
 } from "./candidates.js";
 import { createPool, withTransaction } from "./index.js";
-import { clearFailure, getFailure, recordFailure, shouldSkipFailure } from "./failures.js";
+import { clearFailure, getFailure, pruneExpiredFailures, recordFailure, shouldSkipFailure } from "./failures.js";
 import { rejectArticle, saveArticle } from "./persist.js";
 import type { Pool } from "pg";
 
@@ -739,6 +739,29 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     await db.query("UPDATE article_failures SET last_seen_at = NOW() - INTERVAL '8 days' WHERE source_url = 'https://a.pl/f3'");
 
     await expect(getFailure(db, "https://a.pl/f3")).resolves.toBeNull();
+  });
+
+  it("article_failures: pruneExpiredFailures usuwa wpisy starsze niż 30 dni, zostawia nowsze", async () => {
+    await recordFailure(db, { sourceUrl: "https://a.pl/old-31d", stage: "gate", error: "old" });
+    await recordFailure(db, { sourceUrl: "https://a.pl/mid-15d", stage: "gate", error: "mid" });
+    await recordFailure(db, { sourceUrl: "https://a.pl/fresh-1d", stage: "gate", error: "fresh" });
+    await db.query(
+      "UPDATE article_failures SET last_seen_at = NOW() - INTERVAL '31 days' WHERE source_url = 'https://a.pl/old-31d'"
+    );
+    await db.query(
+      "UPDATE article_failures SET last_seen_at = NOW() - INTERVAL '15 days' WHERE source_url = 'https://a.pl/mid-15d'"
+    );
+    await db.query(
+      "UPDATE article_failures SET last_seen_at = NOW() - INTERVAL '1 day' WHERE source_url = 'https://a.pl/fresh-1d'"
+    );
+
+    const pruned = await pruneExpiredFailures(db, 30);
+    expect(pruned).toBe(1);
+
+    const { rows } = await db.query<{ source_url: string }>(
+      "SELECT source_url FROM article_failures ORDER BY source_url"
+    );
+    expect(rows.map((r) => r.source_url)).toEqual(["https://a.pl/fresh-1d", "https://a.pl/mid-15d"]);
   });
 
   // ---- F4: źródła (priority/language/healthcheck) ----

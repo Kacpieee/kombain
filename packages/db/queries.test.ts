@@ -269,6 +269,44 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(String(long.calls[0]?.values?.[1] ?? "")).toHaveLength(2000);
   });
 
+  it("recordSourceError: redaguje Basic Auth w URL i nagłówki Authorization / x-api-key bez false-positive", async () => {
+    const { db, calls } = makeDb([]);
+    await recordSourceError(
+      db,
+      "s1",
+      [
+        "url1=https://user:tajneHaslo@feed.example/rss?api_key=K2",
+        "url2=https://:samToken@feed.example/atom",
+        "Authorization: Bearer sk-secret-bearer",
+        "Authorization: Basic dXNlcjpwYXNz",
+        "authorization: key fal-key-123",
+        "x-api-key: ant-secret-456",
+        "x-goog-api-key: AIzaSecret789",
+        'json={"Authorization":"Bearer json-bearer","x-api-key":"json-key"}',
+        "safe=https://example.com:8080?email=admin@example.com",
+      ].join(" | ")
+    );
+
+    const message = String(calls[0]?.values?.[1] ?? "");
+    for (const secret of [
+      "tajneHaslo",
+      "K2",
+      "samToken",
+      "sk-secret-bearer",
+      "dXNlcjpwYXNz",
+      "fal-key-123",
+      "ant-secret-456",
+      "AIzaSecret789",
+      "json-bearer",
+      "json-key",
+    ]) {
+      expect(message).not.toContain(secret);
+    }
+    expect(message).toContain("https://***:***@feed.example/rss?api_key=***");
+    expect(message).toContain("https://***:***@feed.example/atom");
+    expect(message).toContain("safe=https://example.com:8080?email=admin@example.com");
+  });
+
   it("checkUrlDuplicate: domyślnie blokuje też draft (ochrona kosztów crona)", async () => {
     const { db, calls } = makeDb([{ found: 1 }]);
     await expect(checkUrlDuplicate(db, "https://a.pl/draft")).resolves.toBe(true);

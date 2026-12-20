@@ -213,6 +213,7 @@ function defaultInfra(store = fakeStore()): OrchestratorDeps {
     resetStaleProcessingCandidates: async () => 0,
     expireStaleCandidates: async () => 0,
     pruneTerminalCandidates: async () => 0,
+    pruneExpiredFailures: async () => 0,
     triage: async (items: TriageCandidateInput[]) => ({
       scores: items.map<CandidateScoreInput>((item) => ({
         id: item.id,
@@ -2235,5 +2236,54 @@ describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
     expect(articleEvent).not.toHaveProperty("inlineImagesGenerated");
     expect(articleEvent).not.toHaveProperty("inlineImagesFailed");
     expect(articleEvent).not.toHaveProperty("inlineImageErrors");
+  });
+
+  it("maintenance: pruneExpiredFailures działa w zwykłym runie (loguje > 0), pomijane w dryRun, błąd izolowany", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const pruneOk = vi.fn(async () => 3);
+    const report1 = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [],
+      pruneExpiredFailures: pruneOk,
+      log: (event) => events.push(event),
+    });
+    expect(pruneOk).toHaveBeenCalledWith(POOL, 30);
+    expect(events).toContainEqual({ event: "failures_pruned", pruned: 3, olderThanDays: 30 });
+    expect(report1.errors).toEqual([]);
+
+    const eventsZero: Array<Record<string, unknown>> = [];
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [],
+      pruneExpiredFailures: async () => 0,
+      log: (event) => eventsZero.push(event),
+    });
+    expect(eventsZero.some((event) => event.event === "failures_pruned")).toBe(false);
+
+    const pruneDry = vi.fn(async () => 5);
+    await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      dryRun: true,
+      loadSources: async () => [],
+      pruneExpiredFailures: pruneDry,
+      log: () => {},
+    });
+    expect(pruneDry).not.toHaveBeenCalled();
+
+    const eventsErr: Array<Record<string, unknown>> = [];
+    const reportErr = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [],
+      pruneExpiredFailures: async () => {
+        throw new Error("PG timeout");
+      },
+      log: (event) => eventsErr.push(event),
+    });
+    expect(eventsErr).toContainEqual({
+      event: "maintenance_error",
+      op: "pruneExpiredFailures",
+      error: "PG timeout",
+    });
+    expect(reportErr.errors).toEqual([]);
   });
 });
