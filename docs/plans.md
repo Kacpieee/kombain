@@ -15,7 +15,6 @@
 - [ ] OPT: bramka R3 — wymóg encji nieliczbowej i ≥2 rdzenie spoza top-100 PL (FP) — `[FAST]`
 - [ ] OPT: metryki R3 — `fetch_attempts/fetch_fail` — `[FAST]`
 - [ ] OPT: indeks `article_tags(tag_id)` (przyszłe „artykuły po tagu”) — `[CORE]`
-- [ ] OPT: filtr wariantów językowych tego samego artykułu w workerze (np. `agribusinessglobal.com/zh/...` względem `source_url` przy budowaniu `external_refs`, żeby duplikat nie zajmował slotu z capu 6) — `[CORE]`
 - [ ] OPT: dopracowanie stylu promptu Redaktora (eliminacja zachowawczych parafraz pod listami i spójne spolszczanie terminów typu „canola” w TL;DR) — `[CORE]`
 - [ ] WEB: upgrade Astro 4 → Astro 5 + `@astrojs/cloudflare` (uzasadnienie: Astro 4 EOL; wymaga Pre-Mortem i testu regresji SSR/adaptera) — `[CORE]`
 - [ ] WEB: dark mode (`prefers-color-scheme: dark`, podmiana tokenów `--color-*` razem z decyzją o marce) — `[FAST]`

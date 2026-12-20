@@ -1464,3 +1464,140 @@ describe("processArticle — synteza wieloźródłowa", () => {
     if (ok.status === "published") expect(ok.researchFailed).toBeUndefined();
   });
 });
+
+describe("buildArticleExternalRefs — filtr wariantów językowych i podmiana w miejscu", () => {
+  const rf = (claim: string, url: string, title: string) => ({ claim, url, title, source_type: "report" });
+
+  it("wyklucza warianty językowe i www/http względem primaryUrl bez marnowania slotu z capu 6", () => {
+    const refs = buildArticleExternalRefs({
+      primaryUrl: "https://www.agribusinessglobal.com/crop-protection/corn-report/",
+      researchFacts: [
+        rf("c0", "https://agribusinessglobal.com/zh/crop-protection/corn-report/", "Chińska kopia"),
+        rf("c1", "http://agribusinessglobal.com/crop-protection/corn-report", "Bez www i http"),
+        rf("c2", "https://a.example/1", "S1"),
+        rf("c3", "https://a.example/2", "S2"),
+        rf("c4", "https://a.example/3", "S3"),
+        rf("c5", "https://a.example/4", "S4"),
+        rf("c6", "https://a.example/5", "S5"),
+        rf("c7", "https://a.example/6", "S6"),
+      ],
+    });
+
+    expect(refs).toHaveLength(6);
+    expect(refs.map((r) => r.title)).toEqual(["S1", "S2", "S3", "S4", "S5", "S6"]);
+
+    const reverse = buildArticleExternalRefs({
+      primaryUrl: "https://agribusinessglobal.com/en/crop-protection/corn-report/",
+      researchFacts: [
+        rf("c1", "https://agribusinessglobal.com/zh/crop-protection/corn-report/", "ZH"),
+        rf("c2", "https://www.agribusinessglobal.com/crop-protection/corn-report", "Canonical"),
+        rf("c3", "https://agribusinessglobal.com/zh/markets/inny-artykul/", "Inny"),
+      ],
+    });
+    expect(reverse.map((r) => r.title)).toEqual(["Inny"]);
+  });
+
+  it("preferuje pl > brak prefiksu > en > inne przy kolizji wariantów niezależnie od kolejności", () => {
+    const refs = buildArticleExternalRefs({
+      primaryUrl: "https://primary.example/news",
+      researchFacts: [
+        rf("zh1", "https://site.example/zh/markets/soy", "ZH soy"),
+        rf("can1", "https://www.site.example/markets/soy", "Canonical soy"),
+        rf("zh2", "https://site.example/zh-cn/markets/wheat", "ZH wheat"),
+        rf("en2", "https://site.example/en-us/markets/wheat", "EN wheat"),
+        rf("en3", "https://firma.pl/en/raport-glebowy", "EN raport"),
+        rf("pl3", "https://firma.pl/pl/raport-glebowy", "PL raport"),
+        rf("en4", "https://agro.pl/en/drony-2026", "EN drony"),
+        rf("can4", "https://agro.pl/drony-2026", "Canonical drony"),
+      ],
+    });
+
+    expect(refs.map((r) => ({ title: r.title, url: r.url }))).toEqual([
+      { title: "Canonical soy", url: "https://www.site.example/markets/soy" },
+      { title: "EN wheat", url: "https://site.example/en-us/markets/wheat" },
+      { title: "PL raport", url: "https://firma.pl/pl/raport-glebowy" },
+      { title: "Canonical drony", url: "https://agro.pl/drony-2026" },
+    ]);
+  });
+
+  it("podmienia wariant w miejscu po osiągnięciu capu 6, zachowuje kind z cluster i ignoruje refuted/uncertain", () => {
+    const refs = buildArticleExternalRefs({
+      primaryUrl: "https://primary.example/a",
+      extraSources: [{ title: "ZH klaster", url: "https://news.example/zh/agtech-deal" }],
+      verifiedExternal: [
+        { claim: "bad", verdict: "refuted", evidence_url: "https://news.example/agtech-deal", evidence_title: "Refuted" },
+        { claim: "unsure", verdict: "uncertain", evidence_url: "https://news.example/pl/agtech-deal", evidence_title: "Uncertain" },
+      ],
+      researchFacts: [
+        rf("r1", "https://r.example/1", "R1"),
+        rf("r2", "https://r.example/2", "R2"),
+        rf("r3", "https://r.example/3", "R3"),
+        rf("r4", "https://r.example/4", "R4"),
+        rf("r5", "https://r.example/5", "R5"),
+        rf("r6", "https://news.example/agtech-deal", "Canonical deal"),
+      ],
+    });
+
+    expect(refs).toHaveLength(6);
+    expect(refs[0]).toEqual({
+      title: "Canonical deal",
+      url: "https://news.example/agtech-deal",
+      source: "news.example",
+      kind: "cluster",
+    });
+
+    const withoutResearchUpgrade = buildArticleExternalRefs({
+      primaryUrl: "https://primary.example/a",
+      extraSources: [{ title: "ZH klaster", url: "https://news.example/zh/agtech-deal" }],
+      verifiedExternal: [
+        { claim: "bad", verdict: "refuted", evidence_url: "https://news.example/agtech-deal", evidence_title: "Refuted" },
+        { claim: "unsure", verdict: "uncertain", evidence_url: "https://news.example/pl/agtech-deal", evidence_title: "Uncertain" },
+      ],
+    });
+    expect(withoutResearchUpgrade[0]?.url).toBe("https://news.example/zh/agtech-deal");
+  });
+
+  it("obsługuje query parametry, wielokrotne ukośniki, jednosegmentowe działy, https>http i zachowuje case URL", () => {
+    const refs = buildArticleExternalRefs({
+      primaryUrl: "https://example.com/",
+      researchFacts: [
+        rf("q1", "https://cms.example/item?id=1", "ID 1"),
+        rf("q2", "https://cms.example/item?id=2", "ID 2"),
+        rf("lp", "https://docs.example/guide?lang=python", "Lang Python"),
+        rf("lz", "https://cms.example/art/?id=42&lang=zh&a=1&b=2", "Art ZH"),
+        rf("lc", "http://cms.example/art?b=2&id=42&a=1", "Art HTTP"),
+        rf("ls", "https://cms.example/art?b=2&id=42&a=1&v=AbCd123", "Art Case"),
+      ],
+    });
+
+    expect(refs.map((r) => r.title)).toEqual(["ID 1", "ID 2", "Lang Python", "Art HTTP", "Art Case"]);
+    expect(refs.find((r) => r.title === "Art Case")?.url).toContain("v=AbCd123");
+
+    const slashesAndSingle = buildArticleExternalRefs({
+      primaryUrl: "https://example.com/",
+      researchFacts: [
+        rf("s1", "https://example.com/it", "Dział IT"),
+        rf("s2", "https://example.com/zh/", "Strona ZH"),
+        rf("s3", "http://news.example//ZH_CN//story/", "Slash ZH"),
+        rf("s4", "https://news.example/pt-br/story", "PT-BR"),
+        rf("s5", "https://news.example/es-419/story", "ES-419"),
+      ],
+    });
+
+    expect(slashesAndSingle.map((r) => r.title)).toEqual(["Dział IT", "Strona ZH", "PT-BR"]);
+    expect(slashesAndSingle[2]?.url).toBe("https://news.example/pt-br/story");
+  });
+
+  it("rankResearchFacts: root URL w researchFacts nie łapie fałszywego priorytetu od podstrony tej samej domeny", () => {
+    const refs = buildArticleExternalRefs({
+      primaryUrl: "https://primary.example/news",
+      researchFacts: [
+        rf("root", "https://example.com/", "Root"),
+        rf("target", "https://example.com/inny-artykul", "Podstrona"),
+      ],
+      editorRefs: [{ claim: "c", type: "external", source: "https://example.com/inny-artykul" }],
+    });
+
+    expect(refs.map((r) => r.title)).toEqual(["Podstrona", "Root"]);
+  });
+});

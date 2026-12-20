@@ -607,26 +607,135 @@ export interface BuildExternalRefsInput {
   editorRefs?: EditorOut["external_refs"];
 }
 
+const LOCALE_CODES = new Set<string>([
+  "pl",
+  "pl-pl",
+  "en",
+  "en-us",
+  "en-gb",
+  "en-au",
+  "en-ca",
+  "en-nz",
+  "en-ie",
+  "en-in",
+  "zh",
+  "zh-cn",
+  "zh-tw",
+  "zh-hk",
+  "zh-hans",
+  "zh-hant",
+  "de",
+  "de-de",
+  "de-at",
+  "de-ch",
+  "fr",
+  "fr-fr",
+  "fr-ca",
+  "fr-be",
+  "fr-ch",
+  "es",
+  "es-es",
+  "es-mx",
+  "es-419",
+  "es-ar",
+  "pt",
+  "pt-br",
+  "pt-pt",
+  "it",
+  "it-it",
+  "nl",
+  "nl-nl",
+  "nl-be",
+  "ru",
+  "uk",
+  "ja",
+  "ko",
+  "ar",
+  "tr",
+  "vi",
+  "hi",
+  "cs",
+  "sk",
+  "ro",
+  "hu",
+  "sv",
+  "da",
+  "no",
+  "nb",
+  "fi",
+  "el",
+  "bg",
+  "hr",
+  "sr",
+  "lt",
+  "lv",
+  "et",
+  "he",
+  "id",
+  "th",
+]);
+
+const LOCALE_QUERY_KEYS = new Set<string>(["lang", "hl", "locale"]);
+
+interface PreparedExternalUrl {
+  url: string;
+  exactKey: string;
+  variantKey: string;
+  langRank: number;
+  isHttps: boolean;
+  hasPath: boolean;
+}
+
 /**
  * `articles.external_refs` budowane wyłącznie z kodu: kolejność `cluster` → `verified` → `research`,
- * walidacja protokołu i brak Basic Auth, dedup po znormalizowanym URL, bez URL-a głównego źródła.
+ * walidacja protokołu i brak Basic Auth, dedup po znormalizowanym URL i wariantach językowych
+ * (`www.`, `http/https`, prefiksy `/zh/...`, query `lang=zh`), z podmianą w miejscu na lepszy wariant
+ * (`pl > brak prefiksu > en > inne`, przy remisie `https > http`), bez URL-a głównego źródła.
  * Wolny URL z `editor_refs` (halucynacja Redaktora) nigdy nie trafia do zapisu.
  */
 export function buildArticleExternalRefs(input: BuildExternalRefsInput): ArticleExternalRef[] {
   const refs: ArticleExternalRef[] = [];
-  const seen = new Set<string>();
-  const primaryKey = prepareExternalUrl(input.primaryUrl)?.key ?? null;
+  const seenByVariant = new Map<string, { index: number; langRank: number; isHttps: boolean }>();
+  const primary = prepareExternalUrl(input.primaryUrl);
 
   const push = (kind: ArticleExternalRef["kind"], rawUrl: string, titles: Array<string | undefined>): void => {
-    if (refs.length >= MAX_EXTERNAL_REFS) return;
     const prepared = prepareExternalUrl(rawUrl);
     if (!prepared) return;
-    if (primaryKey !== null && prepared.key === primaryKey) return;
-    if (seen.has(prepared.key)) return;
-    seen.add(prepared.key);
+    if (primary !== null && (prepared.exactKey === primary.exactKey || prepared.variantKey === primary.variantKey)) {
+      return;
+    }
 
     const source = hostOf(prepared.url);
     const title = titles.map((value) => sanitizeRefTitle(value)).find((value) => value.length > 0) ?? source;
+
+    const existing = seenByVariant.get(prepared.variantKey);
+    if (existing) {
+      const shouldUpgrade =
+        prepared.langRank > existing.langRank ||
+        (prepared.langRank === existing.langRank && prepared.isHttps && !existing.isHttps);
+      if (shouldUpgrade) {
+        const prev = refs[existing.index]!;
+        refs[existing.index] = {
+          title: title || prev.title,
+          url: prepared.url,
+          source,
+          kind: prev.kind,
+        };
+        seenByVariant.set(prepared.variantKey, {
+          index: existing.index,
+          langRank: prepared.langRank,
+          isHttps: prepared.isHttps,
+        });
+      }
+      return;
+    }
+
+    if (refs.length >= MAX_EXTERNAL_REFS) return;
+    seenByVariant.set(prepared.variantKey, {
+      index: refs.length,
+      langRank: prepared.langRank,
+      isHttps: prepared.isHttps,
+    });
     refs.push({ title: title || "źródło", url: prepared.url, source, kind });
   };
 
@@ -649,23 +758,59 @@ function rankResearchFacts(
   facts: ResearchFact[],
   editorRefs: EditorOut["external_refs"] | undefined
 ): ResearchFact[] {
-  const sources = (editorRefs ?? [])
-    .map((ref) => (typeof ref?.source === "string" ? ref.source.toLowerCase() : ""))
+  const rawSources = (editorRefs ?? [])
+    .map((ref) => (typeof ref?.source === "string" ? ref.source.trim() : ""))
     .filter((source) => source.length > 0);
-  if (sources.length === 0) return facts;
+  if (rawSources.length === 0) return facts;
+
+  const parsedSourceUrls: PreparedExternalUrl[] = [];
+  const plainSources: string[] = [];
+  for (const source of rawSources) {
+    const matches = source.match(/https?:\/\/[^\s"'<>)]+/gi);
+    if (matches && matches.length > 0) {
+      for (const match of matches) {
+        const prepared = prepareExternalUrl(match);
+        if (prepared) parsedSourceUrls.push(prepared);
+      }
+    } else {
+      plainSources.push(source.toLowerCase());
+    }
+  }
 
   const referenced = (fact: ResearchFact): boolean => {
     const prepared = prepareExternalUrl(fact.url);
     if (!prepared) return false;
-    return sources.some(
-      (source) => source.includes(prepared.url.toLowerCase()) || source.includes(prepared.key)
+    if (
+      parsedSourceUrls.some(
+        (src) => src.exactKey === prepared.exactKey || src.variantKey === prepared.variantKey
+      )
+    ) {
+      return true;
+    }
+    if (!prepared.hasPath) return false;
+    return plainSources.some(
+      (source) => source.includes(prepared.url.toLowerCase()) || source.includes(prepared.exactKey)
     );
   };
 
   return [...facts.filter(referenced), ...facts.filter((fact) => !referenced(fact))];
 }
 
-function prepareExternalUrl(rawUrl: string | undefined): { url: string; key: string } | null {
+function normalizeLocaleTag(raw: string): string | null {
+  if (raw.length === 0 || raw.length > 10) return null;
+  const normalized = raw.toLowerCase().replace(/_/g, "-");
+  return LOCALE_CODES.has(normalized) ? normalized : null;
+}
+
+/** Priorytet językowy przy kolizji tego samego artykułu: pl (3) > brak prefiksu (2) > en (1) > inne (0). */
+function localeRank(locale: string | null): number {
+  if (locale === null) return 2;
+  if (locale === "pl" || locale.startsWith("pl-")) return 3;
+  if (locale === "en" || locale.startsWith("en-")) return 1;
+  return 0;
+}
+
+function prepareExternalUrl(rawUrl: string | undefined): PreparedExternalUrl | null {
   const trimmed = typeof rawUrl === "string" ? rawUrl.replace(/&amp;/g, "&").trim() : "";
   if (!trimmed) return null;
 
@@ -680,7 +825,56 @@ function prepareExternalUrl(rawUrl: string | undefined): { url: string; key: str
 
   const normalized = normalizeUrl(trimmed, parsed.origin);
   if (!normalized) return null;
-  return { url: normalized, key: normalized.toLowerCase().replace(/\/+$/, "") };
+
+  let normUrl: URL;
+  try {
+    normUrl = new URL(normalized);
+  } catch {
+    return null;
+  }
+
+  const host = `${normUrl.hostname.replace(/^www\./i, "").toLowerCase()}${normUrl.port ? `:${normUrl.port}` : ""}`;
+  const rawSegments = normUrl.pathname.split("/").filter((segment) => segment.length > 0);
+  let detectedLocale: string | null = null;
+  let pathSegments = rawSegments;
+
+  // Zdejmujemy prefiks językowy wyłącznie przy >= 2 segmentach (chroni jednosegmentowe działy typu `/it`, `/zh/`).
+  if (rawSegments.length >= 2) {
+    const maybeLocale = normalizeLocaleTag(rawSegments[0]!);
+    if (maybeLocale) {
+      detectedLocale = maybeLocale;
+      pathSegments = rawSegments.slice(1);
+    }
+  }
+
+  const canonicalPath =
+    pathSegments.length > 0 ? `/${pathSegments.map((segment) => segment.toLowerCase()).join("/")}` : "";
+  const exactPath = rawSegments.length > 0 ? `/${rawSegments.map((segment) => segment.toLowerCase()).join("/")}` : "";
+
+  const keptParams: Array<[string, string]> = [];
+  for (const [key, value] of normUrl.searchParams.entries()) {
+    const keyLower = key.toLowerCase();
+    if (LOCALE_QUERY_KEYS.has(keyLower)) {
+      const qLocale = normalizeLocaleTag(value.trim());
+      if (qLocale) {
+        if (detectedLocale === null) detectedLocale = qLocale;
+        continue;
+      }
+    }
+    keptParams.push([keyLower, value.toLowerCase()]);
+  }
+  keptParams.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  const canonicalQuery =
+    keptParams.length > 0 ? `?${keptParams.map(([k, v]) => `${k}=${v}`).join("&")}` : "";
+
+  return {
+    url: normalized,
+    exactKey: `${normUrl.origin.toLowerCase()}${exactPath}${normUrl.search.toLowerCase()}`,
+    variantKey: `${host}${canonicalPath}${canonicalQuery}`,
+    langRank: localeRank(detectedLocale),
+    isHttps: normUrl.protocol === "https:",
+    hasPath: rawSegments.length > 0,
+  };
 }
 
 function hostOf(url: string): string {
