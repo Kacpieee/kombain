@@ -269,10 +269,12 @@ RUN_TIMEOUT_MS=1500000
 TELEGRAM_BOT_TOKEN=<token>
 TELEGRAM_CHAT_ID=<chat_id>
 HEALTHCHECKS_PING_URL=<url>
-# Okładki: wyłącznie generowane przez AI (IMAGE_PROVIDER=gemini|fal|off).
+# Grafiki artykułów: wyłącznie generowane przez AI (IMAGE_PROVIDER=gemini|fal|off), min. 2 (okładka + 1–2 śródtekstowe).
 IMAGE_PROVIDER=gemini
 IMAGE_MODEL=gemini-3.1-flash-lite-image
 IMAGE_TIMEOUT_MS=45000
+ARTICLE_IMAGES_MIN=2
+ARTICLE_IMAGES_MAX=3
 # fal.ai po zasileniu konta: IMAGE_PROVIDER=fal + FAL_API_KEY=<klucz> (FAL_IMAGE_MODEL=fal-ai/flux/schnell)
 R2_ENDPOINT=https://<account>.r2.cloudflarestorage.com
 R2_BUCKET=articles

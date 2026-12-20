@@ -569,6 +569,8 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
     FAL_API_KEY: undefined,
     FAL_IMAGE_MODEL: "fal-ai/flux/schnell",
     IMAGE_TIMEOUT_MS: 45_000,
+    ARTICLE_IMAGES_MIN: 2,
+    ARTICLE_IMAGES_MAX: 3,
   };
 
   const longText = `${"Akapit o dronach RTK. ".repeat(400)}`;
@@ -677,6 +679,8 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
           falModel: CONFIG.FAL_IMAGE_MODEL,
           falApiKey: CONFIG.FAL_API_KEY,
           timeoutMs: CONFIG.IMAGE_TIMEOUT_MS,
+          minImages: CONFIG.ARTICLE_IMAGES_MIN,
+          maxImages: CONFIG.ARTICLE_IMAGES_MAX,
         },
         r2: {
           endpoint: CONFIG.R2_ENDPOINT,
@@ -854,6 +858,83 @@ describe("processArticle — okładka AI tylko przy publikacji", () => {
       POOL,
       expect.objectContaining({ status: "published", imageUrl: "https://media.kombain.pl/articles/drony-rtk.webp" })
     );
+  });
+
+  it("mediaSet: review dostaje czysty HTML, <figure> trafia dopiero do saveArticle i propaguje metryki DR-7", async () => {
+    const htmlWithFigure = `${ARTICLE.content_html}<figure class="article-inline-figure"><img src="https://media.kombain.pl/articles/drony-rtk-inline-1.webp" alt="Ilustracja" width="1200" height="675" loading="lazy" decoding="async" /></figure>`;
+    const mediaSet = vi.fn(async () => ({
+      cover: { url: "https://media.kombain.pl/defaults/inteligentne-maszyny-i-drony.webp", via: "default" as const, fallbackReason: "timeout 45s" },
+      contentHtml: htmlWithFigure,
+      inlineGenerated: 1,
+      inlineFailed: 1,
+      inlineErrors: ["429 quota"],
+    }));
+    const shouldStop = () => false;
+    const deps = base({ mediaSet, shouldStop });
+    delete deps.media;
+
+    const result = await processArticle(POOL, CANDIDATE, deps);
+
+    expect(result).toMatchObject({
+      status: "published",
+      imageVia: "default",
+      imageFallbackReason: "timeout 45s",
+      inlineImagesGenerated: 1,
+      inlineImagesFailed: 1,
+      inlineImageErrors: ["429 quota"],
+    });
+    expect(vi.mocked(deps.review!).mock.calls[0]?.[0].content_html).not.toContain("<figure");
+    expect(mediaSet).toHaveBeenCalledWith(
+      expect.objectContaining({
+        contentHtml: ARTICLE.content_html,
+        shouldStop,
+      })
+    );
+    expect(deps.save).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({
+        status: "published",
+        contentHtml: htmlWithFigure,
+        imageUrl: "https://media.kombain.pl/defaults/inteligentne-maszyny-i-drony.webp",
+      })
+    );
+  });
+
+  it("mediaSet nie jest wołane w draft, rejected ani dry_run", async () => {
+    const mediaSet = vi.fn();
+    const draftDeps = base({
+      mediaSet,
+      save: vi.fn(async () => ({ status: "draft" as const, articleId: "d1", slug: "drony-rtk" })),
+      review: vi.fn(async () => ({
+        status: "draft" as const,
+        needsHumanCheck: true,
+        stage: "R3" as const,
+        issues: ["uncertain"],
+        cleanedHtml: ARTICLE.content_html,
+        removedInferences: [],
+        external: [],
+        article: ARTICLE,
+      })),
+    });
+    delete draftDeps.media;
+    await processArticle(POOL, CANDIDATE, draftDeps);
+
+    const rejectedDeps = base({
+      mediaSet,
+      classify: vi.fn(async (): Promise<GatekeeperOutcome> => ({
+        status: "rejected",
+        reason: "nieistotny",
+        decision: { is_duplicate: false, is_relevant: false, reason: "nieistotny", category: "Agroenergetyka" },
+      })),
+    });
+    delete rejectedDeps.media;
+    await processArticle(POOL, CANDIDATE, rejectedDeps);
+
+    const dryDeps = base({ mediaSet, persist: false });
+    delete dryDeps.media;
+    await processArticle(POOL, CANDIDATE, dryDeps);
+
+    expect(mediaSet).not.toHaveBeenCalled();
   });
 });
 
@@ -1319,6 +1400,8 @@ describe("processArticle — synteza wieloźródłowa", () => {
       FAL_API_KEY: undefined,
       FAL_IMAGE_MODEL: "fal-ai/flux/schnell",
       IMAGE_TIMEOUT_MS: 45_000,
+      ARTICLE_IMAGES_MIN: 2,
+      ARTICLE_IMAGES_MAX: 3,
     };
     const seenEditor: string[] = [];
     const deps = base({

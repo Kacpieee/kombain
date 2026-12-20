@@ -268,6 +268,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
           verifyMaxAtoms: config.VERIFY_MAX_ATOMS,
           maxRepairAttempts: config.REPAIR_MAX_ATTEMPTS,
           htmlProviders,
+          shouldStop: deadlineExceeded,
         };
 
   const setCandidateStatus = async (candidateId: string | null, status: CandidateStatus): Promise<void> => {
@@ -517,6 +518,25 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
         });
       } else if (outcome.status === "dropped") {
         log({ event: "dropped", reason: outcome.reason, sourceUrl: candidate.sourceUrl });
+      } else if (outcome.status === "published") {
+        const {
+          imageFallbackReason,
+          inlineImagesGenerated,
+          inlineImagesFailed,
+          inlineImageErrors,
+          ...restOutcome
+        } = outcome;
+        log({
+          event: "article",
+          sourceUrl: candidate.sourceUrl,
+          ...restOutcome,
+          inline_images_generated: inlineImagesGenerated ?? 0,
+          inline_images_failed: inlineImagesFailed ?? 0,
+          ...(inlineImageErrors && inlineImageErrors.length > 0 ? { inline_image_errors: inlineImageErrors } : {}),
+          ...(outcome.imageVia === "default" && imageFallbackReason
+            ? { image_fallback_reason: imageFallbackReason }
+            : {}),
+        });
       } else {
         log({ event: "article", sourceUrl: candidate.sourceUrl, ...outcome });
       }

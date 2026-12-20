@@ -502,6 +502,7 @@ const WORDS_PER_MINUTE = 200;
 function stripHtmlText(html: string | null): string {
   if (!html) return "";
   return html
+    .replace(/<figure\b[^>]*>[\s\S]*?<\/figure>/gi, " ")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/gi, " ")
     .replace(/&amp;/gi, "&")

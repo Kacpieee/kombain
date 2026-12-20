@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 import sharp from "sharp";
 import { CATEGORIES } from "../prompts.js";
 import {
+  DEFAULT_ARTICLE_IMAGES_MAX,
+  DEFAULT_ARTICLE_IMAGES_MIN,
   DEFAULT_CATEGORY_IMAGES,
   DEFAULT_FAL_IMAGE_MODEL,
   DEFAULT_GEMINI_IMAGE_MODEL,
@@ -10,13 +12,21 @@ import {
   DEFAULT_IMAGE_TIMEOUT_MS,
   IMAGE_HEIGHT,
   IMAGE_WIDTH,
+  LONG_ARTICLE_CHARS_THRESHOLD,
   WEBP_QUALITY,
   buildArticleImageKey,
   buildEditorialImagePrompt,
+  buildInlineArticleImageKey,
+  buildInlineImageAlt,
+  buildInlineImagePrompt,
   defaultImageFor,
   generateFalImage,
   generateGeminiImage,
+  injectInlineImages,
+  planInlineImageSlots,
   processArticleImage,
+  processArticleMedia,
+  redactMediaError,
   renderWebp,
   uploadToR2,
 } from "./media.js";
@@ -251,7 +261,11 @@ describe("processArticleImage — graceful fallback (nigdy nie blokuje publikacj
       },
     });
 
-    expect(result).toEqual({ url: defaultImageFor("Biotechnologia i Nauka"), via: "default" });
+    expect(result).toEqual({
+      url: defaultImageFor("Biotechnologia i Nauka"),
+      via: "default",
+      fallbackReason: "429 quota",
+    });
   });
 
   it("timeout generatora → default", async () => {
@@ -325,7 +339,11 @@ describe("processArticleImage — graceful fallback (nigdy nie blokuje publikacj
         deps: { upload: uploadOk },
       });
 
-      expect(result).toEqual({ url: defaultImageFor("Agroenergetyka"), via: "default" });
+      expect(result).toEqual({
+        url: defaultImageFor("Agroenergetyka"),
+        via: "default",
+        fallbackReason: "Brak GEMINI_API_KEY",
+      });
     } finally {
       if (saved !== undefined) process.env.GEMINI_API_KEY = saved;
     }
@@ -344,7 +362,11 @@ describe("processArticleImage — graceful fallback (nigdy nie blokuje publikacj
         deps: { upload: uploadOk },
       });
 
-      expect(result).toEqual({ url: defaultImageFor("Agroenergetyka"), via: "default" });
+      expect(result).toEqual({
+        url: defaultImageFor("Agroenergetyka"),
+        via: "default",
+        fallbackReason: "Brak FAL_API_KEY",
+      });
     } finally {
       if (saved !== undefined) process.env.FAL_API_KEY = saved;
     }
@@ -382,7 +404,8 @@ describe("processArticleImage — graceful fallback (nigdy nie blokuje publikacj
         deps: { generateImage: async () => png() },
       });
 
-      expect(result).toEqual({ url: defaultImageFor("Agroenergetyka"), via: "default" });
+      expect(result).toMatchObject({ url: defaultImageFor("Agroenergetyka"), via: "default" });
+      expect(result.fallbackReason).toContain("Brak konfiguracji R2");
     } finally {
       if (saved.endpoint !== undefined) process.env.R2_ENDPOINT = saved.endpoint;
       if (saved.bucket !== undefined) process.env.R2_BUCKET = saved.bucket;
@@ -830,7 +853,491 @@ describe("processArticleImage — provider gemini przez SDK (bez deps.generateIm
       },
     });
 
-    expect(result).toEqual({ url: defaultImageFor("Rolnictwo Precyzyjne"), via: "default" });
+    expect(result).toMatchObject({ url: defaultImageFor("Rolnictwo Precyzyjne"), via: "default" });
+    expect(result.fallbackReason).toContain("Gemini nie zwrócił obrazu");
     expect(upload).not.toHaveBeenCalled();
+  });
+});
+
+describe("media — zdjęcia śródtekstowe i DR-7", () => {
+  it("eksportuje stałe domyślne dla liczby zdjęć i progu długiego artykułu", () => {
+    expect(DEFAULT_ARTICLE_IMAGES_MIN).toBe(2);
+    expect(DEFAULT_ARTICLE_IMAGES_MAX).toBe(3);
+    expect(LONG_ARTICLE_CHARS_THRESHOLD).toBe(3200);
+  });
+
+  it("buildInlineArticleImageKey tworzy klucz z slotIndex i waliduje zakres", () => {
+    const key1 = buildInlineArticleImageKey("drony-rtk", "https://example.com/a", 1);
+    const key2 = buildInlineArticleImageKey("drony-rtk", "https://example.com/a", 2);
+    expect(key1).toMatch(/^articles\/drony-rtk-[0-9a-f]{8}-inline-1\.webp$/);
+    expect(key2).toMatch(/^articles\/drony-rtk-[0-9a-f]{8}-inline-2\.webp$/);
+    expect(key1).not.toBe(key2);
+    expect(key1).not.toBe(buildArticleImageKey("drony-rtk", "https://example.com/a"));
+    expect(buildInlineArticleImageKey("drony-rtk", null, 1)).toBe("articles/drony-rtk-inline-1.webp");
+    expect(() => buildInlineArticleImageKey("drony-rtk", "https://example.com/a", 0)).toThrow();
+    expect(() => buildInlineArticleImageKey("drony-rtk", "https://example.com/a", -1)).toThrow();
+    expect(() => buildInlineArticleImageKey("drony-rtk", "https://example.com/a", 1.5)).toThrow();
+  });
+
+  it("planInlineImageSlots: 0 dla <2 bloków, 1 dla krótkiego, 2 dla długiego >=3200 znaków", () => {
+    expect(planInlineImageSlots("<p>Tylko jeden akapit.</p>")).toEqual([]);
+    expect(planInlineImageSlots("")).toEqual([]);
+
+    const shortHtml =
+      "<p>Wstęp krótki.</p><h2>Sekcja pierwsza</h2><p>Treść pierwszej sekcji.</p><h2>Sekcja druga</h2><p>Koniec.</p>";
+    const shortSlots = planInlineImageSlots(shortHtml);
+    expect(shortSlots).toHaveLength(1);
+    expect(shortSlots[0]?.slotIndex).toBe(1);
+    expect(shortSlots[0]?.insertAfterBlockIndex).toBeGreaterThanOrEqual(0);
+    expect(shortSlots[0]?.insertAfterBlockIndex).toBeLessThan(4);
+    expect(shortSlots[0]?.sectionHeading).toBeTruthy();
+
+    const longPara = "Zaawansowane systemy monitoringu pola i sensory wilgotności gleby wspierają decyzje agronomiczne. ".repeat(14);
+    const longHtml = [
+      `<p>${longPara}</p>`,
+      `<h2>Architektura systemu</h2><p>${longPara}</p>`,
+      `<h2>Wyniki polowe</h2><p>${longPara}</p>`,
+      `<h2>Wnioski końcowe</h2><p>Podsumowanie.</p>`,
+    ].join("");
+    const longSlots = planInlineImageSlots(longHtml);
+    expect(longSlots).toHaveLength(2);
+    expect(longSlots[0]?.slotIndex).toBe(1);
+    expect(longSlots[1]?.slotIndex).toBe(2);
+    expect(longSlots[0]!.insertAfterBlockIndex).toBeLessThan(longSlots[1]!.insertAfterBlockIndex);
+    // Wstawienie tuż przed <h2> (blok 1 = h2 -> insertAfter 0, blok 3 = h2 -> insertAfter 2, blok 5 = h2 -> insertAfter 4)
+    expect([0, 2, 4]).toContain(longSlots[0]!.insertAfterBlockIndex);
+    expect([0, 2, 4]).toContain(longSlots[1]!.insertAfterBlockIndex);
+  });
+
+  it("planInlineImageSlots: bez <h2> dzieli proporcjonalnie po blokach i bierze kontekst z <p>", () => {
+    const html = [
+      "<p>Akapit zero z treścią o dronach.</p>",
+      "<p>Akapit jeden z treścią o sensorach.</p>",
+      "<p>Akapit dwa z treścią o mapach.</p>",
+      "<p>Akapit trzy z treścią o nawożeniu.</p>",
+      "<p>Akapit cztery z treścią o plonach.</p>",
+      "<p>Akapit pięć z wnioskami.</p>",
+    ].join("");
+    const slots = planInlineImageSlots(html, { minImages: 2, maxImages: 2 });
+    expect(slots).toHaveLength(1);
+    expect(slots[0]?.sectionHeading).toBe("");
+    expect(slots[0]?.sectionExcerpt).toContain("Akapit");
+  });
+
+  it("planInlineImageSlots: nigdy nie wstawia przed pierwszym blokiem (h2 na indeksie 0)", () => {
+    const html = "<h2>Start</h2><p>Pierwszy akapit.</p><h2>Drugi</h2><p>Drugi akapit.</p>";
+    const slots = planInlineImageSlots(html);
+    expect(slots).toHaveLength(1);
+    expect(slots[0]?.insertAfterBlockIndex).toBe(1);
+    expect(slots[0]?.sectionHeading).toBe("Drugi");
+  });
+
+  it("planInlineImageSlots: 3+ <h2> w długim artykule wybiera 2 unikalne pozycje blisko ~33% i ~68%", () => {
+    const p = "Opis technologii precyzyjnego rolnictwa i czujników polowych. ".repeat(15);
+    const html = [
+      `<p>${p}</p>`,
+      `<h2>A</h2><p>${p}</p>`,
+      `<h2>B</h2><p>${p}</p>`,
+      `<h2>C</h2><p>${p}</p>`,
+      `<h2>D</h2><p>${p}</p>`,
+      `<h2>E</h2><p>Koniec.</p>`,
+    ].join("");
+    const slots = planInlineImageSlots(html);
+    expect(slots).toHaveLength(2);
+    expect(new Set(slots.map((s) => s.insertAfterBlockIndex)).size).toBe(2);
+    expect(slots[0]!.insertAfterBlockIndex).toBeLessThan(slots[1]!.insertAfterBlockIndex);
+  });
+
+  it("buildInlineImagePrompt różni się od promptu okładki i między slotami", () => {
+    const coverPrompt = buildEditorialImagePrompt({
+      title: "Autonomiczny ciągnik",
+      category: "Inteligentne Maszyny i Drony",
+      techSummary: TECH_SUMMARY,
+    });
+    const inline1 = buildInlineImagePrompt({
+      title: "Autonomiczny ciągnik",
+      category: "Inteligentne Maszyny i Drony",
+      techSummary: TECH_SUMMARY,
+      sectionHeading: "Sensory LiDAR",
+      sectionExcerpt: "Dokładne skanowanie międzyrzędzi.",
+      slotIndex: 1,
+    });
+    const inline2 = buildInlineImagePrompt({
+      title: "Autonomiczny ciągnik",
+      category: "Inteligentne Maszyny i Drony",
+      techSummary: TECH_SUMMARY,
+      sectionHeading: "Testy polowe",
+      sectionExcerpt: "Praca w warunkach nocnych.",
+      slotIndex: 2,
+    });
+    expect(inline1).not.toBe(coverPrompt);
+    expect(inline1).not.toBe(inline2);
+    expect(inline1).toContain("Sensory LiDAR");
+    expect(inline1).toContain("close-up");
+    expect(inline2).toContain("wider documentary");
+  });
+
+  it("buildInlineImageAlt buduje unikalny alt różny od tytułu, bez HTML i <= 140 znaków", () => {
+    const alt1 = buildInlineImageAlt({
+      title: "Autonomiczny ciągnik",
+      sectionHeading: "<b>Sensory</b> LiDAR",
+      slotIndex: 1,
+    });
+    expect(alt1).toContain("Sensory LiDAR");
+    expect(alt1).not.toContain("<b>");
+    expect(alt1).not.toBe("Autonomiczny ciągnik");
+    expect(alt1.length).toBeLessThanOrEqual(140);
+
+    const altFallback = buildInlineImageAlt({
+      title: "Autonomiczny ciągnik",
+      sectionHeading: "Autonomiczny ciągnik",
+      slotIndex: 2,
+    });
+    expect(altFallback).toContain("ilustracja 2");
+    expect(altFallback).not.toBe("Autonomiczny ciągnik");
+
+    const veryLong = buildInlineImageAlt({
+      title: "T".repeat(200),
+      sectionHeading: "",
+      slotIndex: 1,
+    });
+    expect(veryLong.length).toBeLessThanOrEqual(140);
+    expect(veryLong).toContain("ilustracja 1");
+  });
+
+  it("injectInlineImages jest idempotentne, waliduje URL i escapuje XSS w alt", () => {
+    const html = "<p>Wstęp</p><h2>Sekcja</h2><p>Koniec</p>";
+    const once = injectInlineImages(html, [
+      {
+        insertAfterBlockIndex: 0,
+        url: "https://media.kombain.pl/articles/x-inline-1.webp",
+        alt: `Test "XSS" <script>alert(1)</script> & 'ok'`,
+      },
+      {
+        insertAfterBlockIndex: 1,
+        url: "http://evil.example/insecure.webp",
+        alt: "Niebezpieczny http",
+      },
+      {
+        insertAfterBlockIndex: 1,
+        url: "https://user:pass@media.kombain.pl/bad.webp",
+        alt: "Basic auth",
+      },
+    ]);
+    expect(once.match(/<figure class="article-inline-figure">/g)).toHaveLength(1);
+    expect(once).toContain('alt="Test &quot;XSS&quot; alert(1) &amp; \'ok\'"');
+    expect(once).not.toContain("<script>");
+    expect(once).not.toContain("<figcaption");
+    expect(once).not.toContain("evil.example");
+    expect(once).not.toContain("user:pass");
+    expect(once).toContain('width="1200" height="675" loading="lazy" decoding="async"');
+
+    const twice = injectInlineImages(once, [
+      {
+        insertAfterBlockIndex: 0,
+        url: "https://media.kombain.pl/articles/x-inline-1.webp",
+        alt: "Nowy alt",
+      },
+    ]);
+    expect(twice.match(/<figure class="article-inline-figure">/g)).toHaveLength(1);
+    expect(twice).toContain('alt="Nowy alt"');
+  });
+
+  it("redactMediaError maskuje sekrety, Basic Auth, query params i nagłówki auth", () => {
+    const raw =
+      'Fail https://user:pw@api.example.com/v1?key=AIzaXYZ&token=tok123 Authorization: Bearer sec-bearer-99 Key fal-secret-abc x-goog-api-key: goog-secret-123 x-api-key: api-secret-456 supersecretkey';
+    const redacted = redactMediaError(new Error(raw), ["supersecretkey", "fal-secret-abc"]);
+    expect(redacted).not.toContain("user:pw");
+    expect(redacted).not.toContain("AIzaXYZ");
+    expect(redacted).not.toContain("tok123");
+    expect(redacted).not.toContain("sec-bearer-99");
+    expect(redacted).not.toContain("fal-secret-abc");
+    expect(redacted).not.toContain("goog-secret-123");
+    expect(redacted).not.toContain("api-secret-456");
+    expect(redacted).not.toContain("supersecretkey");
+    expect(redacted).toContain("[REDACTED]");
+    expect(redacted.length).toBeLessThanOrEqual(200);
+  });
+
+  it("processArticleMedia: provider off → fast-fail bez generowania i bez uploadu", async () => {
+    const generateImage = vi.fn(async () => png());
+    const upload = vi.fn(async (key: string) => `https://media.kombain.pl/${key}`);
+    const html = "<p>A</p><h2>B</h2><p>C</p>";
+    const result = await processArticleMedia({
+      slug: "test",
+      sourceUrl: "https://example.com/a",
+      title: "T",
+      category: "Agroenergetyka",
+      contentHtml: html,
+      image: { provider: "off" },
+      deps: { generateImage, upload },
+    });
+
+    expect(result).toEqual({
+      cover: { url: defaultImageFor("Agroenergetyka"), via: "default" },
+      contentHtml: html,
+      inlineGenerated: 0,
+      inlineFailed: 0,
+      inlineErrors: [],
+    });
+    expect(generateImage).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("processArticleMedia: promocja okładki przy przejściowej awarii cover (#1) bez duplikacji w treści", async () => {
+    const uploadedKeys: string[] = [];
+    let callCount = 0;
+    const html = "<p>Wstęp</p><h2>Sekcja</h2><p>Treść</p>";
+
+    const result = await processArticleMedia({
+      slug: "drony-rtk",
+      sourceUrl: "https://example.com/a",
+      title: "Drony RTK",
+      category: "Inteligentne Maszyny i Drony",
+      contentHtml: html,
+      deps: {
+        generateImage: async () => {
+          callCount += 1;
+          if (callCount === 1) throw new Error("Gemini nie zwrócił obrazu (safety block)");
+          return png();
+        },
+        upload: async (key) => {
+          uploadedKeys.push(key);
+          return `https://media.kombain.pl/${key}`;
+        },
+      },
+    });
+
+    expect(result.cover.via).toBe("ai");
+    expect(result.cover.url).toContain("-inline-1.webp");
+    expect(result.contentHtml).not.toContain(result.cover.url);
+    expect(result.contentHtml).not.toContain("article-inline-figure");
+    expect(result.inlineGenerated).toBe(0);
+    expect(uploadedKeys).toHaveLength(1);
+  });
+
+  it("processArticleMedia: SSRF/błąd na inline #1 pomija tylko inline i nie wstawia defaults/", async () => {
+    let callCount = 0;
+    const html = "<p>Wstęp</p><h2>Sekcja</h2><p>Treść</p>";
+
+    const result = await processArticleMedia({
+      slug: "drony-rtk",
+      sourceUrl: "https://example.com/a",
+      title: "Drony RTK",
+      category: "Rolnictwo Precyzyjne",
+      contentHtml: html,
+      deps: {
+        generateImage: async () => {
+          callCount += 1;
+          if (callCount === 2) throw new Error("Niezaufany URL obrazu z fal.ai (SSRF)");
+          return png();
+        },
+        upload: async (key) => `https://media.kombain.pl/${key}`,
+      },
+    });
+
+    expect(result.cover.via).toBe("ai");
+    expect(result.contentHtml).toBe(html);
+    expect(result.contentHtml).not.toContain("defaults/");
+    expect(result.inlineGenerated).toBe(0);
+    expect(result.inlineFailed).toBe(1);
+    expect(result.inlineErrors[0]).toContain("SSRF");
+  });
+
+  it("processArticleMedia: fast-fail na 401 i brak klucza (nie marnuje slotów inline)", async () => {
+    const generateImage = vi.fn(async () => {
+      throw new Error("fal.ai HTTP 401 dla modelu fal-ai/flux/schnell");
+    });
+    const html = "<p>Wstęp</p><h2>Sekcja</h2><p>Treść</p>";
+
+    const result401 = await processArticleMedia({
+      slug: "test",
+      sourceUrl: "https://example.com/a",
+      title: "T",
+      category: "Agroenergetyka",
+      contentHtml: html,
+      image: { provider: "fal", falApiKey: "fal-secret-xyz" },
+      deps: { generateImage, upload: async (key) => `https://media.kombain.pl/${key}` },
+    });
+
+    expect(result401.cover.via).toBe("default");
+    expect(result401.cover.fallbackReason).toContain("401");
+    expect(result401.cover.fallbackReason).not.toContain("fal-secret-xyz");
+    expect(generateImage).toHaveBeenCalledTimes(1);
+
+    const savedKey = process.env.GEMINI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    try {
+      const fetchImpl = vi.fn();
+      const missingKey = await processArticleMedia({
+        slug: "test",
+        sourceUrl: "https://example.com/a",
+        title: "T",
+        category: "Agroenergetyka",
+        contentHtml: html,
+        image: { provider: "gemini" },
+        deps: { fetchImpl: fetchImpl as unknown as typeof fetch, upload: async (key) => `https://media.kombain.pl/${key}` },
+      });
+      expect(missingKey.cover).toEqual({
+        url: defaultImageFor("Agroenergetyka"),
+        via: "default",
+        fallbackReason: "Brak GEMINI_API_KEY",
+      });
+      expect(missingKey.inlineFailed).toBe(0);
+    } finally {
+      if (savedKey !== undefined) process.env.GEMINI_API_KEY = savedKey;
+    }
+  });
+
+  it("processArticleMedia: respektuje shouldStop dla slotów inline", async () => {
+    const generateImage = vi.fn(async () => png());
+    const html = "<p>Wstęp</p><h2>Sekcja</h2><p>Treść</p>";
+
+    const result = await processArticleMedia({
+      slug: "test",
+      sourceUrl: "https://example.com/a",
+      title: "T",
+      category: "Agroenergetyka",
+      contentHtml: html,
+      shouldStop: () => true,
+      deps: { generateImage, upload: async (key) => `https://media.kombain.pl/${key}` },
+    });
+
+    expect(result.cover.via).toBe("ai");
+    expect(result.inlineGenerated).toBe(0);
+    expect(result.inlineFailed).toBe(1);
+    expect(result.inlineErrors[0]).toContain("soft deadline");
+    expect(generateImage).toHaveBeenCalledTimes(1);
+  });
+
+  it("processArticleMedia: artykuł długi generuje 3 obrazy (okładka + 2 inline) z osobnymi promptami", async () => {
+    const prompts: string[] = [];
+    const uploadedKeys: string[] = [];
+    const longPara = "Zaawansowane systemy monitoringu pola i sensory wilgotności gleby wspierają decyzje agronomiczne. ".repeat(14);
+    const html = [
+      `<p>${longPara}</p>`,
+      `<h2>Architektura systemu</h2><p>${longPara}</p>`,
+      `<h2>Wyniki polowe</h2><p>${longPara}</p>`,
+      `<h2>Wnioski</h2><p>Podsumowanie.</p>`,
+    ].join("");
+
+    const result = await processArticleMedia({
+      slug: "drony-rtk",
+      sourceUrl: "https://example.com/a",
+      title: "Drony RTK",
+      category: "Inteligentne Maszyny i Drony",
+      contentHtml: html,
+      techSummary: TECH_SUMMARY,
+      deps: {
+        generateImage: async (prompt) => {
+          prompts.push(prompt);
+          return png();
+        },
+        upload: async (key) => {
+          uploadedKeys.push(key);
+          return `https://media.kombain.pl/${key}`;
+        },
+      },
+    });
+
+    expect(prompts).toHaveLength(3);
+    expect(new Set(prompts).size).toBe(3);
+    expect(uploadedKeys).toHaveLength(3);
+    expect(result.cover.via).toBe("ai");
+    expect(result.inlineGenerated).toBe(2);
+    expect(result.inlineFailed).toBe(0);
+    expect(result.contentHtml.match(/<figure class="article-inline-figure">/g)).toHaveLength(2);
+    expect(result.contentHtml).not.toContain(result.cover.url);
+  });
+
+  it("processArticleMedia: fast-fail na strukturalne błędy R2 S3 SDK i Gemini SDK (403/code:403)", async () => {
+    const html = "<p>Wstęp</p><h2>Sekcja</h2><p>Treść</p>";
+
+    // 1. Błąd R2 S3 SDK (AccessDenied, $metadata.httpStatusCode: 403)
+    const generateR2 = vi.fn(async () => png());
+    const uploadR2Denied = vi.fn(async () => {
+      throw Object.assign(new Error("Access Denied"), {
+        name: "AccessDenied",
+        $metadata: { httpStatusCode: 403 },
+      });
+    });
+    const r2Result = await processArticleMedia({
+      slug: "test-r2",
+      sourceUrl: "https://example.com/r2",
+      title: "T",
+      category: "Agroenergetyka",
+      contentHtml: html,
+      deps: { generateImage: generateR2, upload: uploadR2Denied },
+    });
+    expect(r2Result.cover.via).toBe("default");
+    expect(r2Result.cover.fallbackReason).toContain("Access Denied");
+    expect(r2Result.inlineFailed).toBe(0);
+    expect(generateR2).toHaveBeenCalledTimes(1);
+    expect(uploadR2Denied).toHaveBeenCalledTimes(1);
+
+    // 2. Błąd @google/genai SDK ze strukturalnym { status: 403 }
+    const generateGeminiStatus = vi.fn(async () => {
+      throw Object.assign(new Error("Request blocked"), { status: 403 });
+    });
+    const geminiStatusResult = await processArticleMedia({
+      slug: "test-g1",
+      sourceUrl: "https://example.com/g1",
+      title: "T",
+      category: "Agroenergetyka",
+      contentHtml: html,
+      deps: { generateImage: generateGeminiStatus, upload: async (key) => `https://media.kombain.pl/${key}` },
+    });
+    expect(geminiStatusResult.cover.via).toBe("default");
+    expect(geminiStatusResult.inlineFailed).toBe(0);
+    expect(generateGeminiStatus).toHaveBeenCalledTimes(1);
+
+    // 3. Błąd Gemini z JSON {"code":403} w treści wiadomości
+    const generateGeminiJson = vi.fn(async () => {
+      throw new Error('{"error":{"code":403,"message":"Forbidden"}}');
+    });
+    const geminiJsonResult = await processArticleMedia({
+      slug: "test-g2",
+      sourceUrl: "https://example.com/g2",
+      title: "T",
+      category: "Agroenergetyka",
+      contentHtml: html,
+      deps: { generateImage: generateGeminiJson, upload: async (key) => `https://media.kombain.pl/${key}` },
+    });
+    expect(geminiJsonResult.cover.via).toBe("default");
+    expect(geminiJsonResult.inlineFailed).toBe(0);
+    expect(generateGeminiJson).toHaveBeenCalledTimes(1);
+  });
+
+  it("processArticleMedia: deduplikuje identyczne atrybuty alt przy długim artykule z jednym <h2>", async () => {
+    const longPara =
+      "Zaawansowane systemy monitoringu pola i sensory wilgotności gleby wspierają decyzje agronomiczne każdego dnia. ".repeat(
+        10
+      );
+    const html = [
+      `<p>${longPara}</p>`,
+      `<h2>Jedyna sekcja</h2><p>${longPara}</p>`,
+      `<p>${longPara}</p>`,
+      `<p>${longPara}</p>`,
+      `<p>${longPara}</p>`,
+      `<p>Podsumowanie.</p>`,
+    ].join("");
+
+    const result = await processArticleMedia({
+      slug: "dedup-alt",
+      sourceUrl: "https://example.com/dedup",
+      title: "Monitoring pola",
+      category: "Rolnictwo Precyzyjne",
+      contentHtml: html,
+      deps: {
+        generateImage: async () => png(),
+        upload: async (key) => `https://media.kombain.pl/${key}`,
+      },
+    });
+
+    const alts = [...result.contentHtml.matchAll(/alt="([^"]+)"/g)].map((match) => match[1]!);
+    expect(alts).toHaveLength(2);
+    expect(alts[0]).not.toBe(alts[1]);
+    expect(alts[1]).toContain("(2)");
+    for (const alt of alts) expect(alt.length).toBeLessThanOrEqual(140);
   });
 });

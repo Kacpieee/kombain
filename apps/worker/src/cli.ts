@@ -15,6 +15,8 @@ import { loadConfig } from "./config.js";
 import { runOnce } from "./orchestrator.js";
 import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
 import {
+  DEFAULT_ARTICLE_IMAGES_MAX,
+  DEFAULT_ARTICLE_IMAGES_MIN,
   DEFAULT_FAL_IMAGE_MODEL,
   DEFAULT_GEMINI_IMAGE_MODEL,
   DEFAULT_IMAGE_PROVIDER,
@@ -191,6 +193,8 @@ export function maskEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     FAL_API_KEY: secret("FAL_API_KEY"),
     FAL_IMAGE_MODEL: env.FAL_IMAGE_MODEL?.trim() || DEFAULT_FAL_IMAGE_MODEL,
     IMAGE_TIMEOUT_MS: env.IMAGE_TIMEOUT_MS || String(DEFAULT_IMAGE_TIMEOUT_MS),
+    ARTICLE_IMAGES_MIN: env.ARTICLE_IMAGES_MIN?.trim() || String(DEFAULT_ARTICLE_IMAGES_MIN),
+    ARTICLE_IMAGES_MAX: env.ARTICLE_IMAGES_MAX?.trim() || String(DEFAULT_ARTICLE_IMAGES_MAX),
     MAX_PUBLISHED_PER_RUN: env.MAX_PUBLISHED_PER_RUN ?? "2",
     MAX_LINKS_PER_SOURCE: env.MAX_LINKS_PER_SOURCE ?? "15",
     FETCH_CONCURRENCY: env.FETCH_CONCURRENCY ?? "5",

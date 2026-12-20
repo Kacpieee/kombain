@@ -191,4 +191,33 @@ describe("loadConfig", () => {
     expect(() => loadConfig({ ...BASE, IMAGE_TIMEOUT_MS: "9999" } as NodeJS.ProcessEnv)).toThrow();
     expect(() => loadConfig({ ...BASE, IMAGE_TIMEOUT_MS: "120001" } as NodeJS.ProcessEnv)).toThrow();
   });
+
+  it("ustawia domyślne ARTICLE_IMAGES_MIN=2 i ARTICLE_IMAGES_MAX=3, puste stringi wracają do domyślnych", () => {
+    const config = loadConfig(BASE as NodeJS.ProcessEnv);
+    expect(config.ARTICLE_IMAGES_MIN).toBe(2);
+    expect(config.ARTICLE_IMAGES_MAX).toBe(3);
+
+    const empty = loadConfig({
+      ...BASE,
+      ARTICLE_IMAGES_MIN: "",
+      ARTICLE_IMAGES_MAX: "   ",
+    } as NodeJS.ProcessEnv);
+    expect(empty.ARTICLE_IMAGES_MIN).toBe(2);
+    expect(empty.ARTICLE_IMAGES_MAX).toBe(3);
+  });
+
+  it("waliduje zakres 1..3 oraz regułę ARTICLE_IMAGES_MIN <= ARTICLE_IMAGES_MAX", () => {
+    expect(
+      loadConfig({ ...BASE, ARTICLE_IMAGES_MIN: "1", ARTICLE_IMAGES_MAX: "1" } as NodeJS.ProcessEnv)
+    ).toMatchObject({ ARTICLE_IMAGES_MIN: 1, ARTICLE_IMAGES_MAX: 1 });
+    expect(
+      loadConfig({ ...BASE, ARTICLE_IMAGES_MIN: "3", ARTICLE_IMAGES_MAX: "3" } as NodeJS.ProcessEnv)
+    ).toMatchObject({ ARTICLE_IMAGES_MIN: 3, ARTICLE_IMAGES_MAX: 3 });
+
+    expect(() => loadConfig({ ...BASE, ARTICLE_IMAGES_MIN: "0" } as NodeJS.ProcessEnv)).toThrow();
+    expect(() => loadConfig({ ...BASE, ARTICLE_IMAGES_MAX: "4" } as NodeJS.ProcessEnv)).toThrow();
+    expect(() =>
+      loadConfig({ ...BASE, ARTICLE_IMAGES_MIN: "3", ARTICLE_IMAGES_MAX: "2" } as NodeJS.ProcessEnv)
+    ).toThrow(/ARTICLE_IMAGES_MIN nie może przekraczać ARTICLE_IMAGES_MAX/);
+  });
 });

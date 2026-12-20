@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
 import {
+  DEFAULT_ARTICLE_IMAGES_MAX,
+  DEFAULT_ARTICLE_IMAGES_MIN,
   DEFAULT_FAL_IMAGE_MODEL,
   DEFAULT_GEMINI_IMAGE_MODEL,
   DEFAULT_IMAGE_PROVIDER,
@@ -90,11 +92,22 @@ const envSchema = z.object({
     (value) => (value === "" ? undefined : value),
     z.coerce.number().int().min(10_000).max(120_000).default(DEFAULT_IMAGE_TIMEOUT_MS)
   ),
+  ARTICLE_IMAGES_MIN: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z.coerce.number().int().min(1).max(3).default(DEFAULT_ARTICLE_IMAGES_MIN)
+  ),
+  ARTICLE_IMAGES_MAX: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z.coerce.number().int().min(1).max(3).default(DEFAULT_ARTICLE_IMAGES_MAX)
+  ),
   R2_ENDPOINT: z.string().optional(),
   R2_BUCKET: z.string().default("articles"),
   R2_ACCESS_KEY_ID: z.string().optional(),
   R2_SECRET_ACCESS_KEY: z.string().optional(),
   R2_PUBLIC_BASE_URL: z.string().default("https://media.kombain.pl"),
+}).refine((cfg) => cfg.ARTICLE_IMAGES_MIN <= cfg.ARTICLE_IMAGES_MAX, {
+  message: "ARTICLE_IMAGES_MIN nie może przekraczać ARTICLE_IMAGES_MAX",
+  path: ["ARTICLE_IMAGES_MIN"],
 });
 
 export type AppConfig = z.infer<typeof envSchema>;

@@ -47,6 +47,8 @@ const CONFIG: AppConfig = {
   FAL_API_KEY: undefined,
   FAL_IMAGE_MODEL: "fal-ai/flux/schnell",
   IMAGE_TIMEOUT_MS: 45_000,
+  ARTICLE_IMAGES_MIN: 2,
+  ARTICLE_IMAGES_MAX: 3,
 };
 
 
@@ -2188,5 +2190,50 @@ describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
 
     expect(report.fallback_used).toBe(2);
     expect(report.published).toBe(1);
+  });
+
+  it("loguje JSONL z inline_images_generated/failed, inline_image_errors, image_fallback_reason (bez duplikatów camelCase) i przekazuje shouldStop", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const ingest = vi.fn(async () => ({
+      sourceId: "s1",
+      type: "rss" as const,
+      candidates: [candidate("s1", "https://x/1")],
+      error: null,
+    }));
+    const process = vi.fn(
+      async (_pool: Pool, _candidate: RawArticleCandidate, _options?: PipelineOverrides): Promise<ArticleOutcome> => ({
+        status: "published",
+        articleId: "a1",
+        slug: "s1",
+        via: "direct",
+        imageVia: "default",
+        imageFallbackReason: "fal.ai HTTP 401 [REDACTED]",
+        inlineImagesGenerated: 1,
+        inlineImagesFailed: 1,
+        inlineImageErrors: ["timeout 45s [REDACTED]"],
+      })
+    );
+
+    await runOnce(POOL, CONFIG, {
+      loadSources: async () => [SOURCES[0]!],
+      ingest,
+      process,
+      log: (event) => events.push(event),
+    });
+
+    expect(typeof process.mock.calls[0]?.[2]?.shouldStop).toBe("function");
+    const articleEvent = events.find((event) => event.event === "article");
+    expect(articleEvent).toMatchObject({
+      status: "published",
+      imageVia: "default",
+      image_fallback_reason: "fal.ai HTTP 401 [REDACTED]",
+      inline_images_generated: 1,
+      inline_images_failed: 1,
+      inline_image_errors: ["timeout 45s [REDACTED]"],
+    });
+    expect(articleEvent).not.toHaveProperty("imageFallbackReason");
+    expect(articleEvent).not.toHaveProperty("inlineImagesGenerated");
+    expect(articleEvent).not.toHaveProperty("inlineImagesFailed");
+    expect(articleEvent).not.toHaveProperty("inlineImageErrors");
   });
 });

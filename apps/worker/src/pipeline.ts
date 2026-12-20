@@ -10,7 +10,7 @@ import { normalizeUrl } from "./services/ingestion.js";
 import type { RawArticleCandidate } from "./services/ingestion.js";
 import { classifyArticle, resolveDecisionModel, synthesizeArticle } from "./services/llm.js";
 import type { EditorDeps, GatekeeperDeps } from "./services/llm.js";
-import { processArticleImage } from "./services/media.js";
+import { processArticleImage, processArticleMedia } from "./services/media.js";
 import type { ImageGenerationConfig, ProcessedImage } from "./services/media.js";
 import { researchTopic } from "./services/research.js";
 import type { ResearchDeps } from "./services/research.js";
@@ -57,6 +57,10 @@ export type ArticleOutcome =
       slug: string;
       via: string | null;
       imageVia: ProcessedImage["via"];
+      imageFallbackReason?: string;
+      inlineImagesGenerated?: number;
+      inlineImagesFailed?: number;
+      inlineImageErrors?: string[];
       verify?: VerifyStats;
       repairAttempts?: number;
       repaired?: boolean;
@@ -115,6 +119,8 @@ export interface PipelineOverrides {
   research?: typeof researchTopic;
   review?: typeof reviewArticle;
   media?: typeof processArticleImage;
+  mediaSet?: typeof processArticleMedia;
+  shouldStop?: () => boolean;
   save?: typeof saveArticle;
   reject?: typeof rejectArticle;
 }
@@ -135,7 +141,7 @@ export async function processArticle(
   const synthesize = overrides.synthesize ?? synthesizeArticle;
   const research = overrides.research ?? researchTopic;
   const review = overrides.review ?? reviewArticle;
-  const media = overrides.media ?? processArticleImage;
+  const mediaSet = overrides.mediaSet ?? processArticleMedia;
   const save = overrides.save ?? saveArticle;
   const reject = overrides.reject ?? rejectArticle;
 
@@ -384,14 +390,37 @@ export async function processArticle(
     };
   }
 
-  const image = await media({
-    slug: reviewed.article.slug,
-    sourceUrl: candidate.sourceUrl,
-    title: reviewed.article.title,
-    category,
-    techSummary: reviewed.article.tech_summary,
-    ...(config ? { image: imageOptionsFrom(config), r2: r2OptionsFrom(config) } : {}),
-  });
+  let cover: ProcessedImage;
+  let finalContentHtml = reviewed.cleanedHtml;
+  let inlineImagesGenerated = 0;
+  let inlineImagesFailed = 0;
+  let inlineImageErrors: string[] = [];
+  if (overrides.media && !overrides.mediaSet) {
+    cover = await overrides.media({
+      slug: reviewed.article.slug,
+      sourceUrl: candidate.sourceUrl,
+      title: reviewed.article.title,
+      category,
+      techSummary: reviewed.article.tech_summary,
+      ...(config ? { image: imageOptionsFrom(config), r2: r2OptionsFrom(config) } : {}),
+    });
+  } else {
+    const mediaResult = await mediaSet({
+      slug: reviewed.article.slug,
+      sourceUrl: candidate.sourceUrl,
+      title: reviewed.article.title,
+      category,
+      contentHtml: reviewed.cleanedHtml,
+      techSummary: reviewed.article.tech_summary,
+      shouldStop: overrides.shouldStop,
+      ...(config ? { image: imageOptionsFrom(config), r2: r2OptionsFrom(config) } : {}),
+    });
+    cover = mediaResult.cover;
+    finalContentHtml = mediaResult.contentHtml;
+    inlineImagesGenerated = mediaResult.inlineGenerated;
+    inlineImagesFailed = mediaResult.inlineFailed;
+    inlineImageErrors = mediaResult.inlineErrors;
+  }
 
   const saved = await save(pool, {
     status: "published",
@@ -399,10 +428,10 @@ export async function processArticle(
     sourceUrl: candidate.sourceUrl,
     categoryName: category,
     title: reviewed.article.title,
-    contentHtml: reviewed.cleanedHtml,
+    contentHtml: finalContentHtml,
     tldr: reviewed.article.tldr,
     techSummary: reviewed.article.tech_summary,
-    imageUrl: image.url,
+    imageUrl: cover.url,
     tags: reviewed.article.tags,
     externalRefs,
   });
@@ -413,7 +442,11 @@ export async function processArticle(
       articleId: saved.articleId,
       slug: saved.slug,
       via,
-      imageVia: image.via,
+      imageVia: cover.via,
+      ...(cover.via === "default" && cover.fallbackReason ? { imageFallbackReason: cover.fallbackReason } : {}),
+      inlineImagesGenerated,
+      inlineImagesFailed,
+      ...(inlineImageErrors.length > 0 ? { inlineImageErrors } : {}),
       verify: reviewed.verify,
       repairAttempts: reviewed.repairAttempts,
       repaired: reviewed.repaired,
@@ -724,6 +757,8 @@ function imageOptionsFrom(config: AppConfig): ImageGenerationConfig {
     falModel: config.FAL_IMAGE_MODEL,
     falApiKey: config.FAL_API_KEY,
     timeoutMs: config.IMAGE_TIMEOUT_MS,
+    minImages: config.ARTICLE_IMAGES_MIN,
+    maxImages: config.ARTICLE_IMAGES_MAX,
   };
 }
 

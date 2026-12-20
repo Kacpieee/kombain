@@ -145,6 +145,8 @@ describe("maskEnv", () => {
     expect(masked.IMAGE_MODEL).toBe("gemini-3.1-flash-lite-image");
     expect(masked.FAL_IMAGE_MODEL).toBe("fal-ai/flux/schnell");
     expect(masked.IMAGE_TIMEOUT_MS).toBe("45000");
+    expect(masked.ARTICLE_IMAGES_MIN).toBe("2");
+    expect(masked.ARTICLE_IMAGES_MAX).toBe("3");
     expect(masked.FAL_API_KEY).toBe("not set");
 
     const overridden = maskEnv({
@@ -153,11 +155,15 @@ describe("maskEnv", () => {
       FAL_API_KEY: "fal-super-secret",
       FAL_IMAGE_MODEL: " fal-ai/flux/dev ",
       IMAGE_TIMEOUT_MS: "60000",
+      ARTICLE_IMAGES_MIN: "1",
+      ARTICLE_IMAGES_MAX: "2",
     });
     expect(overridden.IMAGE_PROVIDER).toBe("fal");
     expect(overridden.IMAGE_MODEL).toBe("gemini-custom-image");
     expect(overridden.FAL_IMAGE_MODEL).toBe("fal-ai/flux/dev");
     expect(overridden.IMAGE_TIMEOUT_MS).toBe("60000");
+    expect(overridden.ARTICLE_IMAGES_MIN).toBe("1");
+    expect(overridden.ARTICLE_IMAGES_MAX).toBe("2");
     expect(overridden.FAL_API_KEY).toBe("set(len=16)");
     expect(JSON.stringify(overridden)).not.toContain("fal-super-secret");
   });
@@ -295,6 +301,8 @@ describe("runCli", () => {
       FAL_API_KEY: undefined,
       FAL_IMAGE_MODEL: "fal-ai/flux/schnell",
       IMAGE_TIMEOUT_MS: 45_000,
+      ARTICLE_IMAGES_MIN: 2,
+      ARTICLE_IMAGES_MAX: 3,
     };
 
     const dry = buildRunOptions(

@@ -42,7 +42,7 @@ Remote: `git@github.com:Kacpieee/kombain.git` (SSH). Po każdym tasku: zamknięt
 | Scrape listy | `ScrapingAnt API` + `cheerio` |
 | Scrape artykułu | `fetch` UA Chrome 10s → fallback ScrapingAnt przy `403/429/CF-Just a moment` → `linkedom + @mozilla/readability` → `sanitize-html` |
 | LLM | **DeepSeek Chat API** `deepseek-flash` (DeepSeek-V4.1-Flash — decyzyjny: triage, gate, dystylacja researchu, sędzia R3; rollback `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite`) + `@google/genai` **`gemini-4-hydrogen`** (Redaktor, R1/R2/Repair, rollback search/verify grounding); **DeepSeek Search/Fetch** (`api.deepseek.com/v1/tools/*`), fallback SERP (ScrapingAnt + DuckDuckGo HTML), walidacja `zod`, timeouty `AbortController` |
-| Media | 100% generowane AI (`IMAGE_PROVIDER=gemini` domyślnie `gemini-3.1-flash-lite-image`, opcjonalnie `fal` REST `fal-ai/flux/schnell`, lub `off`; zero re-hostingu cudzych `og:image`) → `sharp` 1200x675 `webp q80` → S3 SDK na R2 `articles/{slug}-{hash8}.webp` + fallback `defaults/{slug}.webp` |
+| Media | 100% generowane AI (`IMAGE_PROVIDER=gemini` domyślnie `gemini-3.1-flash-lite-image`, opcjonalnie `fal` REST `fal-ai/flux/schnell`, lub `off`; zero re-hostingu cudzych `og:image`; `ARTICLE_IMAGES_MIN=2`..`ARTICLE_IMAGES_MAX=3`, okładka + 1–2 zdjęcia śródtekstowe wstrzykiwane po R1–R3) → `sharp` 1200x675 `webp q80` → S3 SDK na R2 `articles/{slug}-{hash8}.webp` + `articles/{slug}-{hash8}-inline-{n}.webp` + fallback okładki `defaults/{slug}.webp` |
 | Web | Astro 4 + `@astrojs/cloudflare`, `output: "server"` |
 | Lint/test | `tsc --noEmit`, `vitest`, `scripts/db-test.sh` (PG 16 Docker), `scripts/verify.sh` |
 

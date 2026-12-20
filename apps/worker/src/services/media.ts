@@ -1,12 +1,23 @@
 import { createHash } from "node:crypto";
+import * as cheerio from "cheerio";
+import pLimit from "p-limit";
 import sharp from "sharp";
 import type { Category } from "../prompts.js";
 
 export const IMAGE_WIDTH = 1200;
 export const IMAGE_HEIGHT = 675;
 export const WEBP_QUALITY = 80;
+export const DEFAULT_ARTICLE_IMAGES_MIN = 2;
+export const DEFAULT_ARTICLE_IMAGES_MAX = 3;
+export const LONG_ARTICLE_CHARS_THRESHOLD = 3200;
 
 const MEDIA_BASE = "https://media.kombain.pl";
+const INLINE_IMAGE_CONCURRENCY = 2;
+const INLINE_BLOCK_SELECTOR = "p, h2, h3, ul, ol";
+const PROMPT_MAX_SECTION_HEADING = 100;
+const PROMPT_MAX_SECTION_EXCERPT = 160;
+const ALT_MAX_LENGTH = 140;
+const MEDIA_ERROR_MAX_LENGTH = 200;
 
 /** Dostawca okładek: natywny Gemini (domyślnie), fal.ai (REST) albo brak generowania. */
 export type ImageProvider = "gemini" | "fal" | "off";
@@ -78,7 +89,7 @@ export const DEFAULT_CATEGORY_IMAGES: Record<Category, string> = {
   "Biznes AgTech i Prawo": `${MEDIA_BASE}/defaults/biznes-agtech-i-prawo.webp`,
 };
 
-/** Konfiguracja generowania okładki z AppConfig (`IMAGE_*`, `FAL_*`). */
+/** Konfiguracja generowania okładki i zdjęć śródtekstowych z AppConfig (`IMAGE_*`, `FAL_*`, `ARTICLE_IMAGES_*`). */
 export interface ImageGenerationConfig {
   provider?: ImageProvider;
   geminiModel?: string;
@@ -86,11 +97,29 @@ export interface ImageGenerationConfig {
   falModel?: string;
   falApiKey?: string;
   timeoutMs?: number;
+  minImages?: number;
+  maxImages?: number;
 }
 
 export interface ProcessedImage {
   url: string;
   via: "ai" | "default";
+  fallbackReason?: string;
+}
+
+export interface InlineImageSlot {
+  slotIndex: number;
+  insertAfterBlockIndex: number;
+  sectionHeading: string;
+  sectionExcerpt: string;
+}
+
+export interface ProcessedArticleMedia {
+  cover: ProcessedImage;
+  contentHtml: string;
+  inlineGenerated: number;
+  inlineFailed: number;
+  inlineErrors: string[];
 }
 
 /** Parametry wywołania `models.generateContent` dla generowania obrazu (testowalne bez API). */
@@ -140,6 +169,308 @@ export function buildArticleImageKey(slug: string, sourceUrl?: string | null): s
   if (!normalized) return `articles/${slug}.webp`;
   const hash8 = createHash("sha256").update(normalized).digest("hex").slice(0, 8);
   return `articles/${slug}-${hash8}.webp`;
+}
+
+/**
+ * Klucz R2 zdjęcia śródtekstowego: `articles/{slug}-{hash8}-inline-{slotIndex}.webp`
+ * (lub bez hasha przy braku `sourceUrl`). Chroni przed kolizją cache immutable z okładką.
+ */
+export function buildInlineArticleImageKey(
+  slug: string,
+  sourceUrl: string | null | undefined,
+  slotIndex: number
+): string {
+  if (!Number.isInteger(slotIndex) || slotIndex < 1) {
+    throw new Error(`Nieprawidłowy slotIndex zdjęcia śródtekstowego: ${String(slotIndex)}`);
+  }
+  const normalized = typeof sourceUrl === "string" ? sourceUrl.trim() : "";
+  if (!normalized) return `articles/${slug}-inline-${slotIndex}.webp`;
+  const hash8 = createHash("sha256").update(normalized).digest("hex").slice(0, 8);
+  return `articles/${slug}-${hash8}-inline-${slotIndex}.webp`;
+}
+
+/**
+ * Planowanie pozycji zdjęć śródtekstowych na drzewie DOM (`cheerio`, bez regexów na HTML).
+ * Wybiera wyłącznie pozycje między bezpośrednimi blokami top-level (`p, h2, h3, ul, ol`),
+ * nigdy przed pierwszym blokiem i nigdy na samym końcu artykułu.
+ */
+export function planInlineImageSlots(
+  html: string,
+  options: { minImages?: number; maxImages?: number } = {}
+): InlineImageSlot[] {
+  const $ = cheerio.load(html || "", null, false);
+  const blocks = $.root().children(INLINE_BLOCK_SELECTOR).toArray();
+  if (blocks.length < 2) return [];
+
+  const minImages = options.minImages ?? DEFAULT_ARTICLE_IMAGES_MIN;
+  const maxImages = Math.max(minImages, options.maxImages ?? DEFAULT_ARTICLE_IMAGES_MAX);
+  const minInline = Math.max(0, minImages - 1);
+  const maxInline = Math.max(minInline, maxImages - 1);
+
+  let visibleChars = 0;
+  const h2Indices: number[] = [];
+  blocks.forEach((block, index) => {
+    const tag = block.tagName?.toLowerCase();
+    if (tag === "h2") h2Indices.push(index);
+    const text = $(block).text().replace(/\s+/g, " ").trim();
+    visibleChars += text.length;
+  });
+
+  const isLong = visibleChars >= LONG_ARTICLE_CHARS_THRESHOLD && (h2Indices.length >= 2 || blocks.length >= 6);
+  const desiredCount = isLong ? maxInline : minInline;
+  const targetCount = Math.min(desiredCount, blocks.length - 1);
+  if (targetCount <= 0) return [];
+
+  const targetRatios =
+    targetCount === 1
+      ? [0.48]
+      : targetCount === 2
+        ? [0.33, 0.68]
+        : Array.from({ length: targetCount }, (_, i) => (i + 1) / (targetCount + 1));
+
+  // Wstawiamy tuż przed <h2>, więc kandydatem jest blok poprzedzający (indeks h2 - 1 >= 0).
+  const candidateH2After = h2Indices.filter((index) => index >= 1 && index <= blocks.length - 1).map((index) => index - 1);
+  const usedAfter = new Set<number>();
+  const chosenAfter: number[] = [];
+
+  for (const ratio of targetRatios) {
+    const idealAfter = clampBlockAfter(Math.round(ratio * blocks.length) - 1, blocks.length);
+    const availableH2 = candidateH2After.filter((after) => !usedAfter.has(after));
+
+    let picked: number | undefined;
+    if (availableH2.length > 0) {
+      picked = availableH2.reduce((best, candidate) =>
+        Math.abs(candidate - idealAfter) < Math.abs(best - idealAfter) ? candidate : best
+      );
+    } else {
+      picked = pickNearestFreeBlockAfter(idealAfter, blocks.length, usedAfter);
+    }
+
+    if (picked === undefined) break;
+    usedAfter.add(picked);
+    chosenAfter.push(picked);
+  }
+
+  chosenAfter.sort((a, b) => a - b);
+
+  const tagAt = (index: number): string => blocks[index]?.tagName?.toLowerCase() ?? "";
+
+  const findSectionHeading = (insertAfterBlockIndex: number): string => {
+    const next = blocks[insertAfterBlockIndex + 1];
+    if (next && tagAt(insertAfterBlockIndex + 1) === "h2") {
+      const heading = cleanPromptText($(next).text(), PROMPT_MAX_SECTION_HEADING);
+      if (heading) return heading;
+    }
+    for (let i = insertAfterBlockIndex; i >= 0; i--) {
+      const block = blocks[i];
+      if (block && tagAt(i) === "h2") {
+        const heading = cleanPromptText($(block).text(), PROMPT_MAX_SECTION_HEADING);
+        if (heading) return heading;
+      }
+    }
+    return "";
+  };
+
+  const findSectionExcerpt = (insertAfterBlockIndex: number): string => {
+    for (let i = insertAfterBlockIndex + 1; i < blocks.length; i++) {
+      const block = blocks[i];
+      if (block && tagAt(i) === "p") {
+        const text = cleanPromptText($(block).text(), PROMPT_MAX_SECTION_EXCERPT);
+        if (text) return text;
+      }
+    }
+    for (let i = insertAfterBlockIndex; i >= 0; i--) {
+      const block = blocks[i];
+      if (block && tagAt(i) === "p") {
+        const text = cleanPromptText($(block).text(), PROMPT_MAX_SECTION_EXCERPT);
+        if (text) return text;
+      }
+    }
+    return "";
+  };
+
+  return chosenAfter.map((insertAfterBlockIndex, idx) => ({
+    slotIndex: idx + 1,
+    insertAfterBlockIndex,
+    sectionHeading: findSectionHeading(insertAfterBlockIndex),
+    sectionExcerpt: findSectionExcerpt(insertAfterBlockIndex),
+  }));
+}
+
+function clampBlockAfter(value: number, blockCount: number): number {
+  return Math.max(0, Math.min(blockCount - 2, value));
+}
+
+function pickNearestFreeBlockAfter(
+  ideal: number,
+  blockCount: number,
+  used: Set<number>
+): number | undefined {
+  if (!used.has(ideal)) return ideal;
+  for (let delta = 1; delta < blockCount; delta++) {
+    if (ideal - delta >= 0 && !used.has(ideal - delta)) return ideal - delta;
+    if (ideal + delta <= blockCount - 2 && !used.has(ideal + delta)) return ideal + delta;
+  }
+  return undefined;
+}
+
+/**
+ * Kontekstowy prompt dla zdjęcia śródtekstowego — zróżnicowane ujęcie względem okładki i innych slotów.
+ */
+export function buildInlineImagePrompt(input: {
+  title: string;
+  category: Category;
+  techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
+  sectionHeading?: string;
+  sectionExcerpt?: string;
+  slotIndex: number;
+}): string {
+  const scene =
+    (CATEGORY_IMAGE_SCENES as Record<string, string | undefined>)[input.category] ?? DEFAULT_IMAGE_SCENE;
+  const title = cleanPromptText(input.title, PROMPT_MAX_TITLE);
+  const heading = cleanPromptText(input.sectionHeading, PROMPT_MAX_SECTION_HEADING);
+  const excerpt = cleanPromptText(input.sectionExcerpt, PROMPT_MAX_SECTION_EXCERPT);
+  const details = [input.techSummary?.podmiot, input.techSummary?.technologia, input.techSummary?.cel_wdrozenia]
+    .map((value) => cleanPromptText(value, PROMPT_MAX_FIELD))
+    .filter((value) => value.length > 0)
+    .join("; ");
+
+  const framing =
+    input.slotIndex === 1
+      ? "Shot framing: close-up technical detail photograph focusing on the specific equipment, sensor, or field process described in the section."
+      : input.slotIndex === 2
+        ? "Shot framing: wider documentary field scene showing operational deployment and real-world agricultural scale."
+        : "Shot framing: complementary documentary angle of the agricultural technology in active use.";
+
+  return [
+    IMAGE_STYLE,
+    framing,
+    `Sector: ${scene}.`,
+    `Topic: ${title || "modern agriculture technology"}.`,
+    heading ? `Section focus: ${heading}.` : "",
+    excerpt ? `Context: ${excerpt}.` : "",
+    details ? `Key elements: ${details}.` : "",
+    IMAGE_CONSTRAINTS,
+  ]
+    .filter((line) => line.length > 0)
+    .join(" ");
+}
+
+/**
+ * Unikalny, zwięzły atrybut `alt` dla zdjęcia śródtekstowego (różny od samego `title`, <= 140 znaków).
+ */
+export function buildInlineImageAlt(input: {
+  title: string;
+  sectionHeading?: string;
+  slotIndex: number;
+}): string {
+  const title = cleanPromptText(input.title, ALT_MAX_LENGTH);
+  const heading = cleanPromptText(input.sectionHeading, ALT_MAX_LENGTH);
+
+  if (heading && heading.toLowerCase() !== title.toLowerCase()) {
+    const combined = title ? `${heading} — ${title}` : heading;
+    return combined.slice(0, ALT_MAX_LENGTH).trim();
+  }
+
+  const suffix = ` — ilustracja ${input.slotIndex}`;
+  if (title) {
+    const base = title.slice(0, Math.max(0, ALT_MAX_LENGTH - suffix.length)).trimEnd();
+    return `${base}${suffix}`;
+  }
+  return `Ilustracja do artykułu (${input.slotIndex})`;
+}
+
+/**
+ * Idempotentne wstrzykiwanie zdjęć śródtekstowych po wskazanych blokach top-level (`cheerio`).
+ * Usuwa istniejące `figure.article-inline-figure`, waliduje URL (`https:` bez credentials)
+ * i escapuje atrybuty HTML (`src`, `alt`).
+ */
+export function injectInlineImages(
+  html: string,
+  images: Array<{ insertAfterBlockIndex: number; url: string; alt: string }>
+): string {
+  const $ = cheerio.load(html || "", null, false);
+  $("figure.article-inline-figure").remove();
+
+  const blocks = $.root().children(INLINE_BLOCK_SELECTOR).toArray();
+  const seenIndices = new Set<number>();
+  const valid = images
+    .filter((image) => {
+      if (!isSafeInlineImageUrl(image.url)) return false;
+      if (!Number.isInteger(image.insertAfterBlockIndex)) return false;
+      if (image.insertAfterBlockIndex < 0 || image.insertAfterBlockIndex >= blocks.length) return false;
+      if (seenIndices.has(image.insertAfterBlockIndex)) return false;
+      seenIndices.add(image.insertAfterBlockIndex);
+      return true;
+    })
+    .sort((a, b) => b.insertAfterBlockIndex - a.insertAfterBlockIndex);
+
+  for (const image of valid) {
+    const safeSrc = escapeHtmlAttr(image.url.trim());
+    const safeAlt = escapeHtmlAttr(cleanPromptText(image.alt, ALT_MAX_LENGTH));
+    const figure = `<figure class="article-inline-figure"><img src="${safeSrc}" alt="${safeAlt}" width="${IMAGE_WIDTH}" height="${IMAGE_HEIGHT}" loading="lazy" decoding="async" /></figure>`;
+    $(blocks[image.insertAfterBlockIndex]!).after(figure);
+  }
+
+  return $.html();
+}
+
+function isSafeInlineImageUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  if (parsed.username !== "" || parsed.password !== "") return false;
+  return true;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Redakcja błędów mediów przed logowaniem JSONL (zamyka DR-7):
+ * usuwa jawne sekrety, Basic Auth z URL, query params z kluczami oraz nagłówki `Authorization`/`Key`.
+ */
+export function redactMediaError(error: unknown, secrets: Array<string | undefined> = []): string {
+  let text = error instanceof Error ? error.message : String(error ?? "nieznany błąd");
+
+  const secretValues = Array.from(
+    new Set(
+      secrets
+        .map((secret) => (typeof secret === "string" ? secret.trim() : ""))
+        .filter((secret) => secret.length > 0)
+    )
+  ).sort((a, b) => b.length - a.length);
+
+  for (const secret of secretValues) {
+    text = text.split(secret).join("[REDACTED]");
+  }
+
+  text = text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+):([^/\s@?#]+)@/gi, "$1[REDACTED]@")
+    .replace(/(authorization\s*[:=]\s*)(?:bearer|key|basic)\s+[^\s,;]+/gi, "$1[REDACTED]")
+    .replace(/(authorization\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
+    .replace(/(\bKey\s+)[A-Za-z0-9._~:+/=-]{6,}/g, "$1[REDACTED]")
+    .replace(/(x-(?:goog-)?api-key\s*[:=]\s*)[^\s,;]+/gi, "$1[REDACTED]")
+    .replace(/([?&](?:key|api_key|apikey|token|x-api-key)=)[^&\s#]+/gi, "$1[REDACTED]")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!text) return "nieznany błąd";
+  return text.length <= MEDIA_ERROR_MAX_LENGTH ? text : text.slice(0, MEDIA_ERROR_MAX_LENGTH).trimEnd();
 }
 
 /**
@@ -371,38 +702,370 @@ export async function processArticleImage(input: {
     category: input.category,
     techSummary: input.techSummary ?? null,
   });
-  const upload =
-    input.deps?.upload ??
-    ((key: string, body: Buffer, contentType: string) => uploadToR2(key, body, contentType, input.r2));
+  const upload = input.deps?.upload ?? createR2Uploader(input.r2);
+  const secrets = collectMediaSecrets(input.image, input.r2);
 
   try {
-    const raw = input.deps?.generateImage
-      ? await input.deps.generateImage(prompt)
-      : provider === "gemini"
-        ? await generateGeminiImage({
-            prompt,
-            model: input.image?.geminiModel,
-            apiKey: input.image?.geminiApiKey,
-            timeoutMs,
-            generateContent: input.deps?.generateGeminiContent,
-          })
-        : await generateFalImage({
-            prompt,
-            model: input.image?.falModel,
-            apiKey: input.image?.falApiKey,
-            timeoutMs,
-            fetchImpl: input.deps?.fetchImpl,
-          });
-
+    const raw = await generateRawImage({
+      prompt,
+      provider,
+      timeoutMs,
+      image: input.image,
+      deps: input.deps,
+    });
     if (!raw || raw.length === 0) throw new Error("Generator obrazu zwrócił pusty bufor");
 
     const webp = await renderWebp(raw);
     const key = buildArticleImageKey(input.slug, input.sourceUrl);
     const url = await upload(key, webp, "image/webp");
     return { url, via: "ai" };
-  } catch {
-    return { url: fallbackUrl, via: "default" };
+  } catch (error) {
+    return { url: fallbackUrl, via: "default", fallbackReason: redactMediaError(error, secrets) };
   }
+}
+
+/**
+ * Pełny zestaw zdjęć artykułu (okładka + skalowane zdjęcia śródtekstowe):
+ * - Generuje obrazy przez `p-limit(2)`, z osobnym promptem na każdy slot i poszanowaniem `shouldStop`.
+ * - Konwersję `sharp` wykonuje sekwencyjnie (jeden bufor na raz — ochrona RAM na VPS).
+ * - Współdzieli jedną instancję `S3Client` dla wszystkich uploadów artykułu.
+ * - Przy przejściowym błędzie okładki promuje pierwsze udane zdjęcie śródtekstowe na `cover` bez duplikacji.
+ * - Przy permanentnym błędzie konfiguracji/auth (off, brak klucza, brak R2, 401/403) robi fast-fail.
+ */
+export async function processArticleMedia(input: {
+  slug: string;
+  sourceUrl?: string | null;
+  title: string;
+  category: Category;
+  contentHtml: string;
+  techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
+  image?: ImageGenerationConfig;
+  r2?: R2Config;
+  deps?: MediaDeps;
+  shouldStop?: () => boolean;
+}): Promise<ProcessedArticleMedia> {
+  const fallbackUrl = defaultImageFor(input.category, input.r2?.publicBaseUrl);
+  const provider = input.image?.provider ?? DEFAULT_IMAGE_PROVIDER;
+  if (provider === "off") {
+    return {
+      cover: { url: fallbackUrl, via: "default" },
+      contentHtml: input.contentHtml,
+      inlineGenerated: 0,
+      inlineFailed: 0,
+      inlineErrors: [],
+    };
+  }
+
+  const secrets = collectMediaSecrets(input.image, input.r2);
+  const preflightError = checkMediaPreflight(provider, input.image, input.r2, input.deps);
+  if (preflightError) {
+    return {
+      cover: { url: fallbackUrl, via: "default", fallbackReason: redactMediaError(preflightError, secrets) },
+      contentHtml: input.contentHtml,
+      inlineGenerated: 0,
+      inlineFailed: 0,
+      inlineErrors: [],
+    };
+  }
+
+  const timeoutMs = input.image?.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS;
+  const upload = input.deps?.upload ?? createR2Uploader(input.r2);
+  const slots = planInlineImageSlots(input.contentHtml, {
+    minImages: input.image?.minImages,
+    maxImages: input.image?.maxImages,
+  });
+
+  type MediaTask =
+    | { kind: "cover"; key: string; prompt: string }
+    | { kind: "inline"; slot: InlineImageSlot; key: string; prompt: string; alt: string };
+
+  const usedAlts = new Set<string>();
+  const tasks: MediaTask[] = [
+    {
+      kind: "cover",
+      key: buildArticleImageKey(input.slug, input.sourceUrl),
+      prompt: buildEditorialImagePrompt({
+        title: input.title,
+        category: input.category,
+        techSummary: input.techSummary ?? null,
+      }),
+    },
+    ...slots.map((slot): MediaTask => {
+      let alt = buildInlineImageAlt({
+        title: input.title,
+        sectionHeading: slot.sectionHeading,
+        slotIndex: slot.slotIndex,
+      });
+      if (usedAlts.has(alt.toLowerCase())) {
+        const suffix = ` (${slot.slotIndex})`;
+        alt = `${alt.slice(0, Math.max(0, ALT_MAX_LENGTH - suffix.length)).trimEnd()}${suffix}`;
+      }
+      usedAlts.add(alt.toLowerCase());
+      return {
+        kind: "inline",
+        slot,
+        key: buildInlineArticleImageKey(input.slug, input.sourceUrl, slot.slotIndex),
+        prompt: buildInlineImagePrompt({
+          title: input.title,
+          category: input.category,
+          techSummary: input.techSummary ?? null,
+          sectionHeading: slot.sectionHeading,
+          sectionExcerpt: slot.sectionExcerpt,
+          slotIndex: slot.slotIndex,
+        }),
+        alt,
+      };
+    }),
+  ];
+
+  const coverTask = tasks[0]!;
+  const inlineTasks = tasks.slice(1);
+
+  type UploadedResult =
+    | { task: MediaTask; ok: true; url: string }
+    | { task: MediaTask; ok: false; error: string; permanent: boolean };
+
+  // Najpierw wykonujemy okładkę (generate → sharp → upload), aby błędy konfiguracji/auth (401/403/R2)
+  // zrobiły fast-fail bez marnowania wywołań generatora na sloty śródtekstowe.
+  let permanentError: string | null = null;
+  let coverResult: UploadedResult;
+  try {
+    const raw = await generateRawImage({
+      prompt: coverTask.prompt,
+      provider,
+      timeoutMs,
+      image: input.image,
+      deps: input.deps,
+    });
+    if (!raw || raw.length === 0) throw new Error("Generator obrazu zwrócił pusty bufor");
+    const webp = await renderWebp(raw);
+    const url = await upload(coverTask.key, webp, "image/webp");
+    coverResult = { task: coverTask, ok: true, url };
+  } catch (error) {
+    const reason = redactMediaError(error, secrets);
+    const permanent = isPermanentMediaConfigError(error);
+    if (permanent) permanentError = reason;
+    coverResult = { task: coverTask, ok: false, error: reason, permanent };
+  }
+
+  if (permanentError !== null) {
+    return {
+      cover: { url: fallbackUrl, via: "default", fallbackReason: permanentError },
+      contentHtml: input.contentHtml,
+      inlineGenerated: 0,
+      inlineFailed: 0,
+      inlineErrors: [],
+    };
+  }
+
+  const limit = pLimit(INLINE_IMAGE_CONCURRENCY);
+  type GeneratedResult =
+    | { task: MediaTask; ok: true; raw: Buffer }
+    | { task: MediaTask; ok: false; error: string; permanent: boolean; skipped?: boolean };
+
+  const generatedInlines = await Promise.all(
+    inlineTasks.map((task) =>
+      limit(async (): Promise<GeneratedResult> => {
+        if (permanentError !== null) {
+          return { task, ok: false, error: permanentError, permanent: true, skipped: true };
+        }
+        if (input.shouldStop?.()) {
+          return { task, ok: false, error: "Pominięto zdjęcie śródtekstowe (soft deadline)", permanent: false, skipped: true };
+        }
+        try {
+          const raw = await generateRawImage({
+            prompt: task.prompt,
+            provider,
+            timeoutMs,
+            image: input.image,
+            deps: input.deps,
+          });
+          if (!raw || raw.length === 0) throw new Error("Generator obrazu zwrócił pusty bufor");
+          return { task, ok: true, raw };
+        } catch (error) {
+          const reason = redactMediaError(error, secrets);
+          const permanent = isPermanentMediaConfigError(error);
+          if (permanent && permanentError === null) permanentError = reason;
+          return { task, ok: false, error: reason, permanent };
+        }
+      })
+    )
+  );
+
+  // Sekwencyjna konwersja sharp + upload R2 (jeden bufor na raz — ochrona RAM).
+  const inlineResults: UploadedResult[] = [];
+  for (const item of generatedInlines) {
+    if (!item.ok) {
+      inlineResults.push(item);
+      continue;
+    }
+    if (permanentError !== null) {
+      inlineResults.push({ task: item.task, ok: false, error: permanentError, permanent: true });
+      continue;
+    }
+    try {
+      const webp = await renderWebp(item.raw);
+      const url = await upload(item.task.key, webp, "image/webp");
+      inlineResults.push({ task: item.task, ok: true, url });
+    } catch (error) {
+      const reason = redactMediaError(error, secrets);
+      const permanent = isPermanentMediaConfigError(error);
+      if (permanent && permanentError === null) permanentError = reason;
+      inlineResults.push({ task: item.task, ok: false, error: reason, permanent });
+    }
+  }
+
+  const inlineErrors: string[] = [];
+  let inlineFailed = 0;
+
+  const successfulInlines: Array<{ slot: InlineImageSlot; url: string; alt: string }> = [];
+  for (const result of inlineResults) {
+    if (result.task.kind !== "inline") continue;
+    if (result.ok) {
+      successfulInlines.push({ slot: result.task.slot, url: result.url, alt: result.task.alt });
+    } else {
+      inlineFailed += 1;
+      inlineErrors.push(result.error);
+    }
+  }
+
+  let cover: ProcessedImage;
+  let inlinesToInject = successfulInlines;
+
+  if (coverResult.ok) {
+    cover = { url: coverResult.url, via: "ai" };
+  } else if (!coverResult.permanent && successfulInlines.length > 0) {
+    // Promocja okładki (decyzja 4A): pierwsze udane zdjęcie śródtekstowe wchodzi na okładkę bez duplikacji w treści.
+    const sorted = [...successfulInlines].sort((a, b) => a.slot.slotIndex - b.slot.slotIndex);
+    const promoted = sorted[0]!;
+    cover = { url: promoted.url, via: "ai" };
+    inlinesToInject = sorted.slice(1);
+  } else {
+    cover = { url: fallbackUrl, via: "default", fallbackReason: coverResult.error };
+  }
+
+  const contentHtml =
+    inlinesToInject.length > 0
+      ? injectInlineImages(
+          input.contentHtml,
+          inlinesToInject.map((item) => ({
+            insertAfterBlockIndex: item.slot.insertAfterBlockIndex,
+            url: item.url,
+            alt: item.alt,
+          }))
+        )
+      : input.contentHtml;
+
+  return {
+    cover,
+    contentHtml,
+    inlineGenerated: inlinesToInject.length,
+    inlineFailed,
+    inlineErrors,
+  };
+}
+
+async function generateRawImage(input: {
+  prompt: string;
+  provider: Exclude<ImageProvider, "off">;
+  timeoutMs: number;
+  image?: ImageGenerationConfig;
+  deps?: MediaDeps;
+}): Promise<Buffer> {
+  if (input.deps?.generateImage) return input.deps.generateImage(input.prompt);
+  if (input.provider === "gemini") {
+    return generateGeminiImage({
+      prompt: input.prompt,
+      model: input.image?.geminiModel,
+      apiKey: input.image?.geminiApiKey,
+      timeoutMs: input.timeoutMs,
+      generateContent: input.deps?.generateGeminiContent,
+    });
+  }
+  return generateFalImage({
+    prompt: input.prompt,
+    model: input.image?.falModel,
+    apiKey: input.image?.falApiKey,
+    timeoutMs: input.timeoutMs,
+    fetchImpl: input.deps?.fetchImpl,
+  });
+}
+
+function collectMediaSecrets(image?: ImageGenerationConfig, r2?: R2Config): Array<string | undefined> {
+  return [
+    image?.geminiApiKey,
+    image?.falApiKey,
+    r2?.accessKeyId,
+    r2?.secretAccessKey,
+    process.env.GEMINI_API_KEY,
+    process.env.FAL_API_KEY,
+    process.env.R2_ACCESS_KEY_ID,
+    process.env.R2_SECRET_ACCESS_KEY,
+  ];
+}
+
+function checkMediaPreflight(
+  provider: Exclude<ImageProvider, "off">,
+  image?: ImageGenerationConfig,
+  r2?: R2Config,
+  deps?: MediaDeps
+): string | null {
+  if (!deps?.generateImage) {
+    if (provider === "gemini") {
+      const apiKey = (image?.geminiApiKey ?? process.env.GEMINI_API_KEY ?? "").trim();
+      if (!apiKey) return "Brak GEMINI_API_KEY";
+    } else {
+      const apiKey = (image?.falApiKey ?? process.env.FAL_API_KEY ?? "").trim();
+      if (!apiKey) return "Brak FAL_API_KEY";
+      const model = image?.falModel?.trim() || DEFAULT_FAL_IMAGE_MODEL;
+      if (!isValidFalModel(model)) return `Nieprawidłowa nazwa modelu fal.ai: ${model}`;
+    }
+  }
+  if (!deps?.upload) {
+    const resolved = resolveR2Config(r2);
+    if (!resolved) {
+      return "Brak konfiguracji R2 (R2_ENDPOINT/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY)";
+    }
+  }
+  return null;
+}
+
+function isPermanentMediaConfigError(error: unknown): boolean {
+  if (error && typeof error === "object") {
+    const record = error as {
+      status?: unknown;
+      statusCode?: unknown;
+      code?: unknown;
+      Code?: unknown;
+      name?: unknown;
+      $metadata?: { httpStatusCode?: unknown };
+    };
+    for (const status of [record.status, record.statusCode, record.code, record.$metadata?.httpStatusCode]) {
+      if (status === 401 || status === 403) return true;
+    }
+    const permanentCodePattern =
+      /^(?:AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|Unauthorized|PERMISSION_DENIED|UNAUTHENTICATED|API_KEY_INVALID)$/i;
+    for (const value of [record.name, record.code, record.Code]) {
+      if (typeof value === "string" && permanentCodePattern.test(value.trim())) return true;
+    }
+  }
+
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (
+    /Brak GEMINI_API_KEY|Brak FAL_API_KEY|Brak konfiguracji R2|Nieprawidłowa nazwa modelu fal\.ai/i.test(message)
+  ) {
+    return true;
+  }
+  if (/\b(?:HTTP\s*|status[:\s]+|code[:\s]+)(?:401|403)\b/i.test(message)) return true;
+  if (/"(?:code|status)"\s*:\s*"?(?:401|403)"?/i.test(message)) return true;
+  if (
+    /\b(?:401\s+Unauthorized|403\s+Forbidden|Access\s*Denied|InvalidAccessKeyId|SignatureDoesNotMatch|Unauthorized|UNAUTHENTICATED|PERMISSION_DENIED|API_KEY_INVALID)\b/i.test(
+      message
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Konwersja do 1200×675 webp q80 (cover, attention) — bez zapisu na dysk. */
@@ -413,6 +1076,73 @@ export async function renderWebp(input: Buffer): Promise<Buffer> {
     .toBuffer();
 }
 
+function resolveR2Config(config: R2Config = {}) {
+  const endpoint = config.endpoint ?? process.env.R2_ENDPOINT;
+  const bucket = config.bucket ?? process.env.R2_BUCKET;
+  const accessKeyId = config.accessKeyId ?? process.env.R2_ACCESS_KEY_ID;
+  const secretAccessKey = config.secretAccessKey ?? process.env.R2_SECRET_ACCESS_KEY;
+  if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) return null;
+  const base = (config.publicBaseUrl ?? process.env.R2_PUBLIC_BASE_URL ?? MEDIA_BASE).replace(/\/$/, "");
+  return { endpoint, bucket, accessKeyId, secretAccessKey, base };
+}
+
+/**
+ * Tworzy uploader R2 współdzielący jedną instancję `S3Client` dla wszystkich obrazów artykułu.
+ */
+export function createR2Uploader(
+  config: R2Config = {}
+): (key: string, body: Buffer, contentType: string) => Promise<string> {
+  let clientPromise: Promise<{
+    client: { send: (command: unknown) => Promise<unknown> };
+    PutObjectCommand: new (input: {
+      Bucket: string;
+      Key: string;
+      Body: Buffer;
+      ContentType: string;
+      CacheControl: string;
+    }) => unknown;
+    bucket: string;
+    base: string;
+  }> | null = null;
+
+  return async (key: string, body: Buffer, contentType: string): Promise<string> => {
+    const resolved = resolveR2Config(config);
+    if (!resolved) {
+      throw new Error("Brak konfiguracji R2 (R2_ENDPOINT/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY)");
+    }
+    if (!clientPromise) {
+      clientPromise = import("@aws-sdk/client-s3").then(({ S3Client, PutObjectCommand }) => ({
+        client: new S3Client({
+          region: "auto",
+          endpoint: resolved.endpoint,
+          credentials: { accessKeyId: resolved.accessKeyId, secretAccessKey: resolved.secretAccessKey },
+        }) as unknown as { send: (command: unknown) => Promise<unknown> },
+        PutObjectCommand: PutObjectCommand as unknown as new (input: {
+          Bucket: string;
+          Key: string;
+          Body: Buffer;
+          ContentType: string;
+          CacheControl: string;
+        }) => unknown,
+        bucket: resolved.bucket,
+        base: resolved.base,
+      }));
+    }
+
+    const { client, PutObjectCommand, bucket, base } = await clientPromise;
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: body,
+        ContentType: contentType,
+        CacheControl: "public, max-age=31536000, immutable",
+      })
+    );
+    return `${base}/${key}`;
+  };
+}
+
 /** Upload do R2 (S3 API) — wspólny dla artykułów i defaultów kategorii. */
 export async function uploadToR2(
   key: string,
@@ -420,26 +1150,5 @@ export async function uploadToR2(
   contentType: string,
   config: R2Config = {}
 ): Promise<string> {
-  const endpoint = config.endpoint ?? process.env.R2_ENDPOINT;
-  const bucket = config.bucket ?? process.env.R2_BUCKET;
-  const accessKeyId = config.accessKeyId ?? process.env.R2_ACCESS_KEY_ID;
-  const secretAccessKey = config.secretAccessKey ?? process.env.R2_SECRET_ACCESS_KEY;
-  if (!endpoint || !bucket || !accessKeyId || !secretAccessKey) {
-    throw new Error("Brak konfiguracji R2 (R2_ENDPOINT/R2_BUCKET/R2_ACCESS_KEY_ID/R2_SECRET_ACCESS_KEY)");
-  }
-
-  const { S3Client, PutObjectCommand } = await import("@aws-sdk/client-s3");
-  const client = new S3Client({ region: "auto", endpoint, credentials: { accessKeyId, secretAccessKey } });
-  await client.send(
-    new PutObjectCommand({
-      Bucket: bucket,
-      Key: key,
-      Body: body,
-      ContentType: contentType,
-      CacheControl: "public, max-age=31536000, immutable",
-    })
-  );
-
-  const base = (config.publicBaseUrl ?? process.env.R2_PUBLIC_BASE_URL ?? MEDIA_BASE).replace(/\/$/, "");
-  return `${base}/${key}`;
+  return createR2Uploader(config)(key, body, contentType);
 }

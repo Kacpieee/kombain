@@ -1118,6 +1118,29 @@ img {
   color: var(--color-ink-strong);
 }
 
+.article-body figure {
+  margin: 1.5rem 0;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-section);
+}
+
+.article-body figure img {
+  inline-size: 100%;
+  block-size: auto;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+}
+
+.article-body figcaption {
+  padding: 0.65rem 0.9rem;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  border-block-start: 1px solid var(--color-border);
+}
+
 .article-footer {
   max-inline-size: var(--measure);
   margin-block-start: 2rem;
@@ -1606,6 +1629,7 @@ img {
   .card-badge,
   .category-tile,
   .article-surface,
+  .article-body figure,
   .external-refs,
   .external-refs-link,
   .pagination-page,

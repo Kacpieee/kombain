@@ -205,6 +205,13 @@ describe("mapowanie i normalizacja", () => {
     expect(estimateReadingTime(`<p>${"słowo ".repeat(650)}</p>`)).toBe(4);
     expect(formatReadingTime(4)).toBe("4 min czytania");
   });
+
+  it("stripHtmlText wycina bloki <figure> wraz z <figcaption> z excerpt i czasu czytania", () => {
+    const html = `<p>Krótki wstęp o dronach.</p><figure class="article-inline-figure"><img src="https://media.kombain.pl/x.webp" alt="Opis obrazka" /><figcaption>${"podpis ".repeat(250)}</figcaption></figure><p>Zakończenie.</p>`;
+    expect(excerpt(html, 200)).toBe("Krótki wstęp o dronach. Zakończenie.");
+    expect(excerpt(html, 200)).not.toContain("podpis");
+    expect(estimateReadingTime(html)).toBe(1);
+  });
 });
 
 describe("obrazy i fallback kategorii", () => {
