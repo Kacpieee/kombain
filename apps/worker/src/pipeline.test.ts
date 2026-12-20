@@ -1435,4 +1435,32 @@ describe("processArticle — synteza wieloźródłowa", () => {
     }
     expect(deps.save).not.toHaveBeenCalled();
   });
+
+  it("propaguje researchFailed: true przy błędzie researchu (published, draft, dry-run)", async () => {
+    const failedResearch = async () => ({ status: "error" as const, error: "429 limit" });
+
+    const pub = await processArticle(POOL, CANDIDATE, base({ research: failedResearch }));
+    expect(pub.status).toBe("published");
+    if (pub.status === "published") expect(pub.researchFailed).toBe(true);
+
+    const dry = await processArticle(POOL, CANDIDATE, base({ persist: false, research: failedResearch }));
+    expect(dry.status).toBe("dry_run");
+    if (dry.status === "dry_run") expect(dry.researchFailed).toBe(true);
+
+    const drf = await processArticle(
+      POOL,
+      CANDIDATE,
+      base({
+        research: failedResearch,
+        synthesize: async () => ({ status: "error" as const, error: "LLM timeout" }),
+        save: vi.fn(async () => ({ status: "draft" as const, articleId: "a1", slug: "s1" })),
+      })
+    );
+    expect(drf.status).toBe("draft");
+    if (drf.status === "draft") expect(drf.researchFailed).toBe(true);
+
+    const ok = await processArticle(POOL, CANDIDATE, base());
+    expect(ok.status).toBe("published");
+    if (ok.status === "published") expect(ok.researchFailed).toBeUndefined();
+  });
 });

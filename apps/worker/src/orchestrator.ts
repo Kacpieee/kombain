@@ -64,6 +64,9 @@ export interface RunReport {
   errors: string[];
   fallback_used: number;
   image_fallback_used: number;
+  research_failed: number;
+  /** Udział `draft / (published + draft)` zaokrąglony do 2 miejsc po przecinku (`0`, gdy brak obu). */
+  draft_rate: number;
   source_errors: number;
   verify_confirmed: number;
   verify_refuted: number;
@@ -220,6 +223,8 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     errors: [],
     fallback_used: 0,
     image_fallback_used: 0,
+    research_failed: 0,
+    draft_rate: 0,
     source_errors: 0,
     verify_confirmed: 0,
     verify_refuted: 0,
@@ -549,6 +554,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
 
   const finish = async (out: RunReport): Promise<RunReport> => {
     out.finished_at = now().toISOString();
+    out.draft_rate = computeDraftRate(out.published, out.draft);
     log({ event: "run_summary", ...out });
 
     if (!isDry) {
@@ -930,6 +936,12 @@ function countRepair(
   else report.repair_failed += 1;
 }
 
+function computeDraftRate(published: number, draft: number): number {
+  const total = published + draft;
+  if (total <= 0) return 0;
+  return Math.round((draft / total) * 100) / 100;
+}
+
 function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
   switch (outcome.status) {
     case "published":
@@ -937,6 +949,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
       report.fallback_used += outcome.extraFallbacks ?? 0;
       if (outcome.imageVia === "default") report.image_fallback_used += 1;
+      if (outcome.researchFailed) report.research_failed += 1;
       countVerify(report, outcome.verify);
       countRepair(report, outcome.repairAttempts, outcome.repaired, true);
       break;
@@ -944,6 +957,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
       report.draft += 1;
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
       report.fallback_used += outcome.extraFallbacks ?? 0;
+      if (outcome.researchFailed) report.research_failed += 1;
       countVerify(report, outcome.verify);
       countRepair(report, outcome.repairAttempts, outcome.repaired, false);
       break;
@@ -961,6 +975,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
       report.dry_run += 1;
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
       report.fallback_used += outcome.extraFallbacks ?? 0;
+      if (outcome.researchFailed) report.research_failed += 1;
       countVerify(report, outcome.review?.verify);
       countRepair(
         report,

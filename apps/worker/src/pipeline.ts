@@ -67,6 +67,8 @@ export type ArticleOutcome =
       repairedClaims?: string[];
       /** Ile dodatkowych źródeł wymagało fallbacku HTML (via !== "direct"). */
       extraFallbacks?: number;
+      /** `true`, gdy research zakończył się błędem i artykuł powstał bez briefu. */
+      researchFailed?: boolean;
     }
   | {
       status: "draft";
@@ -79,6 +81,7 @@ export type ArticleOutcome =
       repaired?: boolean;
       repairedClaims?: string[];
       extraFallbacks?: number;
+      researchFailed?: boolean;
     }
   | { status: "rejected"; articleId: string | null; via: string | null }
   | { status: "dropped"; reason: "url_duplicate" | "semantic_duplicate" | "rejected_exists" }
@@ -92,6 +95,7 @@ export type ArticleOutcome =
       via: string | null;
       extraFallbacks?: number;
       externalRefs?: ArticleExternalRef[];
+      researchFailed?: boolean;
     };
 
 export interface PipelineOverrides {
@@ -244,8 +248,9 @@ export async function processArticle(
   }
 
   const brief = await callResearch({ title: originalTitle, text: sourceText, category });
+  const researchFailed = brief.status === "error";
   const researchFacts = brief.status === "ok" ? brief.facts : [];
-  if (brief.status === "error" && persist && overrides.notify) {
+  if (researchFailed && persist && overrides.notify) {
     await overrides.notify(`⚠️ research fallback: ${brief.error}`);
   }
   // Ten sam tekst wieloźródłowy widzi Redaktor i review (R2/R3, hasProof, coveredByResearch, repair guard).
@@ -277,6 +282,7 @@ export async function processArticle(
         via,
         extraFallbacks,
         externalRefs: draftRefs,
+        ...(researchFailed ? { researchFailed: true } : {}),
       };
     }
 
@@ -297,7 +303,14 @@ export async function processArticle(
     });
 
     if (saved.status === "draft") {
-      return { status: "draft", articleId: saved.articleId, slug: saved.slug, via, extraFallbacks };
+      return {
+        status: "draft",
+        articleId: saved.articleId,
+        slug: saved.slug,
+        via,
+        extraFallbacks,
+        ...(researchFailed ? { researchFailed: true } : {}),
+      };
     }
     return persistFailure(saved.status, "reason" in saved ? saved.reason : undefined);
   }
@@ -343,6 +356,7 @@ export async function processArticle(
         via,
         extraFallbacks,
         externalRefs,
+        ...(researchFailed ? { researchFailed: true } : {}),
       };
     }
 
@@ -373,6 +387,7 @@ export async function processArticle(
         repaired: reviewed.repaired,
         repairedClaims: reviewed.repairedClaims,
         extraFallbacks,
+        ...(researchFailed ? { researchFailed: true } : {}),
       };
     }
     return persistFailure(saved.status);
@@ -387,6 +402,7 @@ export async function processArticle(
       via,
       extraFallbacks,
       externalRefs,
+      ...(researchFailed ? { researchFailed: true } : {}),
     };
   }
 
@@ -452,6 +468,7 @@ export async function processArticle(
       repaired: reviewed.repaired,
       repairedClaims: reviewed.repairedClaims,
       extraFallbacks,
+      ...(researchFailed ? { researchFailed: true } : {}),
     };
   }
   return persistFailure(saved.status);

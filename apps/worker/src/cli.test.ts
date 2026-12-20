@@ -20,6 +20,8 @@ const REPORT: RunReport = {
   errors: [],
   fallback_used: 0,
   image_fallback_used: 0,
+  research_failed: 0,
+  draft_rate: 0,
   source_errors: 0,
   verify_confirmed: 0,
   verify_refuted: 0,

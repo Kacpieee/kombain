@@ -2286,4 +2286,39 @@ describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
     });
     expect(reportErr.errors).toEqual([]);
   });
+
+  it("run_summary zlicza research_failed i wylicza draft_rate (published vs draft)", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const responses: ArticleOutcome[] = [
+      { status: "published", articleId: "a1", slug: "s1", via: "direct", imageVia: "ai", researchFailed: true },
+      { status: "draft", articleId: "a2", slug: "s2", via: "direct", researchFailed: true },
+    ];
+    let idx = 0;
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: async () => ({
+        sourceId: "s1",
+        type: "rss" as const,
+        candidates: [candidate("s1", "https://x/1"), candidate("s1", "https://x/2")],
+        error: null,
+      }),
+      process: async () => responses[idx++]!,
+      log: (event) => events.push(event),
+    });
+
+    expect(report.research_failed).toBe(2);
+    expect(report.draft_rate).toBe(0.5);
+    const summary = events.find((event) => event.event === "run_summary");
+    expect(summary).toMatchObject({ research_failed: 2, draft_rate: 0.5 });
+
+    const emptyReport = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [],
+      log: () => {},
+    });
+    expect(emptyReport.research_failed).toBe(0);
+    expect(emptyReport.draft_rate).toBe(0);
+  });
 });

@@ -11,7 +11,6 @@
 
 ## KIEDYŚ (luźne, bez terminów — nie ruszać bez zmiany werdyktu)
 
-- [ ] OPT: licznik `research_failed` + `draft_rate` w `run_summary` (research ma dziś tylko alert, brak licznika) — `[FAST]`
 - [ ] OPT: M2M alias „tags” w Directusie (edycja tagów w widoku artykułu) — `[FAST]`
 - [ ] OPT: bramka R3 — wymóg encji nieliczbowej i ≥2 rdzenie spoza top-100 PL (FP) — `[FAST]`
 - [ ] OPT: metryki R3 — `fetch_attempts/fetch_fail` — `[FAST]`

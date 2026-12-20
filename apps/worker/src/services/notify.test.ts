@@ -97,6 +97,17 @@ describe("formatRunSummary — nowe liczniki", () => {
   it("stary raport (bez nowych pól) formatuje się bez zmian", () => {
     const text = formatRunSummary(REPORT, 1000);
     expect(text).toContain("fallback scrape: 2 | fallback obraz: 1");
+    expect(text).not.toContain("research fail");
+  });
+
+  it("pokazuje draft rate (%) oraz research fail przy niezerowych wartościach", () => {
+    const text = formatRunSummary({ ...REPORT, published: 1, draft: 1, draft_rate: 0.5, research_failed: 2 }, 1000);
+    expect(text).toContain("draft rate: 50%");
+    expect(text).toContain("research fail: 2");
+
+    const zero = formatRunSummary({ ...REPORT, published: 0, draft: 0, draft_rate: 0, research_failed: 0 }, 1000);
+    expect(zero).not.toContain("draft rate:");
+    expect(zero).not.toContain("research fail");
   });
 });
 
