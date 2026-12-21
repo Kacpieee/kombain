@@ -1,116 +1,63 @@
-# AGENTS.md — kombain.pl (automatyzacja AgTech bez n8n)
+<!-- harness-version: 2.0 -->
+# AGENTS.md — uniwersalna instrukcja operacyjna
 
-Jesteś agentem kodującym w monorepo **kombain.pl**.
-Budujesz i rozwijasz deterministyczny pipeline TypeScript + frontend Astro SSR zastępujący `Stary workflow - baza/master workflow.txt` + `worker.txt`.
+## 1. Role, tryby pracy i granice
+- **Architekt (człowiek):** decyzje produktowe/architektoniczne, priorytety `TERAZ`/`KIEDYŚ`, akceptacja, dobór składu modeli na sesję.
+- **Tryb Orkiestracyjny (domyślny w środowiskach z delegacją):** główny agent = **Orkiestrator** (rozmowa, `/shape`, `docs/plans.md`, `STATUS.md`, `dlugi-i-ryzyka.md`, delegacja, niezależne `verify.py`, commit, raport). **Orkiestrator nie pisze kodu produkcyjnego i nie czyta diffów/kodu** (wyjątek: pliki procesu `docs/*` i `scripts/verify.py` przy konfiguracji; odczyt kodu wyłącznie przy `BLOCKED`/`ESCALATE` lub Rundzie 3/3).
+- **Tryb Solo-Builder:** wyłącznie na jawne życzenie Architekta albo po jego akceptacji, gdy środowisko nie obsługuje delegacji (wtedy główny agent sam realizuje kod i proces).
 
-Źródło prawdy funkcjonalnej: **wyłącznie** `Dokumentacja Techniczna Projektu kombain.pl.md` (§3 DDL, §4 pipeline, §5 monorepo, §6 roadmap).
-Źródło reverse-engineeringu: `Stary workflow - baza/*.txt` (10 nodów mastera, 27 nodów workera — nie kopiować bugów 1:1, patrz §2).
-Kolejka pracy: `docs/plans.md` (najwyższy `TERAZ`) + `docs/STATUS.md` (dziennik) + `docs/dlugi_i_ryzyka.md` (rejestr nieblokujących `DR-N`). Jeden task na raz.
+## 2. Preflight sesji i routing modeli (tool-agnostic)
+1. Wykryj dostępne w bieżącym środowisku narzędzie delegacji i sprawdź realną listę providerów/modeli/profili (lub dostępnych komend CLI).
+2. Zmapuj role wskazane przez Architekta (`Orkiestrator`, `Shaper`, `Coder`, `Reviewer`) na realne identyfikatory i wypisz 1-linijkowe potwierdzenie składu + transportu.
+3. **Brak dopasowania, niejednoznaczna nazwa lub brak delegacji → STOP:** pokaż realnie dostępne opcje i poproś Architekta o decyzję (**zakaz zgadywania i cichego fallbacku**).
+4. **Izolacja i katalog roboczy:** `Shaper` na tym samym modelu co Orkiestrator działa w bieżącej sesji (read-only), na innym jako subagent; `Reviewer` ZAWSZE działa jako **świeża sesja read-only**. `Coder` i `Reviewer` pracują sekwencyjnie w **tym samym katalogu roboczym / worktree**.
+5. **Wymóg `.git`:** Tryb Orkiestracyjny wymaga repozytorium `.git` — jeśli go brak, zapytaj Architekta o `git init` przed delegacją.
 
-> [!CAUTION]
-> **Katalogi archiwalne/referencyjne (ignorowane w Git):** `Harness-base/` (wzorzec z innego projektu) oraz `kombain pliki/` (stare materiały strony) nie są źródłem prawdy dla zadań domenowych — nie otwieraj ich ani nie kopiuj z nich kodu podczas codziennych tasków.
+## 3. Bootstrap sesji (ZAWSZE w tej kolejności)
+1. `AGENTS.md` → 2. `docs/project.md` → 3. `docs/STATUS.md` → 4. `docs/plans.md` → 5. `git log -5` + `git status` (jeśli repo istnieje).
 
-### Środowiska dev-harness vs runtime VPS
-- **Dev-harness (lokalnie, 3 niezależne tryby + zachowane `.opencode/`):**
-  1. **Samo Antigravity (`agy`)** — `.agents/plugins/kombain-harness/` (`/next`, `/fast`, `/core`, `/shape`, `/review`, `/verify`, `/verify-db`, `/pomoc`).
-  2. **Samo Mistral Vibe (`vibe`)** — `.vibe/` (DeepSeek V4.1-Flash-1017 `high`, te same komendy `/`).
-  3. **Mix w Herdr (`agy` + `vibe`)** — `.agents/plugins/kombain-herdr-vibe/` (**Gemini 4 Neon High** planuje, kształtuje, weryfikuje i reviewuje; **Mistral Vibe · DeepSeek V4.1-Flash-1017 High** koduje; komendy `/herdr-vibe-*`).
-  Pełny opis: `docs/instrukcja-harness.md`.
-- **Runtime (VPS, poza dev-harnessem):** model decyzyjny (Bramkarz, triage, dystylacja researchu, sędzia R3) — **DeepSeek Chat API (`deepseek-flash`, czyli DeepSeek-V4.1-Flash)** (`DECISION_PROVIDER=deepseek`; rollback `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite`); model redakcyjny i recenzencki (Redaktor, R1, R2, Repair) — Google API (**`gemini-4-hydrogen`**); **research i weryfikacja faktów — DeepSeek Search/Fetch API** (`api.deepseek.com/v1/tools/*`, szeroki zasięg źródeł, fallback SERP przez ScrapingAnt). Review R3 domyślnie DeepSeek Search/Fetch + sędzia DeepSeek; `VERIFY_PROVIDER=gemini` jako rollback na `gemini-4-hydrogen` z groundingiem. Model dev-harnessu Antigravity (Neon 4) NIE jest używany na VPS.
+## 4. Źródła prawdy i precedencja
+Przy konflikcie wygrywa wyższy poziom: (1) jawna decyzja Architekta, (2) zweryfikowany fakt (test, log, wynik na docelowym środowisku), (3) `docs/project.md`, (4) dokumentacja źródłowa / specyfikacja (`read-only`). Konflikt dokumentów = **STOP i eskalacja**; nigdy nie edytuj plików `read-only`.
 
-Remote: `git@github.com:Kacpieee/kombain.git` (SSH). Po każdym tasku: zamknięta pętla `scripts/verify.sh` ↔ `Reviewer` → **1 commit Conventional** → `git push origin`.
+## 5. Kolejka, clean tree i cykl życia (`docs/plans.md`)
+- Bierz wyłącznie najwyższy task z `TERAZ` (1 task naraz). `KIEDYŚ` jest nietykalne; nowy pomysł bez werdyktu → zapytaj `TERAZ` vs `KIEDYŚ`.
+- **`[FAST]`** (niskie ryzyko, lokalne zmiany): krótki brief → implementacja → `verify.py` → `Reviewer`. **`[CORE]`** (rdzeń, dane, bezpieczeństwo, integracje, architektura): analiza wpływu (opcjonalnie `/shape`) + plan weryfikacji/TDD → implementacja → `verify.py` → `Reviewer`.
+- **Wyjątek planistyczny i clean tree:** przed delegacją taska Orkiestrator commituje osobno własne zatwierdzone zmiany w `docs/*` (lub `scripts/verify.py` przy starcie) jako `docs:`/`chore:` bez pętli Coder→Reviewer, a następnie sprawdza `git status --porcelain`. Jakiekolwiek inne niezakomitowane zmiany = **STOP i eskalacja**.
+- **Zamknięcie taska:** po `Approve` właściciel procesu (Orkiestrator / Solo-Builder) usuwa ukończony task z `docs/plans.md` i dopisuje 1 linijkę do `docs/STATUS.md` (dla `Manual proof: wymagany` wpisuje do `Pending manual proof` ze statusem `Done (auto) / Pending manual proof`) w tym samym commicie.
 
----
+## 6. Role (`.agents/roles/`) i protokół Pass-by-Reference
+- **Role:** `coder.md` (implementacja w scope), `reviewer.md` (read-only audyt), `shaper.md` (read-only na `/shape` lub `shape:`). Komenda **`sync harness`** → uruchom `../_harness/init.py . --sync-core` i zaraportuj zmiany.
+- **Orkiestrator → Coder:** zwięzły brief (cel, kryteria, `[FAST]`/`[CORE]`, ograniczenia) + `.agents/roles/coder.md` + ten sam katalog roboczy.
+- **Coder → Orkiestrator:** wyłącznie koperta `STATUS / Task / Zmiany / verify.py / Manual proof / Uwagi` (**zero kodu, diffów i pełnych logów**).
+- **Weryfikacja pośrednia Orkiestratora:** po `READY_FOR_REVIEW` Orkiestrator sam uruchamia `scripts/verify.py --compact` (lub bez flagi w starszym `verify.py`). Przy `exit != 0` NIE woła Reviewera — odsyła końcówkę błędu do Codera (**max 1 próba poprawki**, kolejny fail = natychmiastowe `ESCALATE`).
+- **Orkiestrator → Reviewer:** `.agents/roles/reviewer.md` + wyłącznie cel/brief, wynik `verify.py` i `Runda X/3` (**NIE przekazuj listy plików z raportu Codera** — jedyne źródło prawdy to `git status --short` i `git diff`).
+- **Runda 2+ (`Request changes`):** preferuj wznowienie sesji Codera z blokerami; jeśli środowisko tego nie wspiera, wyślij **pierwotny brief + blokery** (nigdy same blokery bez kontekstu).
 
-## 0. Architektura docelowa i stan monorepo (z Dokumentacji §2)
+## 7. Bramki jakości i zamknięte pętle
+Interpreter dla `scripts/verify.py`: **Linux/macOS** `python3`, **Windows** `py` lub `python` (unikaj pustego stuba Microsoft Store). Brak `exit 0` z `verify.py` lub brak finalnego `Approve` po ostatniej zmianie kodu = **zakaz commita**.
+- **Pętla 1 — Repair loop (max 3 próby, w Coderze / Solo-Builderze):** `fail → pełny log → reprodukcja → 1 hipoteza → minimalna poprawka → test regresji → verify.py`. Po 3. failu → **STOP i eskalacja**.
+- **Pętla 2 — Review loop (max 3 rundy, w Orkiestratorze):** `verify.py (exit 0) → Reviewer (Runda X/3)`:
+  - **`Approve`** → aktualizacja `docs/plans.md`, `docs/STATUS.md` i opcjonalnie `DR-N` w `docs/dlugi-i-ryzyka.md` (szablon: `.agents/templates/dlug-ryzyko.md`; **wyjątek dokumentacyjny**: edycja wyłącznie tych plików procesu po `Approve` nie unieważnia `verify.py` ani review) → commit (i push, jeśli istnieje remote).
+  - **`Request changes` (Runda < 3)** → poprawka → ponowne `verify.py` (exit 0) → `Reviewer` (Runda X+1/3).
+  - **`Request changes` w Rundzie 3/3** lub **`Escalate`** → **STOP i eskalacja**.
+- **Tryb dzielony (zewnętrzne CLI):** jeśli dany provider jest poza środowiskiem, zatrzymaj się w punkcie handoffu i wystaw gotowy brief/podsumowanie do zewnętrznego CLI (szczegóły w `README.md`).
 
-- **VPS (Caddy):** PostgreSQL 16+ + Directus CMS (`https://cms.kombain.pl`, rola read-only `DIRECTUS_PUBLIC_READ_TOKEN`) + Worker Docker/Bun (cron ~6h, bezpośredni PG w sieci wewnętrznej).
-- **Cloudflare:** Pages + Functions (Astro Hybrid SSR, `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`, 404 = `no-store`) + R2 (`https://media.kombain.pl`, webp).
-- **Monorepo:**
-  - `packages/db/{schema.sql,index.ts,queries.ts,persist.ts,failures.ts,slug.ts}`
-  - `apps/worker/src/{index.ts,cli.ts,config.ts,orchestrator.ts,pipeline.ts,prompts.ts,scripts/upload-defaults.ts,services/{ingestion.ts,scraper.ts,llm.ts,research.ts,media.ts,review.ts,factcheck.ts,notify.ts},services/search/{deepseek.ts,query.ts}}`
-  - `apps/web/src/{lib/directus.ts,layouts/,components/,pages/,styles/}`
-  - `deploy/{README.md,worker.compose.yml,scripts/,sql/}`
+## 8. Eskalacja (format w czacie)
+Eskaluj przy: 3. failu naprawy, powtórnym failu `verify.py` Orkiestratora, 3. rundzie review bez `Approve`, brudnym `git status`, konflikcie dokumentów, wzroście scope, nowej zależności lub zmianie architektury/kontraktu.
+**Przy `ESCALATE` lub failu Rundy 3/3 ZAKAZ automatycznego `git reset --hard` i usuwania zmian** — zatrzymaj się z nietkniętym stanem roboczym i oddaj decyzję Architektowi.
+```text
+ESKALACJA: <krótki tytuł problemu>
+Próby (1–3): <co próbowano i wynik>
+Dowody / Hipoteza: <fakty/log + najbardziej prawdopodobna przyczyna>
+Opcje: A) ... | B) ... | C) ...
+Rekomendacja i decyzja: <wskazana opcja + pytanie do Architekta>
+```
 
-## 1. Tech stack (twardy)
+## 9. Twarde zakazy i Git
+- **1 task = 1 commit** (Conventional Commits: `feat:`, `fix:`, `test:`, `refactor:`, `chore:`, `docs:`; wyjątek: commit planistyczny `docs:`/`chore:` przed delegacją); stage wyłącznie pliki taska (+ pliki procesu).
+- **Zakaz:** `push --force`, `--no-verify`, `git reset --hard`, zmian `git config`, osłabiania testów/lintów (`// ignore`, `@Suppress`, `skip`), scope creep, nieuzgodnionych zależności, sekretów (`.env*` poza `.env.example`), ciężkich binariów i PII.
 
-| Warstwa | Wybór |
-|---|---|
-| Runtime worker | Bun / Node 20 + TypeScript strict |
-| DB | `pg` Pool (writer TCP na VPS/Actions, reader przez Directus REST na web) |
-| RSS | `rss-parser` |
-| Scrape listy | `ScrapingAnt API` + `cheerio` |
-| Scrape artykułu | `fetch` UA Chrome 10s → fallback ScrapingAnt przy `403/429/CF-Just a moment` → `linkedom + @mozilla/readability` → `sanitize-html` |
-| LLM | **DeepSeek Chat API** `deepseek-flash` (DeepSeek-V4.1-Flash — decyzyjny: triage, gate, dystylacja researchu, sędzia R3; rollback `DECISION_PROVIDER=gemini` → `gemini-3.1-flash-lite`) + `@google/genai` **`gemini-4-hydrogen`** (Redaktor, R1/R2/Repair, rollback search/verify grounding); **DeepSeek Search/Fetch** (`api.deepseek.com/v1/tools/*`), fallback SERP (ScrapingAnt + DuckDuckGo HTML), walidacja `zod`, timeouty `AbortController` |
-| Media | 100% generowane AI (`IMAGE_PROVIDER=gemini` domyślnie `gemini-3.1-flash-lite-image`, opcjonalnie `fal` REST `fal-ai/flux/schnell`, lub `off`; zero re-hostingu cudzych `og:image`; `ARTICLE_IMAGES_MIN=2`..`ARTICLE_IMAGES_MAX=3`, okładka + 1–2 zdjęcia śródtekstowe wstrzykiwane po R1–R3) → `sharp` 1200x675 `webp q80` → S3 SDK na R2 `articles/{slug}-{hash8}.webp` + `articles/{slug}-{hash8}-inline-{n}.webp` + fallback okładki `defaults/{slug}.webp` |
-| Web | Astro 4 + `@astrojs/cloudflare`, `output: "server"` |
-| Lint/test | `tsc --noEmit`, `vitest`, `scripts/db-test.sh` (PG 16 Docker), `scripts/verify.sh` |
-
-## 2. Twarde reguły pipeline (łamanie = fail taska)
-
-1. **Limity:** `MAX_PUBLISHED_PER_RUN=2`, max 15 URL/źródło, `p-limit(5)` na fan-out.
-2. **URL:** względne → bezwzględne, strip `utm_*/fbclid/&amp;`, dedup w pamięci + `SELECT 1 FROM articles WHERE source_url=$1` przed scrapem.
-3. **Scrape:** standardowy `fetch` najpierw, ScrapingAnt tylko jako fallback. Licznik `scrape_fallback_used` na run.
-4. **Ekstrakcja:** czysty tekst ≥800 znaków, inaczej `rejected` z `rejection_reason='Tekst zbyt krótki'`. Bez regex-stripów menu/stopek. Cudze `og:image` ze stron źródłowych nigdy nie są pobierane ani hostowane na R2 (okładki wyłącznie AI lub własny `defaults/{slug}.webp`).
-5. **Bramkarz (`deepseek-flash` / rollback `gemini-3.1-flash-lite`, historia 30d z limitem i lazy cache):** schema `{is_duplicate,is_relevant,reason,category: enum 6}`. `is_duplicate||!is_relevant` → `rejected` z `reason`. Kategoria spoza enuma → blokada persist.
-6. **Redaktor (`gemini-4-hydrogen`, 1 szablon × 6 person CATEGORY_PERSONAS):** `content_html` tylko `p/h2/h3/strong/em/ul/ol/li`, `title≤60`, `slug` bez PL, `tldr` 3-5, `tags≤4` lowercase, `tech_summary{podmiot,technologia,cel_wdrozenia}`. Link `Źródło:` doklejany z `source_url` w kodzie, nigdy z LLM. Redaktor zwraca też `external_refs[]` do review.
-7. **Review 3-stopniowe (`gemini-4-hydrogen` dla R1/R2/Repair + DeepSeek dla sędziego R3, blokujące do `draft`, nie do `rejected`):**
-   - R1 technical (bez searchu): HTML/meta/struktura. Fail → 1x retry.
-   - R2 extract (bez searchu): atomy `supported-by-source/external/inference`. `inference` bez dowodu → do wycięcia.
-   - R3 verify (DeepSeek Search+Fetch + sędzia `deepseek-flash`; rollback `VERIFY_PROVIDER=gemini` → `gemini-4-hydrogen` z search grounding): tylko atomy `external` → `{confirmed/refuted/uncertain + evidence URL}`. `refuted` → 1× repair Redaktora, `uncertain` → 1× repair, potem `draft` (+ `needs_human_check` dla `uncertain`).
-   - **Bounded repair (`REPAIR_MAX_ATTEMPTS=1`):** R1 retry i repair po R2/R3 dostają `EditorFeedback` (poprzedni artykuł + issues). Po repair pełny `R1 → R2 → R3`; publikacja tylko gdy clean. `search_error`/`max_atoms_cap`/błąd LLM/R1 fail = draft bez repair.
-8. **Stany (krytyczne — chroni przed utratą dobrego tematu):**
-   - `rejected` = tylko permanentne: za krótki, `is_relevant=false`, `is_duplicate=true`. Dedup blokuje ponowienie.
-   - `draft`/`needs_human_check` = fail review po nieudanym repair, błąd LLM, `refuted/uncertain`. Dedup NIE blokuje: retry robi `ON CONFLICT(source_url) DO UPDATE`.
-   - `published` = tylko po zielonym R1+R2+R3.
-   - Ciche porzucenia (duplikat URL, duplikat semantyczny bramki) = licznik + log JSONL, bez wiersza w DB.
-9. **Persist:** `category_id NOT NULL`, `slug UNIQUE` (kolizja → 4-znak suffix), tagi `ON CONFLICT(slug)`, link `ON CONFLICT DO NOTHING`, całość w `BEGIN/COMMIT`. `source_url` zawsze z wejścia `processArticle(link)`, nigdy z dumpa historii ani `Loop Over Items`.
-10. **Odpady i Web:** `text_content` = HTML redaktora po sanityzacji, `image_url` = R2 lub default kategorii, `published_at=NOW()` przy publish. W `apps/web`: `output: "server"`, nagłówki cache (`s-maxage=3600, stale-while-revalidate=86400`, 404 = `no-store`) nienaruszalne, token Directusa wyłącznie po stronie serwera.
-
-## 3. Dwie prędkości pracy: `[FAST]` vs `[CORE]`
-
-*(Mapowanie 1:1 na dawne etykiety `[SAFE]` = `[FAST]` i `[CRITICAL]` = `[CORE]`.)*
-
-- **`[FAST]`** (Astro UI, CSS, layout, copy, `directus.ts` read-only, proste poprawki narzędziowe bez zmian w bazie/pipeline/sekretach): pomiń `shaper`, napisz zwięzły mini-brief wg `.agents/templates/task-prompt.md`, zaimplementuj kod i testy, przejdź zamkniętą pętlę `scripts/verify.sh` ↔ `Reviewer`.
-- **`[CORE]`** (DB DDL, `queries.ts`/`persist.ts`/`failures.ts`, prompty `prompts.ts`, `llm.ts`/`review.ts`/`factcheck.ts`/`research.ts`, `cli.ts`, `notify.ts`, tabela `sources`, `media.ts`/R2, cron, sekrety, upgrade Astro major, przyszły bot operacyjny 24/7 na VPS typu ZeroClaw): przed kodowaniem obowiązkowa analiza **Shaper & Pre-Mortem** wg `.agents/roles/shaper.md` (UX/Web check + ryzyka PG/LLM/kosztów/R2/bota + bramka `TERAZ vs KIEDYŚ`). Bloker decyzyjny → **STOP** + pytanie do architekta.
-
-## 4. Sekrety (twarde)
-
-Nigdy w repo ani w diffie: `.env`, `.env.*` (poza `.env.example`), `deploy/worker.env`, `deploy/*.local.yml`, `docs/vps-inventory.md`, `GEMINI_API_KEY`, `SCRAPINGANT_API_KEY`, `DEEPSEEK_API_KEY`, `FAL_API_KEY`, `DIRECTUS_PUBLIC_READ_TOKEN`, `TELEGRAM_BOT_TOKEN`, `R2_SECRET_ACCESS_KEY`, JWT, `*.pem`, `*.key`, `*.sqlite`.
-`GEMINI/SCRAPINGANT/DEEPSEEK/FAL/R2/TELEGRAM` tylko VPS/Docker env. `DATABASE_URL` (reader) vs `DIRECT_DATABASE_URL` (writer TCP). Strona/Functions używa wyłącznie Directus REST read-only po stronie serwera.
-
-## 5. Git, commity, kolejka i długi techniczne
-
-1. **Bootstrap (ZAWSZE w nowym oknie):** `AGENTS.md` → `docs/STATUS.md` → `docs/plans.md` → `git log -10` + `git status`.
-2. **Kolejka:** bierz najwyższy `TERAZ` z `docs/plans.md`. `KIEDYŚ` nie istnieje dla wykonawcy. Jeśli najwyższa pozycja `TERAZ` to `OPS (użytkownik, VPS)` (wymaga SSH po stronie użytkownika), nie wykonuj jej lokalnie — zgłoś status i poproś architekta o wskazanie kolejnego zadania kodowego.
-3. **Bramka pomysłów:** nowy pomysł bez werdyktu → MUSISZ dopytać `TERAZ vs KIEDYŚ` zanim wpiszesz go do `docs/plans.md`.
-4. **Po implementacji (przed końcowym `verify.sh` i `Reviewer`em):** usuń wdrożony plan z `docs/plans.md` w całości → dopisz 1 linijkę do `docs/STATUS.md` → `Działa`; jeśli task naprawił wpis `DR-N` z `docs/dlugi_i_ryzyka.md` → usuń ten wpis i odnotuj w `docs/STATUS.md`.
-5. **Rejestr `docs/dlugi_i_ryzyka.md`:** jeśli `Reviewer` w werdykcie `Approve` wskazał nowe istotne nieblokujące długi/ryzyka spoza scope, dopisz je (szablon `DR-N`) przed commitem (**wyjątek dokumentacyjny:** zmiana wyłącznie `docs/dlugi_i_ryzyka.md` po `Approve` nie wymaga kolejnej rundy `verify.sh`/Reviewera).
-6. **Commit i push:** checklista `.agents/checklists/pre-commit.md` → `final-report.md` (wg `.agents/templates/final-report.md`) → `git status`/`git diff` (stage tylko pliki taska) → 1 Conventional Commit (`feat:/fix:/test:/refactor:/chore:/docs:`), **1 task = 1 commit** → `git push origin`. Zakaz `--force`, `--no-verify` i zmian `git config`.
-
-## 6. Weryfikacja i Zamknięta Pętla (obowiązkowa)
-
-Z roota repozytorium: `bash scripts/verify.sh` (oraz `bash scripts/db-test.sh` przy zmianach w `packages/db/` lub `persist.ts`). Brak `exit 0` lub brak `Approve` Reviewera po ostatniej zmianie kodu = **zakaz commita**.
-
-- **Pętla 1 (Repair loop):** `log/błąd → reproduce → hipoteza (1) → minimal fix → regression test → rerun scripts/verify.sh` (max 3 próby → 4. fail = **STOP** + `.agents/templates/escalation.md`).
-- **Pętla 2 (Review loop):** `scripts/verify.sh (exit 0) → Reviewer Runda X/3`:
-  - `Approve` → (opcjonalnie nowe `DR-N` do `docs/dlugi_i_ryzyka.md`) → `final-report.md` → commit + push.
-  - `Request changes` (`Runda < 3`) → poprawki → **WRÓĆ DO `scripts/verify.sh` (`exit 0`)** → `Reviewer Runda X+1/3`.
-  - `Request changes` w `3/3` lub `Escalate` → **STOP** + `.agents/templates/escalation.md`.
-
-Zakazy: nie wyłączaj testu/linta, nie refaktoryzuj poza scope, nie dodawaj zależności bez uzasadnienia w briefie, nie zmieniaj DDL/API bez zgody architekta, raportuj liczbowo (pass/fail).
-
-## 7. Dokumenty do czytania przed kodem
-
-| Temat | Plik |
-|---|---|
-| Spec pełna (jedyne źródło) | `Dokumentacja Techniczna Projektu kombain.pl.md` |
-| Nody n8n (reverse-engineering) | `Stary workflow - baza/master workflow.txt`, `worker.txt` |
-| Kolejka (jedyna) | `docs/plans.md` → najwyższy `TERAZ` |
-| Dziennik stanu | `docs/STATUS.md` |
-| Długi techniczne i ryzyka | `docs/dlugi_i_ryzyka.md` |
-| Instrukcja 3 trybów harnessu | `docs/instrukcja-harness.md` |
-| Kanoniczna pętla i role | `.agents/workflows/atomic-task.md`, `.agents/roles/{worker,shaper,reviewer}.md` |
-| Prompty pipeline'u | `apps/worker/src/prompts.ts` |
-| Runbook VPS / R2 / Pages | `deploy/README.md` |
-| Legacy OpenCode (nietknięte) | `.opencode/skills/*/SKILL.md` |
+## 10. Statusy, dyscyplina `STATUS.md` i raport w czacie
+- **Dozwolone statusy:** `Done` | `Done (auto) / Pending manual proof` | `Blocked` | `Needs decision`. Przy `Manual proof: wymagany` nigdy nie zamykaj jako pełne `Done` — wpisz do `Pending manual proof` w `docs/STATUS.md` i podaj checklistę.
+- **`docs/STATUS.md`:** utrzymuj poniżej ~100 linii — żywy snapshot (max 10 ostatnich zmian; pełna historia jest w `git log`).
+- **Raport końcowy w czacie:** status, zwięzłe zmiany „pod maską”, hash commita, wyniki liczbowe (`pass/fail`), ewentualna checklista `Manual proof`. **Nie wklejaj kodu do czatu** (wyjątek: jawna prośba Architekta).

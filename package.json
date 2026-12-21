@@ -4,7 +4,7 @@
   "packageManager": "bun@1",
   "workspaces": ["packages/*", "apps/*"],
   "scripts": {
-    "verify": "bash scripts/verify.sh",
+    "verify": "python3 scripts/verify.py",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:db": "bash scripts/db-test.sh",

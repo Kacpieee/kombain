@@ -1,0 +1,38 @@
+# Długi techniczne i ryzyka (`docs/dlugi-i-ryzyka.md`)
+
+> Aktywny rejestr **nieblokujących** długów i ryzyk poza zakresem bieżącego taska. Nie jest kolejką pracy (kolejka = `docs/plans.md`).
+> Dopisanie wpisu po `Approve` Reviewera (bez dotykania innych plików) nie unieważnia `verify.py` ani review.
+> Po naprawieniu wpisu `DR-N` usuń go stąd w całości i dopisz wzmiankę w `docs/STATUS.md`.
+
+## Szablon wpisu
+```markdown
+### DR-N. Krótki tytuł problemu
+- **Priorytet:** Wysoki / Średni / Niski | **Wykryto:** YYYY-MM-DD (źródło)
+- **Lokalizacja:** `ścieżka/do/pliku:linia`
+- **Problem i wpływ:** Co jest nie tak i jakie niesie ryzyko.
+- **Kierunek naprawy:** Zwięzła propozycja rozwiązania.
+- **Weryfikacja po naprawie:** Konkretny test / komenda / check.
+```
+
+## Aktywne wpisy
+
+### DR-4. Filtrowanie `--source-id` dla `candidates` działa w JS dopiero po `LIMIT` w SQL
+- **Priorytet:** Niski | **Wykryto:** 2026-12-09 (`F4-T3` / `F4-T4` — Reviewer)
+- **Lokalizacja:** `apps/worker/src/orchestrator.ts:307-318,590-595,642-647`, `packages/db/candidates.ts:149-163,214-271`
+- **Problem i wpływ:** W trybie diagnostycznym `--source-id <UUID>` orchestrator pobiera najpierw limitowaną paczkę kandydatów (`fetchNewCandidates`, `fetchTopScoredCandidates`, `fetchClusterCandidates`) ze wszystkich źródeł, a dopiero później filtruje wynik w JS po `c.source_id === deps.sourceId`. Przy 30–50 źródłach i dużej kolejce diagnostyczny run `--source-id <UUID>` może pominąć kandydatów wskazanego źródła.
+- **Kierunek naprawy:** Dodać opcjonalny parametr `sourceId?: string` z predykatem SQL (`($N::uuid IS NULL OR c.source_id = $N::uuid)`) w `fetchNewCandidates`, `fetchTopScoredCandidates` i `fetchClusterCandidates` w `packages/db/candidates.ts` oraz przekazywać `deps.sourceId` z `apps/worker/src/orchestrator.ts`.
+- **Weryfikacja po naprawie:** Test PG w `packages/db/schema.pg.test.ts` (2 źródła, `limit=1`, wyższy `score` drugiego źródła + filtr `sourceId` zwraca kandydata pierwszego źródła) oraz test unit w `apps/worker/src/orchestrator.test.ts`.
+
+### DR-6. Zależność wdrożeniowa `fetchArticleBySlug` od uprawnienia `articles.external_refs` w Directus `Public API`
+- **Priorytet:** Średni | **Wykryto:** 2026-12-10 (`F4-T5` — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/web/src/lib/directus.ts:64`, `deploy/sql/migrate-f4-scaling.sql`
+- **Problem i wpływ:** `fetchArticleBySlug` odpytuje Directusa o pole `external_refs` (`ARTICLE_DETAIL_FIELDS`), podczas gdy listingi `/` i `/kategoria/[slug]` używają `ARTICLE_LIST_FIELDS` bez `external_refs`. Deploy `apps/web` na Cloudflare Pages przed migracją `deploy/sql/migrate-f4-scaling.sql` i nadaniem roli `Public API` uprawnienia odczytu `articles.external_refs` spowoduje `403` na `/artykul/[slug]`.
+- **Kierunek naprawy:** Zachować kolejność wdrożenia OPS: (1) migracja SQL na VPS, (2) uprawnienie `external_refs` dla `Public API` + clear cache Directusa, (3) deploy `apps/web` na Cloudflare Pages; po zakończeniu OPS usunąć ten wpis.
+- **Weryfikacja po naprawie:** `curl -I https://kombain.pl/artykul/<istniejący-slug>` zwraca `200 OK` + `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`, bez błędów `Directus 403` w logach Cloudflare Functions.
+
+### DR-8. Regex ekstrakcji liczb w `extractClaimEntities` dzieli liczby z wieloma separatorami tysięcy (`1.000.000`)
+- **Priorytet:** Niski | **Wykryto:** 2026-12-20 (Pakiet higieny VPS `DR-3`/`DR-5` — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/worker/src/services/search/query.ts:95`
+- **Problem i wpływ:** Regex `\b\d+(?:[.,]\d+)?` w `extractClaimEntities` dopuszcza tylko jedną grupę po separatorze `[.,]`, przez co liczby z wieloma separatorami tysięcy (np. `1.000.000`, `1,250,000`) są dzielone na dwa tokeny (`"1.000"` oraz `"000"`), co utrudnia dopasowanie dowodu ze sklejonym zapisem `1000000`.
+- **Kierunek naprawy:** Rozszerzyć wzorzec o `(?:[.,]\d+)+` (lub powtarzane grupy 3-cyfrowe przy separatorach tysięcy).
+- **Weryfikacja po naprawie:** Test w `apps/worker/src/services/factcheck.test.ts`: `isRelevantEvidence("Produkcja osiągnęła 1.000.000 ton.", ev("Output reached 1000000 tonnes."))` → `true` oraz negatywny `"Output reached 1,000 tonnes."` → `false`.
