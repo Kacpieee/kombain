@@ -8,6 +8,10 @@
 
 ## TERAZ (od góry, jeden na raz)
 
+- [ ] PROD-1 `[FAST]`: baner cookies `vanilla-cookieconsent` (PL) + Google Consent Mode v2 (domyślnie `denied` dla `analytics_storage`, `ad_storage`, `ad_user_data`, `ad_personalization` w `<head>`) + GA4 (`G-XXXXXXXXXX` placeholder + `.env.example`) ładowany dopiero po zgodzie analitycznej + `gtag('consent','update',...)` + link „Ustawienia cookies” w stopce otwierający modal ponownie. Przyciski: „Akceptuję wszystkie”, „Tylko niezbędne”, „Ustawienia”.
+- [ ] PROD-2 `[CORE]`: formularz kontaktowy `/kontakt` (pola: Imię/nazwa, E-mail, Wiadomość + honeypot + komunikaty sukcesu/błędu + `mailto:kontakt@kombain.pl`) + backend Cloudflare Pages Function `functions/api/contact.ts` z walidacją i zapisem do nowej kolekcji Directus `contact_messages` (wymaga tokena zapisu Directus w secrets CF + konfiguracji kolekcji w Directus) + link w stopce/nawigacji. Uwaga: zmiana schematu Directus = eskalacja do Architekta przed implementacją.
+- [ ] PROD-3 `[FAST]`: strona `/polityka-prywatnosci` (administrator: Redakcja kombain.pl, kontakt@kombain.pl; sekcje: charakter informacyjny, dane z formularza kontaktowego, logi Cloudflare, cookies + GA4 po zgodzie, AdSense po zgodzie marketingowej, wycofanie zgody przez stopkę/przeglądarkę) + link w stopce.
+- [ ] PROD-4 `[FAST]`: weryfikacja istniejącej `404.astro` — spójność z designem, przycisk powrotu na `/`, `noindex` + `no-store`; ewentualne poprawki tylko jeśli audyt wykaże braki.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
