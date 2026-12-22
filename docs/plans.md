@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] PROD-3A `[FAST]`: uproszczenie sekcji AdSense w `/polityka-prywatnosci` — usunąć wewnętrzne `DR-11` i zapis `marketing=granted`; napisać po ludzku, że obecnie nie korzystamy z AdSense, a ewentualne przyszłe reklamy będą pokazywane tylko po wyraźnej zgodzie na cookies marketingowe, którą można wycofać.
 - [ ] PROD-4 `[FAST]`: weryfikacja istniejącej `404.astro` — spójność z designem, przycisk powrotu na `/`, `noindex` + `no-store`; ewentualne poprawki tylko jeśli audyt wykaże braki.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
