@@ -8,6 +8,7 @@
 
 ## TERAZ (od góry, jeden na raz)
 
+- [ ] FIX: obrona przed pustymi/kadłubowymi `<li><strong>...:</strong></li>` po `stripInferences()` i brakującą walidacją DOM w R1/R2 (Wariant A: `prunedStubs.length > 0` → `draft`, nigdy `rejected`), doprecyzowanie promptów R1/R2, guard `finishReason === "MAX_TOKENS"` w `callGemini()` oraz testy regresyjne — `[CORE]`
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
