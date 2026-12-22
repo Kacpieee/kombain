@@ -166,6 +166,30 @@ bash deploy/scripts/configure-directus-ux.sh
 
 **Uwaga o bookmarku Kanban:** globalny preset (`user: null, role: null`) nie nadpisuje widoków zapisanych indywidualnie przez użytkownika. Jeśli wygląd karty Kanban w Directus 10.13 będzie wymagał korekty nazwy pola w `layout_options.kanban`, sprawdź zapisany preset przez `GET /presets?filter[bookmark][_eq]=Tablica%20(Kanban)` i porównaj klucze.
 
+### Powiadomienia e-mail formularza kontaktowego (MAIL-1A / MAIL-1B)
+
+Po skonfigurowaniu SMTP OVH (`smtp.mail.ovh.net:465`, implicit TLS) w kontenerze Directusa i restarcie samego Directusa użyj idempotentnego skryptu `deploy/scripts/configure-directus-mail.sh` (logowanie jak w `configure-directus-ux.sh`: `DIRECTUS_URL`, `DIRECTUS_ADMIN_EMAIL`, `DIRECTUS_ADMIN_PASSWORD` z env lub prompt `read -s` bez echa; zero sekretów w argv, logach i repo).
+
+Zachowaj kolejność — najpierw **`MAIL-1A`**, a dopiero po potwierdzeniu odbioru maila testowego na skrzynce `kontakt@kombain.pl` uruchom **`MAIL-1B`**:
+
+```bash
+cd ~/kombain-deploy
+
+# 1. MAIL-1A: jednorazowy test SMTP (tymczasowy manual Flow, automatyczne sprzątanie także przy błędzie)
+bash deploy/scripts/configure-directus-mail.sh --test-smtp
+
+# 2. MAIL-1B (podgląd ściśle read-only — wyłącznie /auth/login + GET, bez cache/clear)
+bash deploy/scripts/configure-directus-mail.sh --dry-run
+
+# 3. MAIL-1B (idempotentne wdrożenie + cache/clear + niezależny read-back)
+bash deploy/scripts/configure-directus-mail.sh --apply
+```
+
+Co konfiguruje skrypt:
+- **`--test-smtp` (MAIL-1A):** weryfikuje `GET /server/ping` (`pong`) oraz kolekcję `contact_messages`, tworzy tymczasowy manual Flow (`MAIL-1A SMTP test <YYYYMMDD-HHMMSS>`, `accountability: null`) z pojedynczą operacją `mail` na `kontakt@kombain.pl` (bez `replyTo`), wywołuje `POST /flows/trigger/:id` i w gwarantowanym bloku sprzątającym dezaktywuje oraz usuwa tymczasowy Flow wraz z operacją (nie dotykając innych Flows). Po sukcesie potwierdź ręcznie odbiór wiadomości na `kontakt@kombain.pl` (poprawny `From`/`To`).
+- **`--dry-run` (MAIL-1B):** wykonuje wyłącznie `POST /auth/login` i zapytania `GET`, wypisując obecny vs docelowy stan Flow `Kombain: powiadomienie o nowej wiadomości`.
+- **`--apply` (MAIL-1B):** idempotentnie tworzy lub aktualizuje jeden Event Hook **Action (Non-Blocking)** `items.create` na `contact_messages` z wyłączonym śledzeniem (`accountability: null` / Tracking=None) i jedną operacją `mail` (Markdown, odbiorca `kontakt@kombain.pl`, pola nadawcy `name`, `email`, `message` w treści, **bez `replyTo`** — wariant C), czyści cache (`POST /utils/cache/clear?system=true`) i weryfikuje konfigurację przez read-back. Pozostałe Flows (np. `Opublikuj zaznaczone`, `Kombain: auto published_at`) pozostają nietknięte.
+
 ### Migracja bazy utworzonej przed `article_tags.id`
 
 Bazy postawione wcześniejszą wersją `schema.sql` mają złożony PK `(article_id, tag_id)` — Directus 10 takiej kolekcji nie widzi. `init-db.sh` nie rusza istniejącego schematu, więc migrację wykonuje się raz, ręcznie (tabele zwykle puste):

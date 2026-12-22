@@ -4,7 +4,7 @@
 > Ten plik **nie jest kolejką** (kolejka wyłącznie w `docs/plans.md`). Utrzymuj poniżej ~100 linii — pełna historia jest w `git log`.
 
 - **Projekt:** kombain.pl (`automation` + `web`)
-- **Aktualizacja:** 2026-12-22
+- **Aktualizacja:** 2026-12-23
 - **Weryfikacja:** `python3 scripts/verify.py` (+ `bash scripts/db-test.sh` przy zmianach DB)
 
 ## Działa
@@ -13,9 +13,10 @@
 - **Media AI i R2 (`apps/worker/src/services/media.ts`):** 100% generowane grafiki AI (`gemini-3.1-flash-lite-image` / `fal-ai/flux/schnell` / `off`, zero re-hostingu `og:image`), okładka + 1–2 zdjęcia śródtekstowe wstrzykiwane po R1–R3, `sharp` 1200×675 webp80 → R2 + fallback `defaults/{slug}.webp`.
 - **CLI i obserwowalność (`cli.ts`, `notify.ts`):** `--dry-run`, `--url`, `--limit/--source-id`, `preview-prompt`, `check-env` (maskowane), `scripts/check-sources.sh`, Telegram (`run_summary` z `draft_rate` i `research_failed` + alerty), healthchecks, `deploy/scripts/release-worker.sh`.
 - **Frontend (`apps/web`):** Astro 4 Hybrid SSR + `@astrojs/cloudflare` (`output: "server"`, cache `s-maxage=3600`, 404 = `no-store` + `noindex`), Hero Split/Bento 65/35, paginacja SSR (`/` i `/kategoria/[slug]`), strona artykułu z TL;DR, `TechSummary`, `ExternalRefsBox`, `Czytaj dalej` i RWD 320–2560 px.
-- **Testy i bramka:** 922 testy unit passed / 57 skipped (`vitest`), `tsc --noEmit`, `astro build` + testy integracyjne PG (`scripts/db-test.sh`) spięte przez `scripts/verify.py`.
+- **Testy i bramka:** 932 testy unit passed / 57 skipped (`vitest`), `tsc --noEmit`, `astro build` + testy integracyjne PG (`scripts/db-test.sh`) spięte przez `scripts/verify.py`.
 
 ## Pending manual proof
+- **Directus Mail (`configure-directus-mail.sh`, `Done (auto) / Pending manual proof`):** po skonfigurowaniu SMTP OVH uruchomić `bash deploy/scripts/configure-directus-mail.sh --test-smtp` (MAIL-1A: potwierdzić odbiór na `kontakt@kombain.pl` z poprawnym `From`/`To` i brak pozostałego tymczasowego Flow), następnie `--dry-run` i `--apply` (MAIL-1B: jeden zapis `/kontakt` → jeden rekord `contact_messages`, jeden e-mail bez `Reply-To` z adresem nadawcy w treści, pozostałe Flows nietknięte).
 - **PROD-3A sekcja AdSense (`Done (auto) / Pending manual proof`):** po publikacji sprawdzić na desktop+mobile nowe, ludzkie brzmienie sekcji 5; brak `DR-11` i `marketing=granted`, zachowana informacja o zgodzie marketingowej i możliwości jej wycofania.
 - **PROD-3 polityka prywatności (`Done (auto) / Pending manual proof`):** wymagana merytoryczna akceptacja Architekta przed publikacją; po deployu sprawdzić stronę i link w stopce na 320–1440 px bez overflow i z czystą konsolą; canonical `/polityka-prywatnosci`, brak `noindex`, title ≤60 i description ≤160; działanie „Ustawienia cookies”, brak GA4 przed `analytics=granted` oraz obecny brak ładowania AdSense także po zgodzie marketingowej.
 - **PROD-1 baner cookies (`Done (auto) / Pending manual proof`):** GA4 live proof zakończony 2026-12-22: przed zgodą `denied` i zero requestów; po „Akceptuję wszystkie” `granted`, `gtag.js` z realnym `PUBLIC_GA4_ID` i `POST /g/collect` 204 z `page_view`; „Tylko niezbędne” bez GA4; Realtime potwierdził 1 użytkownika. Pozostało sprawdzić baner i modal „Ustawienia cookies” na desktop+mobile 320–1440 px bez overflow oraz konsolę pod kątem błędów JavaScript.
@@ -29,6 +30,7 @@
 - **OPS (użytkownik, VPS):** wdrożenie aktualnej wersji F4 na VPS przez `deploy/scripts/release-worker.sh`, wykonanie migracji `deploy/sql/migrate-f4-scaling.sql` oraz nadanie uprawnienia odczytu `articles.external_refs` w Directus `Public API` przed deployem `apps/web` (szczegóły: `docs/plans.md` oraz `DR-6`).
 
 ## Ostatnie zmiany (max 10)
+- 2026-12-23: MAIL-1A/1B skrypt — dodano idempotentny `deploy/scripts/configure-directus-mail.sh` (`--test-smtp` z gwarantowanym sprzątaniem, `--dry-run`, `--apply` Event Hook Action `items.create` na `contact_messages` → `mail` Markdown bez `Reply-To`, `accountability=null`), dokumentację w `deploy/README.md` i 10 testów regresji Vitest na lokalnym mocku HTTP; 932 unit, verify 6/6, Approve R1/3 (`Done (auto) / Pending manual proof`).
 - 2026-12-22: PROD-4A + PROD-2 live — nowy ludzki H1/akapit 404 bez wzmianki o artykule (`Done`: live 404/`no-store`/`noindex`, zero JSON-LD, CTA `/` → 200, RWD 320/1440; verify 6/6, Approve R1/3) oraz zakończony proof formularza: POST 200, SQL 1 rekord `new` / honeypot 0, walidacja 400/405, RWD i brak sekretu w kliencie (`Done`).
 - 2026-12-22: PROD-4 — audyt 404 bez zmian kodu: live HTTP 404, `no-store`, `noindex`, zero JSON-LD, CTA `/` → 200 i brak overflow przy 320/1440 px; verify 6/6, Approve R1/3 (`Done`; nowy niski DR-13 dla niepotwierdzonego sygnału dev-only w `CookieConsent`).
 - 2026-12-22: PROD-3A — uproszczono sekcję 5 polityki prywatności na ludzki język; usunięto `DR-11` i `marketing=granted`, zachowując informację o braku AdSense, przyszłej zgodzie marketingowej i możliwości wycofania; verify 6/6, Approve R1/3 (`Done (auto) / Pending manual proof`).
@@ -38,7 +40,6 @@
 - 2026-12-22: OPS www — `www.kombain.pl` skonsolidowane z HTTPS apex; live proof: jeden redirect dla HTTP apex i obu wariantów www, zero dla HTTPS apex, zachowana ścieżka/query, finał `200` z Cloudflare (`Done`).
 - 2026-12-22: HERO-1 — „Najnowsze wpisy” zaczyna od drugiego artykułu bez powielania hero; paginacja z poprawnym offset/count i pustym stanem przy jednym wpisie; 890 unit, verify 6/6, Approve R1/3 (`Done (auto) / Pending manual proof`, nowy niski DR-10).
 - 2026-12-22: SEO-3 — limity title 60 i description 160, kompletne OG image oraz spójna marka KombAIn.pl; Article JSON-LD zachowuje pełne dane widocznej treści; 881 unit, verify 6/6, Approve R2/3 (`Done (auto) / Pending manual proof`).
-- 2026-12-22: SEO-2 — bezpieczne JSON-LD WebSite/Organization/Article/BreadcrumbList oraz widoczne responsywne breadcrumbs; WebSite tylko na pierwszej stronie; 853 unit, verify 6/6, Approve R2/3 (`Done (auto) / Pending manual proof`).
 
 ## Znane ograniczenia
 - Lokalnie brak demona Docker dla `scripts/db-test.sh` — testy integracyjne PG wymagają środowiska z Dockerem (lub VPS/CI).
