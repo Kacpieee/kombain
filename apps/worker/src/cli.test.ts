@@ -5,6 +5,7 @@ import { CliUsageError, buildRunOptions, maskEnv, parseArgs, renderPreview, runC
 import type { RunReport } from "./orchestrator.js";
 import type { runOnce } from "./orchestrator.js";
 import type { createPool } from "@kombain/db";
+import type { CompletionWebhookConfig, CompletionWebhookPayload, CompletionWebhookResult } from "./services/notify.js";
 
 const REPORT: RunReport = {
   started_at: "2026-10-25T00:00:00.000Z",
@@ -41,21 +42,57 @@ const REPORT: RunReport = {
 };
 
 describe("parseArgs", () => {
-  it("domyślny run: bez dry-run, limit z configu", () => {
-    expect(parseArgs(["run"])).toEqual({ command: "run", dryRun: false, json: false });
+  it("domyślny run: bez dry-run, trigger=manual, notifyMode=telegram", () => {
+    expect(parseArgs(["run"])).toEqual({
+      command: "run",
+      dryRun: false,
+      json: false,
+      trigger: "manual",
+      notifyMode: "telegram",
+    });
   });
 
   it("parsuje flagi run", () => {
-    expect(parseArgs(["run", "--dry-run", "--limit", "1", "--max-links", "5", "--source-id", "abc", "--url", "https://x", "--json"]))
-      .toEqual({
-        command: "run",
-        dryRun: true,
-        json: true,
-        limit: 1,
-        maxLinks: 5,
-        sourceId: "abc",
-        url: "https://x",
-      });
+    expect(
+      parseArgs([
+        "run",
+        "--dry-run",
+        "--limit",
+        "1",
+        "--max-links",
+        "5",
+        "--source-id",
+        "abc",
+        "--url",
+        "https://x",
+        "--run-id",
+        "zc_2026-12-22:run.1",
+        "--trigger",
+        "zeroclaw",
+        "--notify-mode",
+        "webhook",
+        "--json",
+      ])
+    ).toEqual({
+      command: "run",
+      dryRun: true,
+      json: true,
+      limit: 1,
+      maxLinks: 5,
+      sourceId: "abc",
+      url: "https://x",
+      runId: "zc_2026-12-22:run.1",
+      trigger: "zeroclaw",
+      notifyMode: "webhook",
+    });
+  });
+
+  it("odrzuca błędne --run-id, --trigger i --notify-mode", () => {
+    expect(() => parseArgs(["run", "--run-id", "bad\r\nid"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["run", "--run-id", "has space"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["run", "--run-id", "a".repeat(129)])).toThrow(CliUsageError);
+    expect(() => parseArgs(["run", "--trigger", "bot"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["run", "--notify-mode", "email"])).toThrow(CliUsageError);
   });
 
   it("odrzuca limit > 2 i max-links > 15", () => {
@@ -221,6 +258,25 @@ describe("maskEnv", () => {
     expect(overridden.HISTORY_30D_LIMIT).toBe("20");
   });
 
+  it("maskuje sekrety completion webhooka i nie wypisuje query/userinfo URL", () => {
+    const masked = maskEnv({
+      COMPLETION_WEBHOOK_URL: "http://user:pass@host.docker.internal:42617/sop/kombain-done?token=secret",
+      COMPLETION_WEBHOOK_SECRET: "wh-super-secret",
+      COMPLETION_WEBHOOK_BEARER_TOKEN: "bearer-super-token",
+    });
+
+    const serialized = JSON.stringify(masked);
+    for (const secret of ["user", "pass", "token=secret", "wh-super-secret", "bearer-super-token"]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(masked.COMPLETION_WEBHOOK_URL).toBe("set(http://host.docker.internal:42617/sop/kombain-done)");
+    expect(masked.COMPLETION_WEBHOOK_SECRET).toBe("set(len=15)");
+    expect(masked.COMPLETION_WEBHOOK_BEARER_TOKEN).toBe("set(len=18)");
+    expect(maskEnv({}).COMPLETION_WEBHOOK_URL).toBe("not set");
+    expect(maskEnv({}).COMPLETION_WEBHOOK_SECRET).toBe("not set");
+    expect(maskEnv({}).COMPLETION_WEBHOOK_BEARER_TOKEN).toBe("not set");
+  });
+
   it("puste lub whitespace DECISION_MODEL wraca do domyślnego modelu decyzyjnego", () => {
     expect(maskEnv({ DECISION_MODEL: "" }).DECISION_MODEL).toBe("deepseek-flash");
     expect(maskEnv({ DECISION_MODEL: "   " }).DECISION_MODEL).toBe("deepseek-flash");
@@ -308,13 +364,26 @@ describe("runCli", () => {
     };
 
     const dry = buildRunOptions(
-      { command: "run", dryRun: true, json: false, limit: 1, maxLinks: 5, sourceId: "src-1", url: "https://x" },
+      {
+        command: "run",
+        dryRun: true,
+        json: false,
+        limit: 1,
+        maxLinks: 5,
+        sourceId: "src-1",
+        url: "https://x",
+        trigger: "manual",
+        notifyMode: "telegram",
+      },
       config
     );
     expect(dry.config.MAX_PUBLISHED_PER_RUN).toBe(1);
     expect(dry.options).toMatchObject({ dryRun: true, maxProcessed: 1, maxLinks: 5, sourceId: "src-1", url: "https://x" });
 
-    const real = buildRunOptions({ command: "run", dryRun: false, json: false, limit: 2 }, config);
+    const real = buildRunOptions(
+      { command: "run", dryRun: false, json: false, limit: 2, trigger: "manual", notifyMode: "telegram" },
+      config
+    );
     expect(real.options).toMatchObject({ dryRun: false, maxProcessed: undefined, maxLinks: 15 });
   });
 
@@ -349,5 +418,257 @@ describe("runCli", () => {
     });
 
     expect(run.mock.calls[0]?.[2]).toMatchObject({ dryRun: false, maxProcessed: undefined });
+  });
+
+  it("odrzuca błędne --run-id/--trigger/--notify-mode z exit code 2", async () => {
+    await expect(runCli(["run", "--run-id", "bad\r\nheader"], { stdout: () => {} })).resolves.toBe(2);
+    await expect(runCli(["run", "--trigger", "invalid"], { stdout: () => {} })).resolves.toBe(2);
+    await expect(runCli(["run", "--notify-mode", "sms"], { stdout: () => {} })).resolves.toBe(2);
+  });
+
+  it("domyślny telegram + --dry-run: zero webhooka i zero Telegrama", async () => {
+    const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => REPORT);
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const webhook = vi.fn(async () => ({ ok: true as const, status: 200 }));
+    const tg = vi.fn(async () => true);
+
+    const code = await runCli(["run", "--dry-run"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://x",
+        GEMINI_API_KEY: "k",
+        COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+      },
+      stdout: () => {},
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+      sendCompletionWebhook: webhook,
+      sendTelegramMessage: tg,
+    });
+
+    expect(code).toBe(0);
+    expect(webhook).not.toHaveBeenCalled();
+    expect(tg).not.toHaveBeenCalled();
+    expect(run.mock.calls[0]?.[2]?.notify).toBeUndefined();
+  });
+
+  it("--dry-run --notify-mode webhook wysyła webhook z dry_run=true i auto-UUID", async () => {
+    const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => ({
+      ...REPORT,
+      articles: [{ id: "a1", status: "published", needs_human_check: false, title: "T", slug: "s" }],
+    }));
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: true,
+        status: 200,
+      })
+    );
+    const tg = vi.fn(async (_text: string) => true);
+
+    const code = await runCli(["run", "--dry-run", "--notify-mode", "webhook", "--trigger", "zeroclaw"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://x",
+        GEMINI_API_KEY: "k",
+        COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+      },
+      stdout: () => {},
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+      sendCompletionWebhook: webhook,
+      sendTelegramMessage: tg,
+    });
+
+    expect(code).toBe(0);
+    expect(webhook).toHaveBeenCalledTimes(1);
+    expect(tg).not.toHaveBeenCalled();
+    const payload = webhook.mock.calls[0]![1];
+    expect(payload.dry_run).toBe(true);
+    expect(payload.status).toBe("ok");
+    expect(payload.exit_code).toBe(0);
+    expect(payload.trigger).toBe("zeroclaw");
+    expect(payload.run_id).toMatch(/^[A-Za-z0-9._:-]{1,128}$/);
+    expect(payload.summary_text).toContain("DRY-RUN");
+    expect(payload.summary_text).not.toContain("[DRY-RUN] DRY-RUN");
+    expect(payload.articles).toEqual([{ id: "a1", status: "published", needs_human_check: false, title: "T", slug: "s" }]);
+  });
+
+  it("--notify-mode webhook z failującym webhookiem robi fallback na Telegram (bez skipowania)", async () => {
+    const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => REPORT);
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: false,
+        status: 503,
+        reason: "http_503",
+      })
+    );
+    const tg = vi.fn(async (_text: string) => true);
+
+    const code = await runCli(["run", "--notify-mode", "webhook", "--run-id", "run-fb"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://x",
+        GEMINI_API_KEY: "k",
+        COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+        TELEGRAM_BOT_TOKEN: "bot",
+        TELEGRAM_CHAT_ID: "chat",
+      },
+      stdout: () => {},
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+      sendCompletionWebhook: webhook,
+      sendTelegramMessage: tg,
+    });
+
+    expect(code).toBe(0);
+    expect(run.mock.calls[0]?.[2]?.skipSummaryNotify).toBe(true);
+    expect(webhook).toHaveBeenCalledTimes(1);
+    expect(tg).toHaveBeenCalledTimes(1);
+    expect(tg.mock.calls[0]?.[0]).toContain("[webhook fallback: http_503]");
+  });
+
+  it("--notify-mode both wysyła webhook i dokładnie 1 Telegram (zero podwójnej wysyłki)", async () => {
+    const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => REPORT);
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const webhook = vi.fn(async () => ({ ok: true as const, status: 200 }));
+    const tg = vi.fn(async () => true);
+    const alert = vi.fn(async () => true);
+
+    const code = await runCli(["run", "--notify-mode", "both"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://x",
+        GEMINI_API_KEY: "k",
+        COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+        TELEGRAM_BOT_TOKEN: "bot",
+        TELEGRAM_CHAT_ID: "chat",
+      },
+      stdout: () => {},
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+      sendCompletionWebhook: webhook,
+      sendTelegramMessage: tg,
+      notify: alert,
+    });
+
+    expect(code).toBe(0);
+    expect(run.mock.calls[0]?.[2]?.skipSummaryNotify).toBe(true);
+    expect(webhook).toHaveBeenCalledTimes(1);
+    expect(tg).toHaveBeenCalledTimes(1);
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("--notify-mode auto: z URL = webhook, bez URL = telegram", async () => {
+    const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => REPORT);
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const webhook = vi.fn(async () => ({ ok: true as const, status: 200 }));
+    const tg = vi.fn(async () => true);
+
+    await runCli(["run", "--notify-mode", "auto"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://x",
+        GEMINI_API_KEY: "k",
+        COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+      },
+      stdout: () => {},
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+      sendCompletionWebhook: webhook,
+      sendTelegramMessage: tg,
+    });
+    expect(webhook).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[2]?.skipSummaryNotify).toBe(true);
+
+    webhook.mockClear();
+    run.mockClear();
+
+    await runCli(["run", "--notify-mode", "auto"], {
+      env: { DIRECT_DATABASE_URL: "postgres://x", GEMINI_API_KEY: "k" },
+      stdout: () => {},
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+      sendCompletionWebhook: webhook,
+      sendTelegramMessage: tg,
+    });
+    expect(webhook).not.toHaveBeenCalled();
+    expect(run.mock.calls[0]?.[2]?.skipSummaryNotify).toBeUndefined();
+  });
+
+  it("wyjątek w run(...) w trybie webhook wysyła status=error ze zredagowanym error i rzuca dalej", async () => {
+    const end = vi.fn(async () => {});
+    const makePool = () => ({ end }) as unknown as Pool;
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: false,
+        reason: "http_500",
+      })
+    );
+    const tg = vi.fn(async (_text: string) => true);
+    const run = vi.fn(async (): Promise<RunReport> => {
+      throw new Error("DB fail with wh-secret-xyz");
+    });
+
+    await expect(
+      runCli(["run", "--notify-mode", "webhook", "--run-id", "run-err"], {
+        env: {
+          DIRECT_DATABASE_URL: "postgres://x",
+          GEMINI_API_KEY: "k",
+          COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+          COMPLETION_WEBHOOK_SECRET: "wh-secret-xyz",
+          TELEGRAM_BOT_TOKEN: "bot",
+          TELEGRAM_CHAT_ID: "chat",
+        },
+        stdout: () => {},
+        runOnce: run as unknown as typeof runOnce,
+        createPool: makePool as unknown as typeof createPool,
+        sendCompletionWebhook: webhook,
+        sendTelegramMessage: tg,
+      })
+    ).rejects.toThrow("DB fail");
+
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(webhook).toHaveBeenCalledTimes(1);
+    const payload = webhook.mock.calls[0]![1];
+    expect(payload.status).toBe("error");
+    expect(payload.exit_code).toBe(1);
+    expect(payload.run_id).toBe("run-err");
+    expect(payload.articles).toEqual([]);
+    expect(payload.error).toBe("DB fail with [redacted]");
+    expect(payload.summary_text).not.toContain("wh-secret-xyz");
+    expect(payload.summary.errors).toEqual(["DB fail with [redacted]"]);
+    expect(tg).toHaveBeenCalledTimes(1);
+    expect(tg.mock.calls[0]?.[0]).toContain("[webhook fallback: http_500]");
+  });
+
+  it("wyjątek w deliverCompletion po udanym run(...) NIE wysyła drugiego webhooka ze status=error", async () => {
+    const end = vi.fn(async () => {});
+    const makePool = () => ({ end }) as unknown as Pool;
+    const run = vi.fn(async (): Promise<RunReport> => REPORT);
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => {
+        throw new Error("webhook transport crash");
+      }
+    );
+    const tg = vi.fn(async (_text: string) => true);
+
+    await expect(
+      runCli(["run", "--notify-mode", "webhook", "--run-id", "run-once-only"], {
+        env: {
+          DIRECT_DATABASE_URL: "postgres://x",
+          GEMINI_API_KEY: "k",
+          COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+          TELEGRAM_BOT_TOKEN: "bot",
+          TELEGRAM_CHAT_ID: "chat",
+        },
+        stdout: () => {},
+        runOnce: run as unknown as typeof runOnce,
+        createPool: makePool as unknown as typeof createPool,
+        sendCompletionWebhook: webhook,
+        sendTelegramMessage: tg,
+      })
+    ).rejects.toThrow("webhook transport crash");
+
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(webhook).toHaveBeenCalledTimes(1);
+    expect(webhook.mock.calls[0]?.[1]?.status).toBe("ok");
+    expect(tg).not.toHaveBeenCalled();
   });
 });

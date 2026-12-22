@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createPool } from "@kombain/db";
+import type { Pool } from "pg";
 import {
   CATEGORIES,
   buildEditorPrompt,
@@ -13,6 +15,7 @@ import {
 import type { Category, EditorOut } from "./prompts.js";
 import { loadConfig } from "./config.js";
 import { runOnce } from "./orchestrator.js";
+import type { RunReport } from "./orchestrator.js";
 import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
 import {
   DEFAULT_ARTICLE_IMAGES_MAX,
@@ -22,11 +25,25 @@ import {
   DEFAULT_IMAGE_PROVIDER,
   DEFAULT_IMAGE_TIMEOUT_MS,
 } from "./services/media.js";
-import { notify, notifyDepsFromConfig, pingHealthcheck } from "./services/notify.js";
+import {
+  completionWebhookConfigFromConfig,
+  formatRunSummary,
+  notify,
+  notifyDepsFromConfig,
+  pingHealthcheck,
+  redactText,
+  sendCompletionWebhook,
+  sendTelegramMessage,
+  shouldAlert,
+} from "./services/notify.js";
+import type { CompletionWebhookPayload, NotifyMode, RunTrigger } from "./services/notify.js";
 
 type PreviewKind = "gate" | "editor" | "r1" | "r2" | "r3" | "triage";
 
 const PREVIEW_KINDS: PreviewKind[] = ["gate", "editor", "r1", "r2", "r3", "triage"];
+const RUN_TRIGGERS: RunTrigger[] = ["cron", "zeroclaw", "manual"];
+const NOTIFY_MODES: NotifyMode[] = ["telegram", "webhook", "both", "auto"];
+const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export type CliArgs =
   | {
@@ -37,6 +54,9 @@ export type CliArgs =
       maxLinks?: number;
       sourceId?: string;
       url?: string;
+      runId?: string;
+      trigger: RunTrigger;
+      notifyMode: NotifyMode;
     }
   | { command: "preview-prompt"; kind: PreviewKind; category: Category; title: string; textFile?: string }
   | { command: "check-env"; json: boolean }
@@ -49,7 +69,13 @@ export function parseArgs(argv: string[]): CliArgs {
   if (!command || command === "help" || command === "--help") return { command: "help" };
 
   if (command === "run") {
-    const args: Extract<CliArgs, { command: "run" }> = { command: "run", dryRun: false, json: false };
+    const args: Extract<CliArgs, { command: "run" }> = {
+      command: "run",
+      dryRun: false,
+      json: false,
+      trigger: "manual",
+      notifyMode: "telegram",
+    };
     for (let i = 0; i < rest.length; i++) {
       const flag = rest[i]!;
       switch (flag) {
@@ -71,6 +97,30 @@ export function parseArgs(argv: string[]): CliArgs {
         case "--url":
           args.url = value(rest[++i], "--url");
           break;
+        case "--run-id": {
+          const raw = value(rest[++i], "--run-id");
+          if (!RUN_ID_RE.test(raw)) {
+            throw new CliUsageError("--run-id musi pasować do /^[A-Za-z0-9._:-]{1,128}$/");
+          }
+          args.runId = raw;
+          break;
+        }
+        case "--trigger": {
+          const raw = value(rest[++i], "--trigger");
+          if (!RUN_TRIGGERS.includes(raw as RunTrigger)) {
+            throw new CliUsageError(`Nieznany --trigger: ${raw}`);
+          }
+          args.trigger = raw as RunTrigger;
+          break;
+        }
+        case "--notify-mode": {
+          const raw = value(rest[++i], "--notify-mode");
+          if (!NOTIFY_MODES.includes(raw as NotifyMode)) {
+            throw new CliUsageError(`Nieznany --notify-mode: ${raw}`);
+          }
+          args.notifyMode = raw as NotifyMode;
+          break;
+        }
         default:
           throw new CliUsageError(`Nieznana flaga: ${flag}`);
       }
@@ -186,6 +236,9 @@ export function maskEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     TELEGRAM_BOT_TOKEN: secret("TELEGRAM_BOT_TOKEN"),
     TELEGRAM_CHAT_ID: secret("TELEGRAM_CHAT_ID"),
     HEALTHCHECKS_PING_URL: secret("HEALTHCHECKS_PING_URL"),
+    COMPLETION_WEBHOOK_URL: maskWebhookUrl(env.COMPLETION_WEBHOOK_URL),
+    COMPLETION_WEBHOOK_SECRET: secret("COMPLETION_WEBHOOK_SECRET"),
+    COMPLETION_WEBHOOK_BEARER_TOKEN: secret("COMPLETION_WEBHOOK_BEARER_TOKEN"),
     R2_ENDPOINT: secret("R2_ENDPOINT"),
     R2_BUCKET: env.R2_BUCKET ?? "articles",
     IMAGE_PROVIDER: env.IMAGE_PROVIDER?.trim() || DEFAULT_IMAGE_PROVIDER,
@@ -214,6 +267,18 @@ export interface CliDeps {
   /** Wstrzykiwane w testach (bez DB). */
   runOnce?: typeof runOnce;
   createPool?: typeof createPool;
+  sendCompletionWebhook?: typeof sendCompletionWebhook;
+  sendTelegramMessage?: typeof sendTelegramMessage;
+  notify?: typeof notify;
+  pingHealthcheck?: typeof pingHealthcheck;
+}
+
+export function resolveEffectiveNotifyMode(
+  mode: NotifyMode,
+  webhookUrl?: string
+): "telegram" | "webhook" | "both" {
+  if (mode === "auto") return webhookUrl?.trim() ? "webhook" : "telegram";
+  return mode;
 }
 
 /** Mapowanie flag CLI → config/opcje orchestratora (testowalne bez DB). */
@@ -250,7 +315,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     stdout(
       [
         "Użycie:",
-        "  run [--dry-run] [--limit 1..2] [--max-links 1..15] [--source-id UUID] [--url URL] [--json]",
+        "  run [--dry-run] [--limit 1..2] [--max-links 1..15] [--source-id UUID] [--url URL] [--run-id ID] [--trigger cron|zeroclaw|manual] [--notify-mode telegram|webhook|both|auto] [--json]",
         "  preview-prompt --kind gate|editor|r1|r2|r3|triage [--category ...] [--title ...] [--text-file PATH]",
         "  check-env [--json]",
       ].join("\n")
@@ -283,40 +348,186 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   if (args.url && !args.dryRun) {
     stdout("UWAGA: --url bez --dry-run wykona normalny zapis (source_id = NULL). Rozważ --dry-run.");
   }
+
+  const effectiveMode = resolveEffectiveNotifyMode(args.notifyMode, runConfig.COMPLETION_WEBHOOK_URL);
+  const usesWebhook = effectiveMode === "webhook" || effectiveMode === "both";
+  const runId = args.runId ?? randomUUID();
+  const trigger = args.trigger;
+  const startedMs = Date.now();
+
+  const notifyDeps = notifyDepsFromConfig(runConfig);
+  const webhookConfig = completionWebhookConfigFromConfig(runConfig);
+  const sendAlert = deps.notify ?? notify;
+  const sendTelegram = deps.sendTelegramMessage ?? sendTelegramMessage;
+  const sendWebhook = deps.sendCompletionWebhook ?? sendCompletionWebhook;
+  const sendHealthcheck = deps.pingHealthcheck ?? pingHealthcheck;
+
+  const deliverCompletion = async (payload: CompletionWebhookPayload): Promise<void> => {
+    const webhookResult = await sendWebhook(webhookConfig, payload);
+    if (effectiveMode === "both") {
+      const telegramText = webhookResult.ok
+        ? payload.summary_text
+        : `${payload.summary_text}\n[webhook fallback: ${webhookResult.reason}]`;
+      await sendTelegram(telegramText, notifyDeps);
+    } else if (!webhookResult.ok) {
+      await sendTelegram(`${payload.summary_text}\n[webhook fallback: ${webhookResult.reason}]`, notifyDeps);
+    }
+  };
+
   const makePool = deps.createPool ?? createPool;
   const run = deps.runOnce ?? runOnce;
-  const pool = makePool(runConfig.DIRECT_DATABASE_URL);
   const humanLog = (event: Record<string, unknown>) => {
     const { event: name, ...rest } = event;
     stdout(`${String(name)} ${JSON.stringify(rest)}`);
   };
 
+  let report: RunReport;
+  let pool: Pool | null = null;
   try {
-    const report = await run(pool, runConfig, {
+    pool = makePool(runConfig.DIRECT_DATABASE_URL);
+    report = await run(pool, runConfig, {
       ...options,
       log: args.json ? undefined : humanLog,
       ...(args.dryRun
         ? {}
         : {
-            notify: (text: string) => notify(text, notifyDepsFromConfig(runConfig)),
+            notify: (text: string) => sendAlert(text, notifyDeps),
+            ...(usesWebhook ? { skipSummaryNotify: true } : {}),
             healthcheck: (state: "start" | "success" | "fail") =>
-              pingHealthcheck(state, { url: runConfig.HEALTHCHECKS_PING_URL }),
+              sendHealthcheck(state, { url: runConfig.HEALTHCHECKS_PING_URL }),
           }),
     });
-
-    if (args.dryRun) {
-      stdout(
-        JSON.stringify({
-          event: "dry_run_done",
-          processed: report.processed,
-          dryRunOutcomes: report.dry_run,
-          errors: report.errors,
-        })
+  } catch (error) {
+    if (usesWebhook) {
+      const durationSec = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
+      const rawError = error instanceof Error ? error.message || error.name : String(error);
+      const safeError = redactText(rawError, notifyDeps.secrets ?? []);
+      const prefix = args.dryRun ? "[DRY-RUN] " : "";
+      const summaryText = redactText(
+        `${prefix}Worker błąd krytyczny po ${durationSec}s (run_id=${runId}): ${safeError}`,
+        notifyDeps.secrets ?? []
       );
+      const errorPayload: CompletionWebhookPayload = {
+        event: "kombain_run_finished",
+        run_id: runId,
+        trigger,
+        status: "error",
+        dry_run: args.dryRun,
+        duration_sec: durationSec,
+        exit_code: 1,
+        summary: {
+          sources: 0,
+          source_errors: 0,
+          processed: 0,
+          published: 0,
+          draft: 0,
+          rejected: 0,
+          dropped_silent: 0,
+          errors: [safeError],
+        },
+        summary_text: summaryText,
+        articles: [],
+        error: safeError,
+      };
+      try {
+        await deliverCompletion(errorPayload);
+      } catch {
+        // Nie maskuj błędu głównego runu.
+      }
     }
-    return 0;
+    throw error;
   } finally {
-    await pool.end();
+    await pool?.end();
+  }
+
+  if (usesWebhook) {
+    const durationMs = Math.max(0, Date.now() - startedMs);
+    const durationSec = Math.round(durationMs / 1000);
+    await deliverCompletion(
+      buildSuccessWebhookPayload({
+        report,
+        runId,
+        trigger,
+        dryRun: args.dryRun,
+        durationMs,
+        durationSec,
+      })
+    );
+  }
+
+  if (args.dryRun) {
+    stdout(
+      JSON.stringify({
+        event: "dry_run_done",
+        processed: report.processed,
+        dryRunOutcomes: report.dry_run,
+        errors: report.errors,
+      })
+    );
+  }
+  return 0;
+}
+
+function buildSuccessWebhookPayload(input: {
+  report: RunReport;
+  runId: string;
+  trigger: RunTrigger;
+  dryRun: boolean;
+  durationMs: number;
+  durationSec: number;
+}): CompletionWebhookPayload {
+  const { report, runId, trigger, dryRun, durationMs, durationSec } = input;
+  const rawSummary = formatRunSummary(report, durationMs, dryRun);
+  const prefixedSummary =
+    dryRun && !rawSummary.startsWith("DRY-RUN") && !rawSummary.startsWith("[DRY-RUN]")
+      ? `[DRY-RUN] ${rawSummary}`
+      : rawSummary;
+  const needsAlert = shouldAlert(report) || report.errors.some((error) => error.startsWith("timeout:"));
+  const summaryText = needsAlert ? `⚠️ ALERT\n${prefixedSummary}` : prefixedSummary;
+
+  return {
+    event: "kombain_run_finished",
+    run_id: runId,
+    trigger,
+    status: "ok",
+    dry_run: dryRun,
+    duration_sec: durationSec,
+    exit_code: 0,
+    summary: {
+      sources: report.sources,
+      source_errors: report.source_errors,
+      processed: report.processed,
+      published: report.published,
+      draft: report.draft,
+      rejected: report.rejected,
+      dropped_silent: report.dropped_silent,
+      errors: report.errors,
+      started_at: report.started_at,
+      finished_at: report.finished_at,
+      research_failed: report.research_failed,
+      draft_rate: report.draft_rate,
+      fallback_used: report.fallback_used,
+      image_fallback_used: report.image_fallback_used,
+      sources_skipped_interval: report.sources_skipped_interval,
+      sources_paused: report.sources_paused,
+      candidates_upserted: report.candidates_upserted,
+      candidates_triaged: report.candidates_triaged,
+      published_last_24h: report.published_last_24h,
+      daily_cap_reached: report.daily_cap_reached,
+    },
+    summary_text: summaryText,
+    articles: report.articles ?? [],
+  };
+}
+
+function maskWebhookUrl(raw: string | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return "not set";
+  try {
+    const parsed = new URL(trimmed);
+    return `set(${parsed.origin}${parsed.pathname})`;
+  } catch {
+    return "set(nieparsowalny URL)";
   }
 }
 
@@ -340,7 +551,7 @@ if (import.meta.url === entry) {
       process.exitCode = code;
     })
     .catch((error: unknown) => {
-      console.error(error instanceof Error ? error.message : String(error));
+      console.error(redactText(error instanceof Error ? error.message : String(error)));
       process.exitCode = 1;
     });
 }

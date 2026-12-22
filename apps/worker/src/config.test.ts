@@ -220,4 +220,64 @@ describe("loadConfig", () => {
       loadConfig({ ...BASE, ARTICLE_IMAGES_MIN: "3", ARTICLE_IMAGES_MAX: "2" } as NodeJS.ProcessEnv)
     ).toThrow(/ARTICLE_IMAGES_MIN nie może przekraczać ARTICLE_IMAGES_MAX/);
   });
+
+  it("COMPLETION_WEBHOOK_*: puste stringi i brak dają undefined", () => {
+    const emptyDefaults = loadConfig(BASE as NodeJS.ProcessEnv);
+    expect(emptyDefaults.COMPLETION_WEBHOOK_URL).toBeUndefined();
+    expect(emptyDefaults.COMPLETION_WEBHOOK_SECRET).toBeUndefined();
+    expect(emptyDefaults.COMPLETION_WEBHOOK_BEARER_TOKEN).toBeUndefined();
+
+    const blanks = loadConfig({
+      ...BASE,
+      COMPLETION_WEBHOOK_URL: "   ",
+      COMPLETION_WEBHOOK_SECRET: "",
+      COMPLETION_WEBHOOK_BEARER_TOKEN: "  ",
+    } as NodeJS.ProcessEnv);
+    expect(blanks.COMPLETION_WEBHOOK_URL).toBeUndefined();
+    expect(blanks.COMPLETION_WEBHOOK_SECRET).toBeUndefined();
+    expect(blanks.COMPLETION_WEBHOOK_BEARER_TOKEN).toBeUndefined();
+  });
+
+  it("COMPLETION_WEBHOOK_URL akceptuje http://host.docker.internal i trimuje wartości", () => {
+    const config = loadConfig({
+      ...BASE,
+      COMPLETION_WEBHOOK_URL: "  http://host.docker.internal:42617/sop/kombain-done  ",
+      COMPLETION_WEBHOOK_SECRET: "  sec-123  ",
+      COMPLETION_WEBHOOK_BEARER_TOKEN: "  tok-456  ",
+    } as NodeJS.ProcessEnv);
+
+    expect(config.COMPLETION_WEBHOOK_URL).toBe("http://host.docker.internal:42617/sop/kombain-done");
+    expect(config.COMPLETION_WEBHOOK_SECRET).toBe("sec-123");
+    expect(config.COMPLETION_WEBHOOK_BEARER_TOKEN).toBe("tok-456");
+  });
+
+  it("COMPLETION_WEBHOOK_URL odrzuca zły protokół, nieparsowalny URL i Basic Auth", () => {
+    expect(() =>
+      loadConfig({ ...BASE, COMPLETION_WEBHOOK_URL: "ftp://example.com/hook" } as NodeJS.ProcessEnv)
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...BASE, COMPLETION_WEBHOOK_URL: "javascript:alert(1)" } as NodeJS.ProcessEnv)
+    ).toThrow();
+    expect(() =>
+      loadConfig({
+        ...BASE,
+        COMPLETION_WEBHOOK_URL: "http://user:pass@host.docker.internal:42617/sop/kombain-done",
+      } as NodeJS.ProcessEnv)
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...BASE, COMPLETION_WEBHOOK_URL: "not-a-url" } as NodeJS.ProcessEnv)
+    ).toThrow();
+  });
+
+  it("COMPLETION_WEBHOOK_SECRET i BEARER_TOKEN odrzucają znaki CR/LF", () => {
+    expect(() =>
+      loadConfig({ ...BASE, COMPLETION_WEBHOOK_SECRET: "sec\r\ninjected" } as NodeJS.ProcessEnv)
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...BASE, COMPLETION_WEBHOOK_SECRET: "sec\ninjected" } as NodeJS.ProcessEnv)
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...BASE, COMPLETION_WEBHOOK_BEARER_TOKEN: "tok\rinjected" } as NodeJS.ProcessEnv)
+    ).toThrow();
+  });
 });

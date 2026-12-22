@@ -36,6 +36,7 @@ import { resolveDecisionModel } from "./services/llm.js";
 import { triageCandidates } from "./services/triage.js";
 import type { TriageCandidateInput, TriageOutcome } from "./services/triage.js";
 import { formatRunSummary, shouldAlert } from "./services/notify.js";
+import type { CompletionArticleSummary } from "./services/notify.js";
 import type { VerifyStats } from "./services/factcheck.js";
 
 /** Tolerancja driftu crona przy filtrze interwału źródeł (F4). */
@@ -84,6 +85,8 @@ export interface RunReport {
   candidates_skipped_triage: number;
   published_last_24h: number;
   daily_cap_reached: boolean;
+  /** Lekka lista zapisanych artykułów (bez `text_content` i surowego HTML) dla completion webhooka. */
+  articles?: CompletionArticleSummary[];
 }
 
 export interface OrchestratorDeps {
@@ -105,6 +108,8 @@ export interface OrchestratorDeps {
   maxProcessed?: number;
   /** Wstrzykiwane w testach. */
   notify?: (text: string) => Promise<unknown>;
+  /** Gdy `true`, pomija końcowe podsumowanie przez `deps.notify` (alerty w trakcie runu nadal działają). */
+  skipSummaryNotify?: boolean;
   healthcheck?: (state: "start" | "success" | "fail") => Promise<unknown>;
   /** Wstrzykiwane w testach: odczyt historii 30d (domyślnie PG). */
   fetchHistory?: typeof fetchHistoricalContext30d;
@@ -241,6 +246,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     candidates_skipped_triage: 0,
     published_last_24h: 0,
     daily_cap_reached: false,
+    articles: [],
   };
 
   const elapsed = (): number => now().getTime() - startedMs;
@@ -560,7 +566,9 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     if (!isDry) {
       const summary = formatRunSummary(out, elapsed());
       const needsAlert = shouldAlert(out) || out.errors.some((error) => error.startsWith("timeout:"));
-      if (deps.notify) await deps.notify(needsAlert ? `⚠️ ALERT\n${summary}` : summary);
+      if (deps.notify && !deps.skipSummaryNotify) {
+        await deps.notify(needsAlert ? `⚠️ ALERT\n${summary}` : summary);
+      }
       if (deps.healthcheck) await deps.healthcheck("success");
     }
 
@@ -946,6 +954,16 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
   switch (outcome.status) {
     case "published":
       report.published += 1;
+      if (outcome.articleId && outcome.slug) {
+        report.articles ??= [];
+        report.articles.push({
+          id: outcome.articleId,
+          status: "published",
+          needs_human_check: outcome.needsHumanCheck ?? false,
+          title: outcome.title ?? outcome.slug,
+          slug: outcome.slug,
+        });
+      }
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
       report.fallback_used += outcome.extraFallbacks ?? 0;
       if (outcome.imageVia === "default") report.image_fallback_used += 1;
@@ -955,6 +973,16 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
       break;
     case "draft":
       report.draft += 1;
+      if (outcome.articleId && outcome.slug) {
+        report.articles ??= [];
+        report.articles.push({
+          id: outcome.articleId,
+          status: "draft",
+          needs_human_check: outcome.needsHumanCheck ?? true,
+          title: outcome.title ?? outcome.slug,
+          slug: outcome.slug,
+        });
+      }
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
       report.fallback_used += outcome.extraFallbacks ?? 0;
       if (outcome.researchFailed) report.research_failed += 1;

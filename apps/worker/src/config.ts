@@ -9,6 +9,51 @@ import {
   DEFAULT_IMAGE_TIMEOUT_MS,
 } from "./services/media.js";
 
+const optionalHeaderSecret = z.preprocess(
+  (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+  z
+    .string()
+    .trim()
+    .min(1)
+    .refine((val) => !/[\r\n]/.test(val), {
+      message: "Wartość nagłówka nie może zawierać znaków CR/LF",
+    })
+    .optional()
+);
+
+const optionalWebhookUrl = z.preprocess(
+  (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+  z
+    .string()
+    .trim()
+    .superRefine((raw, ctx) => {
+      let parsed: URL;
+      try {
+        parsed = new URL(raw);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "COMPLETION_WEBHOOK_URL musi być poprawnym adresem URL",
+        });
+        return;
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "COMPLETION_WEBHOOK_URL musi używać protokołu http lub https",
+        });
+        return;
+      }
+      if (parsed.username !== "" || parsed.password !== "") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "COMPLETION_WEBHOOK_URL nie może zawierać danych uwierzytelniających (Basic Auth)",
+        });
+      }
+    })
+    .optional()
+);
+
 const envSchema = z.object({
   DIRECT_DATABASE_URL: z.string().min(1),
   GEMINI_API_KEY: z.string().min(1),
@@ -74,6 +119,10 @@ const envSchema = z.object({
   TELEGRAM_BOT_TOKEN: z.string().optional(),
   TELEGRAM_CHAT_ID: z.string().optional(),
   HEALTHCHECKS_PING_URL: z.string().optional(),
+  // Opcjonalny completion webhook (np. ZeroClaw: POST /sop/kombain-done) — wyłącznie z env.
+  COMPLETION_WEBHOOK_URL: optionalWebhookUrl,
+  COMPLETION_WEBHOOK_SECRET: optionalHeaderSecret,
+  COMPLETION_WEBHOOK_BEARER_TOKEN: optionalHeaderSecret,
   // Okładki: wyłącznie generowane przez AI (gemini/fal) albo grafika domyślna kategorii (off).
   IMAGE_PROVIDER: z.preprocess(
     (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),

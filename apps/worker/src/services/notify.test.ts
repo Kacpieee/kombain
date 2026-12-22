@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  completionWebhookConfigFromConfig,
   formatRunSummary,
   notify,
   notifyDepsFromConfig,
   pingHealthcheck,
+  redactText,
   resetNotifyRateLimit,
+  sendCompletionWebhook,
+  sendTelegramMessage,
   shouldAlert,
 } from "./notify.js";
+import type { CompletionWebhookPayload } from "./notify.js";
 
 const REPORT = {
   sources: 2,
@@ -300,3 +305,336 @@ function restore(name: string, value: string | undefined): void {
   if (value === undefined) delete process.env[name];
   else process.env[name] = value;
 }
+
+const WEBHOOK_PAYLOAD: CompletionWebhookPayload = {
+  event: "kombain_run_finished",
+  run_id: "run-123",
+  trigger: "zeroclaw",
+  status: "ok",
+  dry_run: false,
+  duration_sec: 42,
+  exit_code: 0,
+  summary: {
+    sources: 3,
+    source_errors: 0,
+    processed: 2,
+    published: 1,
+    draft: 1,
+    rejected: 0,
+    dropped_silent: 0,
+    errors: [],
+  },
+  summary_text: "Worker zakończony w 42s",
+  articles: [
+    {
+      id: "art-1",
+      status: "published",
+      needs_human_check: false,
+      title: "Drony RTK",
+      slug: "drony-rtk",
+    },
+  ],
+};
+
+describe("completion webhook i redakcja sekretów", () => {
+  it("bez URL zwraca missing_webhook_url bez wywołania fetch", async () => {
+    const fetchFn = vi.fn(async () => ({ ok: true, status: 200 }) as Response);
+    const result = await sendCompletionWebhook({}, WEBHOOK_PAYLOAD, fetchFn as unknown as typeof fetch);
+
+    expect(result).toEqual({ ok: false, reason: "missing_webhook_url" });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("ustawia wymagane nagłówki oraz warunkowe sekrety (i pomija je gdy puste)", async () => {
+    let seenHeaders: Record<string, string> = {};
+    const fetchFn = vi.fn(async (_url: string, init?: RequestInit) => {
+      seenHeaders = (init?.headers ?? {}) as Record<string, string>;
+      return { ok: true, status: 202 } as Response;
+    });
+
+    const withAuth = await sendCompletionWebhook(
+      {
+        completionWebhookUrl: "http://host.docker.internal:42617/sop/kombain-done",
+        completionWebhookSecret: "wh-sec+1",
+        completionWebhookBearerToken: "bearer/tok=2",
+      },
+      WEBHOOK_PAYLOAD,
+      fetchFn as unknown as typeof fetch
+    );
+    expect(withAuth).toEqual({ ok: true, status: 202 });
+    expect(seenHeaders["Content-Type"]).toBe("application/json");
+    expect(seenHeaders["X-Idempotency-Key"]).toBe("run-123");
+    expect(seenHeaders["X-Webhook-Secret"]).toBe("wh-sec+1");
+    expect(seenHeaders.Authorization).toBe("Bearer bearer/tok=2");
+
+    const withoutAuth = await sendCompletionWebhook(
+      { completionWebhookUrl: "http://host.docker.internal:42617/sop/kombain-done" },
+      WEBHOOK_PAYLOAD,
+      fetchFn as unknown as typeof fetch
+    );
+    expect(withoutAuth).toEqual({ ok: true, status: 202 });
+    expect(seenHeaders["X-Webhook-Secret"]).toBeUndefined();
+    expect(seenHeaders.Authorization).toBeUndefined();
+  });
+
+  it("redaguje sekrety raw i URL-encoded w polach tekstowych i nie wysyła text_content", async () => {
+    const secret = "sec/val+1=2";
+    const encoded = encodeURIComponent(secret);
+    const bearer = "tok/abc+9";
+    const encodedBearer = encodeURIComponent(bearer);
+    let sentBody = "";
+
+    const fetchFn = vi.fn(async (_url: string, init?: RequestInit) => {
+      sentBody = String(init?.body ?? "");
+      return { ok: true, status: 200 } as Response;
+    });
+
+    const payloadWithExtras = {
+      ...WEBHOOK_PAYLOAD,
+      status: "error" as const,
+      exit_code: 1,
+      summary: {
+        ...WEBHOOK_PAYLOAD.summary,
+        errors: [`raw=${secret}`, `enc=${encoded}`],
+      },
+      summary_text: `summary ${bearer} ${encodedBearer}`,
+      articles: [
+        {
+          id: "art-1",
+          status: "draft" as const,
+          needs_human_check: true,
+          title: `Tytuł ${secret}`,
+          slug: `slug-${encoded}`,
+          text_content: "SUROWY TEKST ARTYKULU NIE MOZE WYJSC",
+        },
+      ],
+      error: `err=${secret} enc=${encodedBearer}`,
+    } as unknown as CompletionWebhookPayload;
+
+    const result = await sendCompletionWebhook(
+      {
+        completionWebhookUrl: "http://host.docker.internal:42617/sop/kombain-done",
+        completionWebhookSecret: secret,
+        completionWebhookBearerToken: bearer,
+      },
+      payloadWithExtras,
+      fetchFn as unknown as typeof fetch
+    );
+
+    expect(result).toEqual({ ok: true, status: 200 });
+    for (const leaked of [secret, encoded, bearer, encodedBearer, "text_content", "SUROWY TEKST"]) {
+      expect(sentBody).not.toContain(leaked);
+    }
+    const parsed = JSON.parse(sentBody) as CompletionWebhookPayload;
+    expect(parsed.summary.errors).toEqual(["raw=[redacted]", "enc=[redacted]"]);
+    expect(parsed.summary_text).toBe("summary [redacted] [redacted]");
+    expect(parsed.articles[0]?.title).toBe("Tytuł [redacted]");
+    expect(parsed.articles[0]?.slug).toBe("slug-[redacted]");
+    expect(parsed.error).toBe("err=[redacted] enc=[redacted]");
+  });
+
+  it("notifyDepsFromConfig, envSecrets i redactText obejmują sekrety webhooka", () => {
+    const deps = notifyDepsFromConfig({
+      COMPLETION_WEBHOOK_SECRET: "wh-sec-1",
+      COMPLETION_WEBHOOK_BEARER_TOKEN: "wh-tok-2",
+    });
+    expect(deps.secrets).toContain("wh-sec-1");
+    expect(deps.secrets).toContain("wh-tok-2");
+
+    const whCfg = completionWebhookConfigFromConfig({
+      COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+      COMPLETION_WEBHOOK_SECRET: "wh-sec-1",
+      COMPLETION_WEBHOOK_BEARER_TOKEN: "wh-tok-2",
+    });
+    expect(whCfg.completionWebhookUrl).toBe("http://host.docker.internal:42617/sop/kombain-done");
+    expect(whCfg.secrets).toContain("wh-sec-1");
+    expect(whCfg.secrets).toContain("wh-tok-2");
+
+    const savedSec = process.env.COMPLETION_WEBHOOK_SECRET;
+    const savedTok = process.env.COMPLETION_WEBHOOK_BEARER_TOKEN;
+    process.env.COMPLETION_WEBHOOK_SECRET = "env-wh/sec";
+    process.env.COMPLETION_WEBHOOK_BEARER_TOKEN = "env-wh/tok";
+    try {
+      const redacted = redactText(
+        `a=env-wh/sec b=${encodeURIComponent("env-wh/sec")} c=${encodeURIComponent("env-wh/tok")}`
+      );
+      expect(redacted).toBe("a=[redacted] b=[redacted] c=[redacted]");
+    } finally {
+      restore("COMPLETION_WEBHOOK_SECRET", savedSec);
+      restore("COMPLETION_WEBHOOK_BEARER_TOKEN", savedTok);
+    }
+  });
+
+  it("nie jest blokowany przez 60s rate-limit Telegrama (i sendTelegramMessage też nie)", async () => {
+    resetNotifyRateLimit();
+    const sentTg: string[] = [];
+    const tgDeps = {
+      token: "bot",
+      chatId: "chat",
+      now: () => 10_000_000,
+      send: async (text: string) => {
+        sentTg.push(text);
+      },
+    };
+
+    await expect(notify("research fallback", tgDeps)).resolves.toBe(true);
+    // Drugi zwykły alert w tej samej minucie nadal jest blokowany:
+    await expect(notify("second alert", tgDeps)).resolves.toBe(false);
+
+    const fetchFn = vi.fn(async () => ({ ok: true, status: 200 }) as Response);
+    const wh = await sendCompletionWebhook(
+      { completionWebhookUrl: "http://host.docker.internal:42617/sop/kombain-done" },
+      WEBHOOK_PAYLOAD,
+      fetchFn as unknown as typeof fetch
+    );
+    expect(wh).toEqual({ ok: true, status: 200 });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+
+    // Fallback na Telegram zaraz po alercie <60s również wychodzi bez blokady:
+    await expect(sendTelegramMessage("fallback summary", tgDeps)).resolves.toBe(true);
+    expect(sentTg).toEqual(["research fallback", "fallback summary"]);
+  });
+
+  it("HTTP 500 / timeout / błąd sieci zwracają ok=false bez rzutu wyjątku", async () => {
+    const http500 = await sendCompletionWebhook(
+      { completionWebhookUrl: "http://host.docker.internal:42617/sop/kombain-done" },
+      WEBHOOK_PAYLOAD,
+      (async () => ({ ok: false, status: 500 }) as Response) as unknown as typeof fetch
+    );
+    expect(http500).toEqual({ ok: false, status: 500, reason: "http_500" });
+
+    const timeout = await sendCompletionWebhook(
+      { completionWebhookUrl: "http://host.docker.internal:42617/sop/kombain-done" },
+      WEBHOOK_PAYLOAD,
+      (async () => {
+        const err = new Error("The operation timed out");
+        err.name = "TimeoutError";
+        throw err;
+      }) as unknown as typeof fetch
+    );
+    expect(timeout.ok).toBe(false);
+    if (!timeout.ok) expect(timeout.reason).toContain("timed out");
+
+    const network = await sendCompletionWebhook(
+      {
+        completionWebhookUrl: "http://host.docker.internal:42617/sop/kombain-done",
+        completionWebhookSecret: "secret-in-err",
+      },
+      WEBHOOK_PAYLOAD,
+      (async () => {
+        throw new Error("ECONNREFUSED secret-in-err");
+      }) as unknown as typeof fetch
+    );
+    expect(network.ok).toBe(false);
+    if (!network.ok) {
+      expect(network.reason).not.toContain("secret-in-err");
+      expect(network.reason).toContain("[redacted]");
+    }
+  });
+
+  it("redaguje query string i fragment URL w błędzie fetch", async () => {
+    const url = "https://example.test/sop?token=SUPER_SECRET#frag";
+    const result = await sendCompletionWebhook(
+      { completionWebhookUrl: url },
+      WEBHOOK_PAYLOAD,
+      (async () => {
+        throw new Error(`request failed for ${url}`);
+      }) as unknown as typeof fetch
+    );
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).not.toContain("SUPER_SECRET");
+      expect(result.reason).not.toContain("?token=");
+      expect(result.reason).not.toContain("#frag");
+      expect(result.reason).toContain("https://example.test/sop");
+    }
+
+    const partial = await sendCompletionWebhook(
+      { completionWebhookUrl: url },
+      WEBHOOK_PAYLOAD,
+      (async () => {
+        throw new Error("bad query ?token=SUPER_SECRET and tail SUPER_SECRET");
+      }) as unknown as typeof fetch
+    );
+
+    expect(partial.ok).toBe(false);
+    if (!partial.ok) {
+      expect(partial.reason).not.toContain("SUPER_SECRET");
+      expect(partial.reason).not.toContain("?token=");
+      expect(partial.reason).toContain("[redacted]");
+    }
+  });
+
+  it("krótkie parametry URL (v=10, mode=re, #1) nie psują błędów sieciowych ani markera [redacted]", async () => {
+    const url = "https://example.test/sop?v=10&mode=re#1";
+    const result = await sendCompletionWebhook(
+      { completionWebhookUrl: url },
+      WEBHOOK_PAYLOAD,
+      (async () => {
+        throw new Error(`connect ECONNREFUSED 172.18.0.1:42617 after 10s for ${url}`);
+      }) as unknown as typeof fetch
+    );
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain("172.18.0.1:42617");
+      expect(result.reason).toContain("10s");
+      expect(result.reason).not.toContain("?v=10&mode=re#1");
+      expect(result.reason).not.toContain("[[redacted]");
+      expect(result.reason).not.toContain("redact[redacted]");
+    }
+
+    const partial = await sendCompletionWebhook(
+      { completionWebhookUrl: url },
+      WEBHOOK_PAYLOAD,
+      (async () => {
+        throw new Error("172.18.0.1:42617 timeout 10s query ?v=10&mode=re tail #1");
+      }) as unknown as typeof fetch
+    );
+
+    expect(partial.ok).toBe(false);
+    if (!partial.ok) {
+      expect(partial.reason).toContain("172.18.0.1:42617");
+      expect(partial.reason).toContain("10s");
+      expect(partial.reason).not.toContain("?v=10&mode=re");
+      expect(partial.reason).not.toContain("#1");
+      expect(partial.reason).not.toContain("[[redacted]");
+      expect(partial.reason).not.toContain("redact[redacted]");
+    }
+  });
+
+  it("redactText działa jednoprzebiegowo — krótkie tokeny 're'/'ed' nie korumpują [redacted]", () => {
+    const out = redactText("err=LONG_SECRET+1 short=re tail=ed", ["LONG_SECRET+1", "re", "ed"]);
+    expect(out).toBe("err=[redacted] short=[redacted] tail=[redacted]");
+    expect(out).not.toContain("[[redacted]");
+    expect(out).not.toContain("redact[redacted]");
+  });
+
+  it("odrzuca CR/LF w X-Idempotency-Key, X-Webhook-Secret i Authorization bez wywołania fetch", async () => {
+    const fetchFn = vi.fn(async () => ({ ok: true, status: 200 }) as Response);
+
+    const badRunId = await sendCompletionWebhook(
+      { completionWebhookUrl: "https://example.test/sop" },
+      { ...WEBHOOK_PAYLOAD, run_id: "run\r\nX-Evil: 1" },
+      fetchFn as unknown as typeof fetch
+    );
+    expect(badRunId).toEqual({ ok: false, reason: "invalid_header_value" });
+
+    const badSecret = await sendCompletionWebhook(
+      { completionWebhookUrl: "https://example.test/sop", completionWebhookSecret: "sec\nval" },
+      WEBHOOK_PAYLOAD,
+      fetchFn as unknown as typeof fetch
+    );
+    expect(badSecret).toEqual({ ok: false, reason: "invalid_header_value" });
+
+    const badBearer = await sendCompletionWebhook(
+      { completionWebhookUrl: "https://example.test/sop", completionWebhookBearerToken: "tok\rval" },
+      WEBHOOK_PAYLOAD,
+      fetchFn as unknown as typeof fetch
+    );
+    expect(badBearer).toEqual({ ok: false, reason: "invalid_header_value" });
+
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+});

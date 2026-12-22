@@ -2321,4 +2321,52 @@ describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
     expect(emptyReport.research_failed).toBe(0);
     expect(emptyReport.draft_rate).toBe(0);
   });
+
+  it("articles[] zbiera lekkie podsumowania published i draft bez text_content oraz respektuje skipSummaryNotify", async () => {
+    const sent: string[] = [];
+    const responses: ArticleOutcome[] = [
+      {
+        status: "published",
+        articleId: "a1",
+        slug: "drony-rtk",
+        title: "Drony RTK",
+        needsHumanCheck: false,
+        via: "direct",
+        imageVia: "ai",
+      },
+      {
+        status: "draft",
+        articleId: "a2",
+        slug: "agri-pv",
+        title: "Agri-PV",
+        needsHumanCheck: true,
+        via: "direct",
+      },
+    ];
+    let idx = 0;
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...defaultInfra(),
+      loadSources: async () => [SOURCES[0]!],
+      ingest: async () => ({
+        sourceId: "s1",
+        type: "rss" as const,
+        candidates: [candidate("s1", "https://x/1"), candidate("s1", "https://x/2")],
+        error: null,
+      }),
+      process: async () => responses[idx++]!,
+      notify: async (text) => {
+        sent.push(text);
+      },
+      skipSummaryNotify: true,
+      log: () => {},
+    });
+
+    expect(report.articles).toEqual([
+      { id: "a1", status: "published", needs_human_check: false, title: "Drony RTK", slug: "drony-rtk" },
+      { id: "a2", status: "draft", needs_human_check: true, title: "Agri-PV", slug: "agri-pv" },
+    ]);
+    expect(JSON.stringify(report.articles)).not.toContain("text_content");
+    expect(sent).toEqual([]);
+  });
 });

@@ -8,6 +8,14 @@ services:
       dockerfile: apps/worker/Dockerfile
     container_name: kombain-worker
     env_file: ./worker.env
+    # OPS: kontener działa w sieci bridge n8n-docker_default, więc samo
+    # host.docker.internal:host-gateway NIE dotrze do usługi zbindowanej wyłącznie
+    # na 127.0.0.1:42617 (ECONNREFUSED). ZeroClaw (lub lokalne proxy) musi
+    # nasłuchiwać na bramie mostka n8n-docker_default (np. 172.x.x.1:42617 —
+    # preferowane, bez wystawiania portu na internet) albo na 0.0.0.0 z regułą
+    # firewalla (ufw/iptables) dopuszczającą wyłącznie ruch z sieci Dockera.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - n8n-docker_default
     restart: "no"

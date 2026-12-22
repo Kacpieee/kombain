@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] FEAT: opcjonalny completion webhook dla ZeroClaw (`COMPLETION_WEBHOOK_*`, `--run-id`, `--trigger`, `--notify-mode <telegram|webhook|both|auto>`, osobny kanał bez rate-limitu Telegrama, `articles[]` w `RunReport`, raportowanie fatal w `cli.ts`, `dry-run` dla `webhook`/`both`, fallback `webhook -> telegram`, `extra_hosts` w `deploy/worker.compose.yml` + testy) — `[CORE]`
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)

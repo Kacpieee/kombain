@@ -55,6 +55,8 @@ export type ArticleOutcome =
       status: "published";
       articleId: string;
       slug: string;
+      title?: string;
+      needsHumanCheck?: boolean;
       via: string | null;
       imageVia: ProcessedImage["via"];
       imageFallbackReason?: string;
@@ -74,6 +76,8 @@ export type ArticleOutcome =
       status: "draft";
       articleId: string;
       slug: string;
+      title?: string;
+      needsHumanCheck?: boolean;
       via: string | null;
       imageVia?: ProcessedImage["via"];
       verify?: VerifyStats;
@@ -286,12 +290,13 @@ export async function processArticle(
       };
     }
 
+    const draftTitle = fallbackTitle(originalTitle);
     const saved = await save(pool, {
       status: "draft",
       sourceId: candidate.sourceId,
       sourceUrl: candidate.sourceUrl,
       categoryName: category,
-      title: fallbackTitle(originalTitle),
+      title: draftTitle,
       contentHtml: `<p>${escapeHtml(sourceText.slice(0, 2000))}</p>`,
       tldr: null,
       techSummary: null,
@@ -307,6 +312,8 @@ export async function processArticle(
         status: "draft",
         articleId: saved.articleId,
         slug: saved.slug,
+        title: draftTitle,
+        needsHumanCheck: true,
         via,
         extraFallbacks,
         ...(researchFailed ? { researchFailed: true } : {}),
@@ -360,6 +367,7 @@ export async function processArticle(
       };
     }
 
+    const needsHumanCheck = reviewed.needsHumanCheck || reviewed.stage !== null;
     const saved = await save(pool, {
       status: "draft",
       sourceId: candidate.sourceId,
@@ -372,7 +380,7 @@ export async function processArticle(
       imageUrl: null,
       tags: reviewed.article.tags,
       rejectionReason: reviewed.issues.join("; ") || `Review ${reviewed.stage}`,
-      needsHumanCheck: reviewed.needsHumanCheck || reviewed.stage !== null,
+      needsHumanCheck,
       externalRefs,
     });
 
@@ -381,6 +389,8 @@ export async function processArticle(
         status: "draft",
         articleId: saved.articleId,
         slug: saved.slug,
+        title: reviewed.article.title,
+        needsHumanCheck,
         via,
         verify: reviewed.verify,
         repairAttempts: reviewed.repairAttempts,
@@ -457,6 +467,8 @@ export async function processArticle(
       status: "published",
       articleId: saved.articleId,
       slug: saved.slug,
+      title: reviewed.article.title,
+      needsHumanCheck: false,
       via,
       imageVia: cover.via,
       ...(cover.via === "default" && cover.fallbackReason ? { imageFallbackReason: cover.fallbackReason } : {}),

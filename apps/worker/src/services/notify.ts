@@ -29,7 +29,7 @@ export interface NotifyDeps {
   secrets?: string[];
 }
 
-/** Podzbiór AppConfig potrzebny do Telegrama — bez czytania `process.env` w runtime. */
+/** Podzbiór AppConfig potrzebny do Telegrama i webhooka — bez czytania `process.env` w runtime. */
 export interface NotifyConfig {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
@@ -39,6 +39,80 @@ export interface NotifyConfig {
   FAL_API_KEY?: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
+  COMPLETION_WEBHOOK_URL?: string;
+  COMPLETION_WEBHOOK_SECRET?: string;
+  COMPLETION_WEBHOOK_BEARER_TOKEN?: string;
+}
+
+export type RunTrigger = "cron" | "zeroclaw" | "manual";
+export type NotifyMode = "telegram" | "webhook" | "both" | "auto";
+
+export interface CompletionArticleSummary {
+  id: string;
+  status: "published" | "draft";
+  needs_human_check: boolean;
+  title: string;
+  slug: string;
+}
+
+export interface CompletionWebhookPayload {
+  event: "kombain_run_finished";
+  run_id: string;
+  trigger: RunTrigger;
+  status: "ok" | "error";
+  dry_run: boolean;
+  duration_sec: number;
+  exit_code: number;
+  summary: {
+    sources: number;
+    source_errors: number;
+    processed: number;
+    published: number;
+    draft: number;
+    rejected: number;
+    dropped_silent: number;
+    errors: string[];
+    started_at?: string;
+    finished_at?: string;
+    research_failed?: number;
+    draft_rate?: number;
+    fallback_used?: number;
+    image_fallback_used?: number;
+    sources_skipped_interval?: number;
+    sources_paused?: number;
+    candidates_upserted?: number;
+    candidates_triaged?: number;
+    published_last_24h?: number;
+    daily_cap_reached?: boolean;
+  };
+  summary_text: string;
+  articles: CompletionArticleSummary[];
+  error?: string;
+}
+
+export interface CompletionWebhookConfig {
+  completionWebhookUrl?: string;
+  completionWebhookSecret?: string;
+  completionWebhookBearerToken?: string;
+  secrets?: string[];
+}
+
+export type CompletionWebhookResult =
+  | { ok: true; status: number }
+  | { ok: false; status?: number; reason: string };
+
+function collectConfigSecrets(config: NotifyConfig): string[] {
+  return [
+    config.GEMINI_API_KEY,
+    config.SCRAPINGANT_API_KEY,
+    config.DEEPSEEK_API_KEY,
+    config.FAL_API_KEY,
+    config.TELEGRAM_BOT_TOKEN,
+    config.R2_ACCESS_KEY_ID,
+    config.R2_SECRET_ACCESS_KEY,
+    config.COMPLETION_WEBHOOK_SECRET,
+    config.COMPLETION_WEBHOOK_BEARER_TOKEN,
+  ].filter((value): value is string => typeof value === "string" && value.length > 0);
 }
 
 /** Deps Telegrama z AppConfig: token/chat_id + lista sekretów do redakcji. */
@@ -46,15 +120,17 @@ export function notifyDepsFromConfig(config: NotifyConfig): NotifyDeps {
   return {
     token: config.TELEGRAM_BOT_TOKEN,
     chatId: config.TELEGRAM_CHAT_ID,
-    secrets: [
-      config.GEMINI_API_KEY,
-      config.SCRAPINGANT_API_KEY,
-      config.DEEPSEEK_API_KEY,
-      config.FAL_API_KEY,
-      config.TELEGRAM_BOT_TOKEN,
-      config.R2_ACCESS_KEY_ID,
-      config.R2_SECRET_ACCESS_KEY,
-    ].filter((value): value is string => typeof value === "string" && value.length > 0),
+    secrets: collectConfigSecrets(config),
+  };
+}
+
+/** Konfiguracja osobnego kanału completion webhooka z AppConfig. */
+export function completionWebhookConfigFromConfig(config: NotifyConfig): CompletionWebhookConfig {
+  return {
+    completionWebhookUrl: config.COMPLETION_WEBHOOK_URL,
+    completionWebhookSecret: config.COMPLETION_WEBHOOK_SECRET,
+    completionWebhookBearerToken: config.COMPLETION_WEBHOOK_BEARER_TOKEN,
+    secrets: collectConfigSecrets(config),
   };
 }
 
@@ -115,16 +191,13 @@ export function shouldAlert(report: SummaryReport): boolean {
   return false;
 }
 
-export async function notify(text: string, deps: NotifyDeps = {}): Promise<boolean> {
+/** Wysyłka końcowego podsumowania / fallbacku webhooka na Telegram — bez 60s rate-limitu `notify()`. */
+export async function sendTelegramMessage(text: string, deps: NotifyDeps = {}): Promise<boolean> {
   const token = deps.token ?? process.env.TELEGRAM_BOT_TOKEN ?? "";
   const chatId = deps.chatId ?? process.env.TELEGRAM_CHAT_ID ?? "";
   if (!token || !chatId) return false;
 
-  const now = (deps.now ?? Date.now)();
-  if (now - lastSentAt < MIN_INTERVAL_MS) return false;
-  lastSentAt = now;
-
-  const safe = redact(text, deps.secrets ?? envSecrets());
+  const safe = redactText(text, deps.secrets ?? envSecrets());
 
   try {
     if (deps.send) {
@@ -140,6 +213,81 @@ export async function notify(text: string, deps: NotifyDeps = {}): Promise<boole
     return response.ok;
   } catch {
     return false;
+  }
+}
+
+export async function notify(text: string, deps: NotifyDeps = {}): Promise<boolean> {
+  const token = deps.token ?? process.env.TELEGRAM_BOT_TOKEN ?? "";
+  const chatId = deps.chatId ?? process.env.TELEGRAM_CHAT_ID ?? "";
+  if (!token || !chatId) return false;
+
+  const now = (deps.now ?? Date.now)();
+  if (now - lastSentAt < MIN_INTERVAL_MS) return false;
+  lastSentAt = now;
+
+  return sendTelegramMessage(text, deps);
+}
+
+/** Osobny kanał completion webhooka (np. ZeroClaw) — całkowicie niezależny od rate-limitu Telegrama. */
+export async function sendCompletionWebhook(
+  config: CompletionWebhookConfig,
+  payload: CompletionWebhookPayload,
+  fetchFn: typeof fetch = fetch
+): Promise<CompletionWebhookResult> {
+  const url = config.completionWebhookUrl?.trim() ?? "";
+  if (!url) {
+    return { ok: false, reason: "missing_webhook_url" };
+  }
+
+  const secrets = [
+    ...(config.secrets ?? envSecrets()),
+    ...(config.completionWebhookSecret ? [config.completionWebhookSecret] : []),
+    ...(config.completionWebhookBearerToken ? [config.completionWebhookBearerToken] : []),
+  ].filter((value) => typeof value === "string" && value.length > 0);
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "X-Idempotency-Key": payload.run_id,
+  };
+  if (config.completionWebhookSecret) {
+    headers["X-Webhook-Secret"] = config.completionWebhookSecret;
+  }
+  if (config.completionWebhookBearerToken) {
+    headers.Authorization = `Bearer ${config.completionWebhookBearerToken}`;
+  }
+
+  const hasCrlf = [
+    headers["X-Idempotency-Key"],
+    headers["X-Webhook-Secret"],
+    headers.Authorization,
+  ].some((val) => typeof val === "string" && /[\r\n]/.test(val));
+  if (hasCrlf) {
+    return { ok: false, reason: "invalid_header_value" };
+  }
+
+  const safePayload = redactCompletionPayload(payload, secrets);
+
+  try {
+    const response = await fetchFn(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(safePayload),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.ok) {
+      return { ok: true, status: response.status };
+    }
+    return {
+      ok: false,
+      status: response.status,
+      reason: redactWebhookReason(`http_${response.status}`, url, secrets),
+    };
+  } catch (error) {
+    const rawReason = error instanceof Error ? error.message || error.name : String(error);
+    return {
+      ok: false,
+      reason: redactWebhookReason(rawReason || "network_error", url, secrets),
+    };
   }
 }
 
@@ -171,9 +319,134 @@ function envSecrets(): string[] {
     process.env.TELEGRAM_BOT_TOKEN,
     process.env.R2_ACCESS_KEY_ID,
     process.env.R2_SECRET_ACCESS_KEY,
+    process.env.COMPLETION_WEBHOOK_SECRET,
+    process.env.COMPLETION_WEBHOOK_BEARER_TOKEN,
   ].filter((value): value is string => typeof value === "string" && value.length > 0);
 }
 
-function redact(text: string, secrets: string[]): string {
-  return secrets.reduce((acc, secret) => acc.split(secret).join("[redacted]"), text);
+const SENSITIVE_PARAM_NAME_RE = /(token|secret|key|auth|sig|password|bearer|jwt|pass)/i;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Redaguje sekrety w postaci surowej oraz `encodeURIComponent(...)` jednoprzebiegowo (najdłuższe najpierw). */
+export function redactText(text: string, secrets: string[] = envSecrets()): string {
+  const tokens = new Set<string>();
+  for (const secret of secrets) {
+    if (!secret) continue;
+    tokens.add(secret);
+    const encoded = encodeURIComponent(secret);
+    if (encoded) tokens.add(encoded);
+  }
+  if (tokens.size === 0) return text;
+  const ordered = [...tokens].sort((a, b) => b.length - a.length);
+  const pattern = new RegExp(ordered.map(escapeRegExp).join("|"), "g");
+  return text.replace(pattern, "[redacted]");
+}
+
+/** Redaguje powód błędu webhooka — ukrywa query string, fragment, userinfo i wrażliwe wartości parametrów URL. */
+function redactWebhookReason(rawReason: string, webhookUrl: string, secrets: string[]): string {
+  let text = rawReason;
+  const urlSecrets = [...secrets];
+
+  try {
+    const parsed = new URL(webhookUrl);
+    const hasUserinfo = Boolean(parsed.username || parsed.password);
+    const hasSensitiveSuffix = Boolean(parsed.search || parsed.hash);
+    if (hasUserinfo) {
+      if (parsed.username && parsed.password) {
+        urlSecrets.push(`${parsed.username}:${parsed.password}`);
+      }
+      if (parsed.username && parsed.username.length >= 4) urlSecrets.push(parsed.username);
+      if (parsed.password && parsed.password.length >= 3) urlSecrets.push(parsed.password);
+    }
+    if (hasUserinfo || hasSensitiveSuffix) {
+      const safeOriginPath = `${parsed.origin}${parsed.pathname}`;
+      text = text.split(webhookUrl).join(safeOriginPath);
+      const encodedUrl = encodeURIComponent(webhookUrl);
+      if (encodedUrl !== webhookUrl) {
+        text = text.split(encodedUrl).join("[redacted]");
+      }
+      if (hasUserinfo && hasSensitiveSuffix) {
+        const noAuthUrl = `${parsed.origin}${parsed.pathname}${parsed.search}${parsed.hash}`;
+        text = text.split(noAuthUrl).join(safeOriginPath);
+      }
+    }
+    if (parsed.search) {
+      urlSecrets.push(parsed.search);
+      const queryBody = parsed.search.slice(1);
+      if (queryBody.length >= 6) urlSecrets.push(queryBody);
+    }
+    if (parsed.hash) {
+      urlSecrets.push(parsed.hash);
+      const hashBody = parsed.hash.slice(1);
+      if (hashBody.length >= 6) urlSecrets.push(hashBody);
+    }
+    for (const [key, val] of parsed.searchParams.entries()) {
+      if (key && val) {
+        urlSecrets.push(`${key}=${val}`);
+        urlSecrets.push(`${encodeURIComponent(key)}=${encodeURIComponent(val)}`);
+        urlSecrets.push(`${key}=${encodeURIComponent(val)}`);
+      }
+      if (val && (val.length >= 6 || (SENSITIVE_PARAM_NAME_RE.test(key) && val.length >= 3))) {
+        urlSecrets.push(val);
+      }
+    }
+  } catch {
+    if (webhookUrl) urlSecrets.push(webhookUrl);
+  }
+
+  return redactText(text, urlSecrets);
+}
+
+function redactCompletionPayload(
+  payload: CompletionWebhookPayload,
+  secrets: string[]
+): CompletionWebhookPayload {
+  const s = payload.summary;
+  const summary: CompletionWebhookPayload["summary"] = {
+    sources: s.sources,
+    source_errors: s.source_errors,
+    processed: s.processed,
+    published: s.published,
+    draft: s.draft,
+    rejected: s.rejected,
+    dropped_silent: s.dropped_silent,
+    errors: (s.errors ?? []).map((err) => redactText(err, secrets)),
+    ...(s.started_at !== undefined ? { started_at: s.started_at } : {}),
+    ...(s.finished_at !== undefined ? { finished_at: s.finished_at } : {}),
+    ...(s.research_failed !== undefined ? { research_failed: s.research_failed } : {}),
+    ...(s.draft_rate !== undefined ? { draft_rate: s.draft_rate } : {}),
+    ...(s.fallback_used !== undefined ? { fallback_used: s.fallback_used } : {}),
+    ...(s.image_fallback_used !== undefined ? { image_fallback_used: s.image_fallback_used } : {}),
+    ...(s.sources_skipped_interval !== undefined ? { sources_skipped_interval: s.sources_skipped_interval } : {}),
+    ...(s.sources_paused !== undefined ? { sources_paused: s.sources_paused } : {}),
+    ...(s.candidates_upserted !== undefined ? { candidates_upserted: s.candidates_upserted } : {}),
+    ...(s.candidates_triaged !== undefined ? { candidates_triaged: s.candidates_triaged } : {}),
+    ...(s.published_last_24h !== undefined ? { published_last_24h: s.published_last_24h } : {}),
+    ...(s.daily_cap_reached !== undefined ? { daily_cap_reached: s.daily_cap_reached } : {}),
+  };
+
+  const articles: CompletionArticleSummary[] = (payload.articles ?? []).map((article) => ({
+    id: article.id,
+    status: article.status,
+    needs_human_check: Boolean(article.needs_human_check),
+    title: redactText(article.title, secrets),
+    slug: redactText(article.slug, secrets),
+  }));
+
+  return {
+    event: payload.event,
+    run_id: payload.run_id,
+    trigger: payload.trigger,
+    status: payload.status,
+    dry_run: payload.dry_run,
+    duration_sec: payload.duration_sec,
+    exit_code: payload.exit_code,
+    summary,
+    summary_text: redactText(payload.summary_text, secrets),
+    articles,
+    ...(payload.error !== undefined ? { error: redactText(payload.error, secrets) } : {}),
+  };
 }
