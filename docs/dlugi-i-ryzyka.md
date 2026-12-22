@@ -64,3 +64,10 @@
 - **Problem i wpływ:** Honeypot ogranicza proste boty, ale nie zatrzyma zdeterminowanego spamu. Powtarzane żądania mogą tworzyć niechciane rekordy `contact_messages` i zużywać zasoby Cloudflare/Directus.
 - **Kierunek naprawy:** W osobnym tasku po decyzji Architekta rozważyć regułę rate-limit/WAF Cloudflare albo Turnstile, z zachowaniem obecnego kontraktu formularza.
 - **Weryfikacja po naprawie:** Test przekroczenia limitu zwraca `429` bez zapisu do Directus; poprawne żądanie i honeypot nadal działają zgodnie z kontraktem, a `verify.py` kończy się `exit 0`.
+
+### DR-13. Niepotwierdzony sygnał błędu dev-only w `CookieConsent`
+- **Priorytet:** Niski | **Wykryto:** 2026-12-22 (PROD-4 — Coder i Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/web/src/components/CookieConsent.astro:33,81,174`
+- **Problem i wpływ:** Coder zgłosił błąd skanera Vite wyłącznie w trybie dev, ale nie zachowano jego treści, stacku ani reprodukcji. Build, pełny `verify.py` oraz live proof GA4 i 404 przechodzą, więc nie potwierdzono problemu produkcyjnego. Gdyby sygnał był prawdziwy, potencjalny wpływ dotyczyłby inicjalizacji banera/Consent Mode i konsoli.
+- **Kierunek naprawy:** W osobnym tasku diagnozy zachować pełny błąd Vite ze stackiem, odtworzyć go na czystym środowisku dev i sprawdzić inicjalizację oraz preferencje cookies na buildzie produkcyjnym. Nie zmieniać kodu bez reprodukcji.
+- **Weryfikacja po naprawie:** Udokumentowana reprodukcja i przyczyna albo potwierdzenie false-positive; testy inicjalizacji i zgód na dev oraz buildzie produkcyjnym, a następnie `verify.py` z `exit 0`.
