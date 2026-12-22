@@ -2,6 +2,7 @@
 import SiteHeader from "../components/SiteHeader.astro";
 import type { Category } from "../lib/directus";
 import { robotsMetaContent, type NoindexDirective } from "../lib/robots";
+import { buildOrganizationJsonLd, serializeJsonLd, shouldEmitJsonLd } from "../lib/structured-data";
 import "../styles/tokens.css";
 import "../styles/global.css";
 
@@ -17,6 +18,8 @@ interface Props {
   canonicalUrl?: string;
   prevUrl?: string | null;
   nextUrl?: string | null;
+  /** Dodatkowe schematy JSON-LD strony (WebSite/Article/BreadcrumbList) — ponad Organization. */
+  jsonLd?: unknown[];
 }
 
 const {
@@ -31,6 +34,7 @@ const {
   canonicalUrl,
   prevUrl = null,
   nextUrl = null,
+  jsonLd = [],
 } = Astro.props;
 
 const canonical = canonicalUrl ?? new URL(Astro.url.pathname, Astro.site ?? Astro.url).toString();
@@ -38,6 +42,8 @@ const pageTitle = /kombain\.pl/i.test(title) ? title : `${title} — KombAIn.pl`
 const twitterCard = ogImage ? "summary_large_image" : "summary";
 const currentYear = new Date().getFullYear();
 const robotsContent = robotsMetaContent(noindex);
+/** Dane strukturalne wyłącznie na stronach indeksowalnych — nigdy na 404/noindex. */
+const jsonLdSchemas = shouldEmitJsonLd(noindex) ? [buildOrganizationJsonLd(), ...jsonLd] : [];
 ---
 <!doctype html>
 <html lang="pl">
@@ -65,6 +71,9 @@ const robotsContent = robotsMetaContent(noindex);
     {ogImage && <meta name="twitter:image" content={ogImage} />}
     <meta name="theme-color" content="#105c39" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    {jsonLdSchemas.map((schema) => (
+      <script is:inline type="application/ld+json" set:html={serializeJsonLd(schema)} />
+    ))}
     <slot name="head" />
   </head>
   <body>

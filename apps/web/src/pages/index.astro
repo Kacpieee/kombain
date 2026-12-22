@@ -21,6 +21,7 @@ import {
   type PaginatedArticles,
 } from "../lib/directus";
 import { buildPaginationSeo, isPageOutOfRange, parsePageParam } from "../lib/pagination";
+import { websiteJsonLdEntries } from "../lib/structured-data";
 
 const runtimeEnv = Astro.locals.runtime?.env ?? {};
 const config = resolveConfig(
@@ -119,6 +120,7 @@ const pageTitle = isNotFound
       canonicalUrl={seo?.canonical}
       prevUrl={seo?.prev}
       nextUrl={seo?.next}
+      jsonLd={websiteJsonLdEntries(isFirstPage)}
     >
       {isFirstPage && (
         <section class="home-hero-section" aria-label="Wyróżniony artykuł i najnowsze tematy">

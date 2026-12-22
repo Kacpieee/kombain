@@ -8,8 +8,7 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] SEO-2 `[FAST]`: JSON-LD `WebSite`/`Organization` oraz `Article` z `author=Organization` i `BreadcrumbList`, bez zmian DB; widoczne breadcrumbs muszą być spójne z danymi strukturalnymi. Kryterium: walidatory bez błędów, testy + `verify.py` + manual proof desktop/mobile i Rich Results Test.
-- [ ] SEO-3 `[FAST]`: limity finalnego title i meta description, `og:image:width/height/alt` oraz ujednolicenie metadanych do pisowni `KombAIn.pl` (domena bez zmian). Kryterium: testy graniczne i regresji + `verify.py` + manual proof SERP/social preview.
+- [ ] SEO-3 `[FAST]`: limity finalnego title i meta description, `og:image:width/height/alt` oraz ujednolicenie pisowni `KombAIn.pl` w metadanych, `og:site_name` i alt/ARIA logo (domena bez zmian). Kryterium: testy graniczne i regresji + `verify.py` + manual proof SERP/social preview.
 - [ ] OPS (użytkownik, DNS/Cloudflare): konsolidacja `www.kombain.pl` z `kombain.pl` i jeden redirect z każdego wariantu HTTP/HTTPS/www do kanonicznego HTTPS apex; agent nie wykonuje zmian w panelu ani DNS.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 

@@ -1,5 +1,6 @@
 ---
 import ArticleCard from "../../components/ArticleCard.astro";
+import Breadcrumbs from "../../components/Breadcrumbs.astro";
 import ExternalRefsBox from "../../components/ExternalRefsBox.astro";
 import TechSummaryBox from "../../components/TechSummaryBox.astro";
 import TldrBox from "../../components/TldrBox.astro";
@@ -24,6 +25,11 @@ import {
   safeSourceUrl,
   sourceHost,
 } from "../../lib/directus";
+import {
+  buildArticleJsonLd,
+  buildBreadcrumbListJsonLd,
+  type BreadcrumbEntry,
+} from "../../lib/structured-data";
 
 const slug = Astro.params.slug ?? "";
 const runtimeEnv = Astro.locals.runtime?.env ?? {};
@@ -68,6 +74,41 @@ if (article) applyCacheHeaders(Astro.response.headers);
 else applyCacheHeaders(Astro.response.headers, NO_STORE_CACHE_CONTROL);
 
 if (!article) Astro.response.status = 404;
+
+// Canonical liczony identycznie jak w MainLayout — ten sam URL trafia do <link rel="canonical">,
+// Article JSON-LD i ostatniego okruszka, więc dane strukturalne są spójne z metadanymi.
+const siteUrl = Astro.site ?? Astro.url;
+const canonicalUrl = article ? new URL(Astro.url.pathname, siteUrl).toString() : null;
+
+// Okruszki: Strona główna → Kategoria → Artykuł (kategoria z istniejącego fetchera
+// `fetchCategories` + `categoryById`, bez zmian DB/kontraktu); przy braku kategorii
+// artykuł ma okruszki Strona główna → Artykuł. Współdzielone 1:1 z BreadcrumbList JSON-LD.
+const breadcrumbItems: BreadcrumbEntry[] = [];
+if (article && canonicalUrl) {
+  breadcrumbItems.push({ name: "Strona główna", url: new URL("/", siteUrl).toString() });
+  if (category) {
+    breadcrumbItems.push({
+      name: category.name,
+      url: new URL(`/kategoria/${category.slug}`, siteUrl).toString(),
+    });
+  }
+  breadcrumbItems.push({ name: article.title, url: canonicalUrl });
+}
+
+const jsonLd =
+  article && canonicalUrl
+    ? [
+        buildArticleJsonLd({
+          title: article.title,
+          description,
+          canonicalUrl,
+          imageUrl: image?.src ?? null,
+          publishedAt: publishedIso,
+          categoryName: category?.name ?? null,
+        }),
+        buildBreadcrumbListJsonLd(breadcrumbItems),
+      ]
+    : [];
 ---
 <MainLayout
   title={article ? article.title : "Nie znaleziono artykułu"}
@@ -78,10 +119,17 @@ if (!article) Astro.response.status = 404;
   ogImage={image?.src ?? null}
   publishedTime={publishedIso}
   noindex={!article}
+  canonicalUrl={canonicalUrl ?? undefined}
+  jsonLd={jsonLd}
 >
   {
     article ? (
       <>
+        {breadcrumbItems.length > 0 && (
+          <div class="shell breadcrumbs-wrap">
+            <Breadcrumbs items={breadcrumbItems} />
+          </div>
+        )}
         <article>
           <header class="page-banner">
             <div class="shell">

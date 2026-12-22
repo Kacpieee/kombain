@@ -1,0 +1,44 @@
+---
+/**
+ * Widoczna nawigacja okruszkowa — semantic nav/ol/li z aria-label i aria-current="page".
+ * Wpisy (`BreadcrumbEntry`) są współdzielone z BreadcrumbList JSON-LD, więc widoczna
+ * nawigacja i dane strukturalne są spójne 1:1 (te same etykiety, URL-e i kolejność).
+ */
+import type { BreadcrumbEntry } from "../lib/structured-data";
+
+interface Props {
+  items: BreadcrumbEntry[];
+}
+
+const { items } = Astro.props;
+---
+
+{
+  items.length > 0 && (
+    <nav class="breadcrumbs" aria-label="Okruszki">
+      <ol class="breadcrumbs-list">
+        {items.map((item, index) => {
+          const isLast = index === items.length - 1;
+          return (
+            <li class="breadcrumbs-item">
+              {index > 0 && (
+                <span class="breadcrumbs-separator" aria-hidden="true">
+                  ›
+                </span>
+              )}
+              {isLast ? (
+                <span class="breadcrumbs-current" aria-current="page">
+                  {item.name}
+                </span>
+              ) : (
+                <a class="breadcrumbs-link" href={item.url}>
+                  {item.name}
+                </a>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </nav>
+  )
+}

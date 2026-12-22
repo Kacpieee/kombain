@@ -909,6 +909,55 @@ img {
   color: var(--color-ink-secondary);
 }
 
+/* ==========================================================================
+ * Nawigacja okruszkowa (widoczna, spójna 1:1 z BreadcrumbList JSON-LD)
+ * ========================================================================== */
+
+.breadcrumbs-wrap {
+  padding-block-start: clamp(0.75rem, 2vw, 1.25rem);
+}
+
+.breadcrumbs-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-sm);
+  color: var(--color-muted);
+}
+
+.breadcrumbs-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.breadcrumbs-separator {
+  color: var(--color-border-strong);
+  user-select: none;
+}
+
+.breadcrumbs-link {
+  color: var(--color-brand-primary);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.breadcrumbs-link:hover {
+  color: var(--color-brand-hover);
+  text-decoration: underline;
+}
+
+.breadcrumbs-current {
+  color: var(--color-ink-secondary);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .section-heading {
   display: flex;
   flex-wrap: wrap;

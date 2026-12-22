@@ -1,5 +1,6 @@
 ---
 import ArticleCard from "../../components/ArticleCard.astro";
+import Breadcrumbs from "../../components/Breadcrumbs.astro";
 import Pagination from "../../components/Pagination.astro";
 import MainLayout from "../../layouts/MainLayout.astro";
 import {
@@ -17,6 +18,10 @@ import {
 } from "../../lib/directus";
 import { buildPaginationSeo, isPageOutOfRange, parsePageParam } from "../../lib/pagination";
 import { categoryNoindexDirective } from "../../lib/robots";
+import {
+  buildBreadcrumbListJsonLd,
+  type BreadcrumbEntry,
+} from "../../lib/structured-data";
 
 const slug = Astro.params.slug ?? "";
 const runtimeEnv = Astro.locals.runtime?.env ?? {};
@@ -67,6 +72,18 @@ const seo = category && result && !isNotFound ? buildPaginationSeo(basePath, sit
 // kategoria z artykułami pozostaje indeksowalna; 404 bez zmian (samo noindex).
 const noindexDirective = categoryNoindexDirective(isNotFound, result?.totalCount ?? null);
 
+// Okruszki wyłącznie na indeksowalnej stronie kategorii (200 z artykułami) — spójne 1:1
+// z BreadcrumbList JSON-LD; 404 i noindex (pusta kategoria) nie dostają ani widocznych
+// okruszków, ani danych strukturalnych. URL ostatniego okruszka = canonical bieżącej strony.
+const breadcrumbItems: BreadcrumbEntry[] = [];
+if (category && !isNotFound && noindexDirective === false && seo) {
+  breadcrumbItems.push(
+    { name: "Strona główna", url: new URL("/", siteUrl).toString() },
+    { name: category.name, url: seo.canonical }
+  );
+}
+const jsonLd = breadcrumbItems.length > 0 ? [buildBreadcrumbListJsonLd(breadcrumbItems)] : [];
+
 const articles = result?.items ?? [];
 const isFirstPage = (result?.page ?? 1) === 1;
 const title = isNotFound
@@ -87,10 +104,16 @@ const ogImage = category ? categoryDefaultImage(category.slug) : null;
   canonicalUrl={seo?.canonical}
   prevUrl={seo?.prev}
   nextUrl={seo?.next}
+  jsonLd={jsonLd}
 >
   {
     category && !isNotFound && result ? (
       <>
+        {breadcrumbItems.length > 0 && (
+          <div class="shell breadcrumbs-wrap">
+            <Breadcrumbs items={breadcrumbItems} />
+          </div>
+        )}
         <section class="page-banner page-banner--centered">
           <div class="shell">
             <p class="eyebrow">Dział</p>
