@@ -8,6 +8,10 @@
 
 ## TERAZ (od góry, jeden na raz)
 
+- [ ] SEO-1 `[FAST]`: fundament crawlowania i indeksacji — własny `robots.txt`, dynamiczna `sitemap.xml` SSR z opublikowanych kanonicznych URL-i oraz `noindex,follow` i wykluczenie z sitemapy dla kategorii bez artykułów. Kryterium: live `robots.txt` i sitemap zwracają `200`, sitemap nie zawiera draftów/404/`noindex`, a pusta kategoria ma `noindex,follow`; testy + `verify.py` + manual proof live.
+- [ ] SEO-2 `[FAST]`: JSON-LD `WebSite`/`Organization` oraz `Article` z `author=Organization` i `BreadcrumbList`, bez zmian DB; widoczne breadcrumbs muszą być spójne z danymi strukturalnymi. Kryterium: walidatory bez błędów, testy + `verify.py` + manual proof desktop/mobile i Rich Results Test.
+- [ ] SEO-3 `[FAST]`: limity finalnego title i meta description, `og:image:width/height/alt` oraz ujednolicenie metadanych do pisowni `KombAIn.pl` (domena bez zmian). Kryterium: testy graniczne i regresji + `verify.py` + manual proof SERP/social preview.
+- [ ] OPS (użytkownik, DNS/Cloudflare): konsolidacja `www.kombain.pl` z `kombain.pl` i jeden redirect z każdego wariantu HTTP/HTTPS/www do kanonicznego HTTPS apex; agent nie wykonuje zmian w panelu ani DNS.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
