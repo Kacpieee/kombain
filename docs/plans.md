@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] OPS (użytkownik, DNS/Cloudflare): konsolidacja `www.kombain.pl` z `kombain.pl` i jeden redirect z każdego wariantu HTTP/HTTPS/www do kanonicznego HTTPS apex; agent nie wykonuje zmian w panelu ani DNS.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)

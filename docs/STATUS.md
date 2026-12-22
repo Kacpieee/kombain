@@ -26,6 +26,7 @@
 - **OPS (użytkownik, VPS):** wdrożenie aktualnej wersji F4 na VPS przez `deploy/scripts/release-worker.sh`, wykonanie migracji `deploy/sql/migrate-f4-scaling.sql` oraz nadanie uprawnienia odczytu `articles.external_refs` w Directus `Public API` przed deployem `apps/web` (szczegóły: `docs/plans.md` oraz `DR-6`).
 
 ## Ostatnie zmiany (max 10)
+- 2026-12-22: OPS www — `www.kombain.pl` skonsolidowane z HTTPS apex; live proof: jeden redirect dla HTTP apex i obu wariantów www, zero dla HTTPS apex, zachowana ścieżka/query, finał `200` z Cloudflare (`Done`).
 - 2026-12-22: HERO-1 — „Najnowsze wpisy” zaczyna od drugiego artykułu bez powielania hero; paginacja z poprawnym offset/count i pustym stanem przy jednym wpisie; 890 unit, verify 6/6, Approve R1/3 (`Done (auto) / Pending manual proof`, nowy niski DR-10).
 - 2026-12-22: SEO-3 — limity title 60 i description 160, kompletne OG image oraz spójna marka KombAIn.pl; Article JSON-LD zachowuje pełne dane widocznej treści; 881 unit, verify 6/6, Approve R2/3 (`Done (auto) / Pending manual proof`).
 - 2026-12-22: SEO-2 — bezpieczne JSON-LD WebSite/Organization/Article/BreadcrumbList oraz widoczne responsywne breadcrumbs; WebSite tylko na pierwszej stronie; 853 unit, verify 6/6, Approve R2/3 (`Done (auto) / Pending manual proof`).
@@ -35,7 +36,6 @@
 - 2026-12-22: Skrypt `deploy/scripts/configure-directus-ux.sh` (4 sekcje `group-detail` w `articles` bez TinyMCE, `readonly`/`conditions`, globalne bookmarki „Szkice do sprawdzenia” i „Tablica (Kanban)”, 2 Flows z wielofazowym upsert operacji i bezpiecznym `GET /fields/articles`) + `deploy/README.md` (`Done (auto) / Pending manual proof`).
 - 2026-12-22: Skrypt `deploy/scripts/configure-directus-fields.sh` (7 kontrolek UI Directusa Priorytet 1 wyłącznie przez `directus_fields.meta`, bez zmian PG, z `--dry-run` i `cache/clear?system=true`) + instrukcja użycia i Directus Flow `published_at` w `deploy/README.md` (`Done (auto) / Pending manual proof`).
 - 2026-12-21: Migracja na uniwersalny harness `_harness` v2.0 (`AGENTS.md`, `docs/project.md`, `.agents/roles/{coder,reviewer,shaper}.md`, `scripts/verify.py`, usunięcie starych pluginów/konfiguracji oraz zamknięcie nieaktualnych `DR-1`/`DR-2`).
-- 2026-12-20: Filtr wariantów językowych w `buildArticleExternalRefs` (`apps/worker/src/pipeline.ts`); 773 unit + `astro build`.
 
 ## Znane ograniczenia
 - Lokalnie brak demona Docker dla `scripts/db-test.sh` — testy integracyjne PG wymagają środowiska z Dockerem (lub VPS/CI).
