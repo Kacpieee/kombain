@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] OPS/DX: idempotentny skrypt `deploy/scripts/configure-directus-ux.sh` (Directus 10.13 UX bez zmian PG i bez ruszania `configure-directus-fields.sh`: układ/sekcje formularza `articles` bez TinyMCE na `text_content`, `readonly` i `conditions` dla `articles`/`sources`, globalne bookmarki „Szkice do sprawdzenia” i „Tablica (Kanban)”, oraz Flows „Kombain: auto published_at” i „Opublikuj zaznaczone”, tryb `--dry-run`) + aktualizacja `deploy/README.md` — `[FAST]`
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)

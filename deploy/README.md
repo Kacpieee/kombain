@@ -144,6 +144,28 @@ Logowanie działa tak samo jak w `register-collections.sh` (`DIRECTUS_URL`, `DIR
 - jednorazowo w panelu: oba pola mają `allowOther: true`, więc dowolną nową wartość można wpisać od razu w formularzu;
 - trwale na liście wyboru: dopisz wpis do `choices` w `deploy/scripts/configure-directus-fields.sh` (dla `fetch_interval_minutes` jako liczbę całkowitą JSON, nie string) i uruchom skrypt ponownie — nie wymaga to zmian w `packages/db/schema.sql` ani migracji bazy.
 
+### UX panelu Directusa (sekcje formularza, bookmarki i Flows)
+
+Po uruchomieniu `configure-directus-fields.sh` uruchom osobny, idempotentny skrypt `deploy/scripts/configure-directus-ux.sh`, który konfiguruje warstwę UX w Directusie 10.13 w 3 modułach:
+1. **Układ formularza `articles` i pola pomocnicze (`articles` + `sources`):** tworzy 4 aliasy `group-detail` (`grp_publication`, `grp_content`, `grp_ai`, `grp_diagnostics`), porządkuje pola (`group`/`sort`/`width`) oraz ustawia `readonly` i `conditions` (m.in. ukrycie `articles.rejection_reason` dla `status == 'published'` i `sources.link_selector` dla `type != 'scraper'`).
+2. **Globalne bookmarki (`/presets`, `user: null`, `role: null`):** „Szkice do sprawdzenia” (`tabular`) oraz „Tablica (Kanban)” (`kanban`, bez nadpisywania domyślnego presetu `bookmark: null`).
+3. **Flows i Operations (`/flows` + `/operations`):** automatyczne uzupełnianie `published_at` („Kombain: auto published_at”) oraz akcję hurtową „Opublikuj zaznaczone” (z filtrem `category_id._nnull` i bez nadpisywania istniejącego `published_at`).
+
+Zasady bezpieczeństwa i rozdziału odpowiedzialności:
+- **Zero zmian w PostgreSQL** — `PATCH` na istniejących kolumnach wysyła wyłącznie `meta` (po weryfikacji `schema != null`), a aliasy grup sprawdzają `schema == null` (ochrona przed kolizją z kolumną PG).
+- **Rozdział od `configure-directus-fields.sh`:** na 7 polach zarządzanych przez `configure-directus-fields.sh` skrypt zmienia wyłącznie `width`, `sort` i `group` — nie nadpisuje `interface`, `options`, `display` ani `display_options`.
+- **Brak TinyMCE (`input-rich-text-html`) na `articles.text_content`:** domyślny TinyMCE niszczy `<figure class="article-inline-figure">` generowane przez workera (`apps/worker/src/services/media.ts`).
+
+Uruchom po `configure-directus-fields.sh` — najpierw `--dry-run` (wyłącznie `GET`, bez `POST`/`PATCH`/`DELETE` i bez `cache/clear`), następnie właściwy przebieg (z czyszczeniem cache `POST /utils/cache/clear?system=true` i weryfikacją końcową):
+
+```bash
+cd ~/kombain-deploy
+bash deploy/scripts/configure-directus-ux.sh --dry-run
+bash deploy/scripts/configure-directus-ux.sh
+```
+
+**Uwaga o bookmarku Kanban:** globalny preset (`user: null, role: null`) nie nadpisuje widoków zapisanych indywidualnie przez użytkownika. Jeśli wygląd karty Kanban w Directus 10.13 będzie wymagał korekty nazwy pola w `layout_options.kanban`, sprawdź zapisany preset przez `GET /presets?filter[bookmark][_eq]=Tablica%20(Kanban)` i porównaj klucze.
+
 ### Migracja bazy utworzonej przed `article_tags.id`
 
 Bazy postawione wcześniejszą wersją `schema.sql` mają złożony PK `(article_id, tag_id)` — Directus 10 takiej kolekcji nie widzi. `init-db.sh` nie rusza istniejącego schematu, więc migrację wykonuje się raz, ręcznie (tabele zwykle puste):
@@ -501,6 +523,8 @@ curl -fsS -X POST "$PAGES_DEPLOY_HOOK_URL" -o /dev/null -w '%{http_code}\n'
 `PAGES_DEPLOY_HOOK_URL` trzymaj w Directusie/Cloudflare, nie w repo ani w `.env` workera.
 
 ### 15.3a Directus Flow: automatyczne `published_at` przy ręcznej publikacji
+
+> Ten Flow oraz hurtowy przycisk „Opublikuj zaznaczone” tworzy automatycznie skrypt `deploy/scripts/configure-directus-ux.sh` (patrz §6). Poniższy opis pozostaje jako referencja ręczna i audytowa.
 
 Worker przy publikacji wpisuje `published_at = NOW()` bezpośrednio w SQL. Gdy redaktor ręcznie zmieni `articles.status` z `draft` na `published` w panelu Directusa, kolumna `published_at` zostaje `NULL`, przez co artykuł wypada ze standardowego sortowania frontendu (`apps/web` sortuje po `-published_at`).
 
