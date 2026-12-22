@@ -1,0 +1,145 @@
+---
+import MainLayout from "../layouts/MainLayout.astro";
+import {
+  CONTACT_EMAIL_MAX,
+  CONTACT_MESSAGE_MAX,
+  CONTACT_NAME_MAX,
+  HONEYPOT_FIELD,
+} from "../lib/contact";
+import { applyCacheHeaders, fetchCategories, resolveConfig } from "../lib/directus";
+
+const runtimeEnv = Astro.locals.runtime?.env ?? {};
+const config = resolveConfig(
+  runtimeEnv.DIRECTUS_URL ?? import.meta.env.DIRECTUS_URL,
+  runtimeEnv.DIRECTUS_PUBLIC_READ_TOKEN ?? import.meta.env.DIRECTUS_PUBLIC_READ_TOKEN
+);
+
+const categories = await fetchCategories(config).catch(() => []);
+applyCacheHeaders(Astro.response.headers);
+---
+<MainLayout
+  title="Kontakt"
+  description="Kontakt z redakcją KombAIn.pl — formularz kontaktowy lub e-mail kontakt@kombain.pl."
+  categories={categories}
+>
+  <section class="page-banner page-banner--centered">
+    <div class="shell">
+      <p class="eyebrow">Kontakt</p>
+      <h1>Napisz do redakcji</h1>
+      <p class="page-banner-lead">
+        Masz pytanie, propozycję tematu albo uwagę do artykułu? Wypełnij formularz lub napisz
+        bezpośrednio na <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>.
+      </p>
+    </div>
+  </section>
+
+  <section class="contact-wrap shell" aria-labelledby="contact-form-heading">
+    <div class="contact-card">
+      <h2 id="contact-form-heading" class="contact-card-title">Formularz kontaktowy</h2>
+      <form class="contact-form" data-contact-form action="/api/contact" method="post">
+        <div class="form-field">
+          <label for="contact-name">Imię lub nazwa</label>
+          <input
+            id="contact-name"
+            name="name"
+            type="text"
+            required
+            maxlength={CONTACT_NAME_MAX}
+            autocomplete="name"
+          />
+        </div>
+        <div class="form-field">
+          <label for="contact-email">Adres e-mail</label>
+          <input
+            id="contact-email"
+            name="email"
+            type="email"
+            required
+            maxlength={CONTACT_EMAIL_MAX}
+            autocomplete="email"
+          />
+        </div>
+        <div class="form-field">
+          <label for="contact-message">Wiadomość</label>
+          <textarea
+            id="contact-message"
+            name="message"
+            required
+            maxlength={CONTACT_MESSAGE_MAX}
+            rows="6"></textarea>
+        </div>
+        <div class="form-honeypot" aria-hidden="true">
+          <label for="contact-website">Strona internetowa</label>
+          <input
+            id="contact-website"
+            name={HONEYPOT_FIELD}
+            type="text"
+            tabindex="-1"
+            autocomplete="off"
+          />
+        </div>
+        <button class="btn-solid-brand contact-submit" type="submit" data-contact-submit>
+          Wyślij wiadomość
+        </button>
+        <p class="form-status" data-contact-status role="status" aria-live="polite"></p>
+      </form>
+      <p class="contact-direct">
+        Wolisz własny program pocztowy? Napisz na
+        <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>.
+      </p>
+      <noscript>
+        <p class="muted">
+          Formularz wymaga włączonego JavaScript. Napisz do nas bezpośrednio:
+          <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>.
+        </p>
+      </noscript>
+    </div>
+  </section>
+</MainLayout>
+
+<script>
+  const form = document.querySelector<HTMLFormElement>("[data-contact-form]");
+  const statusEl = document.querySelector<HTMLElement>("[data-contact-status]");
+  const submitBtn = document.querySelector<HTMLButtonElement>("[data-contact-submit]");
+
+  if (form && statusEl && submitBtn) {
+    const setStatus = (message: string, kind: "success" | "error") => {
+      statusEl.textContent = message;
+      statusEl.dataset.kind = kind;
+    };
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      submitBtn.disabled = true;
+      statusEl.textContent = "Wysyłanie…";
+      delete statusEl.dataset.kind;
+
+      try {
+        const payload = Object.fromEntries(new FormData(form).entries());
+        const response = await fetch("/api/contact", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const result = (await response.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+
+        if (response.ok && result?.ok === true) {
+          form.reset();
+          setStatus("Dziękujemy — wiadomość została wysłana.", "success");
+        } else {
+          setStatus(
+            result?.error ?? "Nie udało się wysłać wiadomości. Spróbuj ponownie później.",
+            "error"
+          );
+        }
+      } catch {
+        setStatus("Brak połączenia z serwerem. Sprawdź sieć i spróbuj ponownie.", "error");
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+  }
+</script>

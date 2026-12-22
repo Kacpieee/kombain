@@ -26,6 +26,7 @@
   --color-surface: #ffffff;         /* palette9 — białe karty, stopka, kontenery */
   --color-border: #e1e8e0;
   --color-border-strong: #c5d1c4;
+  --color-error: #b3261e;             /* komunikaty błędów formularza (kontrast 6.6:1 na białym) */
 
   /* Powierzchnie ciemne (header #105c39, nakładki hero i kafelków) */
   --color-on-dark: #ffffff;

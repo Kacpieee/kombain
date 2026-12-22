@@ -57,3 +57,10 @@
 - **Problem i wpływ:** Kategoria `marketing` jest konfigurowalna w modalu preferencji, ale nie podpina żadnego loadera skryptów reklamowych. Przyszły task AdSense nie może zakładać, że zgoda marketingowa „już coś robi” — trzeba dopiero zaimplementować warunkowe ładowanie skryptów AdSense po `marketing=granted`.
 - **Kierunek naprawy:** W tasku AdSense dodać loader analogiczny do `loadGa4Once` dla skryptów reklamowych, wywoływany gdy kategoria `marketing` jest zaakceptowana.
 - **Weryfikacja po naprawie:** Test w przeglądarce: akceptacja `marketing` ładuje skrypt AdSense; brak zgody = brak requestów reklamowych.
+
+### DR-12. Brak rate-limitingu endpointu `/api/contact`
+- **Priorytet:** Niski | **Wykryto:** 2026-12-22 (PROD-2 — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/web/src/pages/api/contact.ts`
+- **Problem i wpływ:** Honeypot ogranicza proste boty, ale nie zatrzyma zdeterminowanego spamu. Powtarzane żądania mogą tworzyć niechciane rekordy `contact_messages` i zużywać zasoby Cloudflare/Directus.
+- **Kierunek naprawy:** W osobnym tasku po decyzji Architekta rozważyć regułę rate-limit/WAF Cloudflare albo Turnstile, z zachowaniem obecnego kontraktu formularza.
+- **Weryfikacja po naprawie:** Test przekroczenia limitu zwraca `429` bez zapisu do Directus; poprawne żądanie i honeypot nadal działają zgodnie z kontraktem, a `verify.py` kończy się `exit 0`.

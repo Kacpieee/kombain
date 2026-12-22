@@ -4,6 +4,8 @@
 interface ImportMetaEnv {
   readonly DIRECTUS_URL?: string;
   readonly DIRECTUS_PUBLIC_READ_TOKEN?: string;
+  /** Token roli write-only Directus (create w contact_messages) — WYŁĄCZNIE server-side, nigdy w client bundle. */
+  readonly DIRECTUS_WRITE_TOKEN?: string;
   readonly PUBLIC_GA4_ID?: string;
 }
 
@@ -24,6 +26,7 @@ interface Window {
 type CloudflareEnv = {
   DIRECTUS_URL?: string;
   DIRECTUS_PUBLIC_READ_TOKEN?: string;
+  DIRECTUS_WRITE_TOKEN?: string;
 };
 
 type Runtime = import("@astrojs/cloudflare").Runtime<CloudflareEnv>;
