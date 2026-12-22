@@ -8,6 +8,7 @@
 
 ## TERAZ (od góry, jeden na raz)
 
+- [ ] PROD-4A `[FAST]`: uproszczenie tekstu 404 na „Nie znaleźliśmy tej strony” i „Możliwe, że adres jest niepoprawny. Wróć na stronę główną i znajdź to, czego szukasz.” — usunąć wzmiankę o artykule i cofnięciu do redakcji; zachować HTTP 404, `noindex`, `no-store`, zero JSON-LD i CTA do `/`. Finalny commit ma zawierać również udokumentowany proof formularza PROD-2.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
