@@ -8,6 +8,7 @@
 
 ## TERAZ (od góry, jeden na raz)
 
+- [ ] MAIL-1 `[CORE]`: powiadomienia e-mail formularza przez OVH Zimbra — preferowane bezpośrednie `smtp.mail.ovh.net:465` z implicit TLS; From/To `kontakt@kombain.pl`, Reply-To adres z formularza; najpierw zapis do Directusa jako źródło prawdy, potem powiadomienie best-effort; błędy SMTP logowane bez błędu zapisu dla użytkownika; brak e-maila przy honeypocie, błędzie walidacji i błędzie Directusa; analiza runtime i plan TDD przed implementacją; sekrety wyłącznie w Cloudflare, bez nowych zależności bez decyzji Architekta.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
