@@ -77,6 +77,8 @@ SECRET_LINE_RE = re.compile(
     r"|DIRECTUS_PUBLIC_READ_TOKEN=.+"
     r"|TELEGRAM_BOT_TOKEN=.+"
     r"|R2_SECRET_ACCESS_KEY=.+"
+    r"|COMPLETION_WEBHOOK_SECRET=.+"
+    r"|COMPLETION_WEBHOOK_BEARER_TOKEN=.+"
     r"|BEGIN [A-Z ]*PRIVATE KEY"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.",
     re.IGNORECASE,

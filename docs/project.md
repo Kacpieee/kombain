@@ -55,7 +55,7 @@ Deterministyczny pipeline TypeScript (worker AgTech) oraz portal informacyjny `k
    - Ciche porzucenia (duplikat URL, duplikat semantyczny bramki) = licznik + log JSONL, bez wiersza w DB.
 9. **Persist i SQL:** `category_id NOT NULL`, `slug UNIQUE` (kolizja → 4-znakowy suffix), tagi `ON CONFLICT(slug)`, link `ON CONFLICT DO NOTHING`, całość w transakcji `BEGIN/COMMIT`. Wyłącznie zapytania parametryzowane (zakaz interpolacji `{{ }}`). `source_url` zawsze z wejścia `processArticle(link)`.
 10. **Web i cache:** w `apps/web` `output: "server"`, nagłówki `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400` (404 = `no-store` + `noindex`) nienaruszalne, token Directusa wyłącznie po stronie serwera.
-11. **Sekrety (twarde):** nigdy w repo ani w diffie: `.env`, `.env.*` (poza `.env.example`), `deploy/worker.env`, `deploy/*.local.yml`, `docs/vps-inventory.md`, `GEMINI_API_KEY`, `SCRAPINGANT_API_KEY`, `DEEPSEEK_API_KEY`, `FAL_API_KEY`, `DIRECTUS_PUBLIC_READ_TOKEN`, `TELEGRAM_BOT_TOKEN`, `R2_SECRET_ACCESS_KEY`, JWT, `*.pem`, `*.key`, `*.sqlite`.
+11. **Sekrety (twarde):** nigdy w repo ani w diffie: `.env`, `.env.*` (poza `.env.example`), `deploy/worker.env`, `deploy/*.local.yml`, `docs/vps-inventory.md`, `GEMINI_API_KEY`, `SCRAPINGANT_API_KEY`, `DEEPSEEK_API_KEY`, `FAL_API_KEY`, `DIRECTUS_PUBLIC_READ_TOKEN`, `TELEGRAM_BOT_TOKEN`, `R2_SECRET_ACCESS_KEY`, `COMPLETION_WEBHOOK_SECRET`, `COMPLETION_WEBHOOK_BEARER_TOKEN`, JWT, `*.pem`, `*.key`, `*.sqlite`.
 12. **Zadania `OPS (użytkownik, VPS)`:** pozycje oznaczone `OPS (użytkownik, VPS)` w `docs/plans.md` wymagają SSH po stronie Architekta — nie uruchamiać ich lokalnie; zgłosić status i zapytać Architekta o kolejny task kodowy.
 
 ## 5. Klasyfikacja trybu `[FAST]` vs `[CORE]`
