@@ -191,6 +191,53 @@ export async function fetchArticleBySlug(config: DirectusConfig, slug: string): 
   return body.data[0] ?? null;
 }
 
+/** Lekki widok artykułu wyłącznie na potrzeby sitemapy — bez treści, mediów i TL;DR. */
+export interface SitemapArticle {
+  slug: string;
+  category_id: string | null;
+  published_at: string | null;
+  created_at: string;
+}
+
+const SITEMAP_ARTICLE_FIELDS = "slug,category_id,published_at,created_at";
+
+/** Rozmiar strony pobierania do sitemapy — Directus domyślnie ucina wyniki, więc przewijamy offsetem. */
+export const SITEMAP_FETCH_PAGE_SIZE = 100;
+
+/**
+ * Wszystkie opublikowane artykuły do sitemapy, strona po stronie (bez ucinającego limitu):
+ * kończymy na krótkiej stronie albo gdy licznik `filter_count` jest już w całości pobrany.
+ * Wyłącznie `status=published` — drafty nigdy nie trafiają do sitemapy.
+ */
+export async function fetchAllPublishedArticlesForSitemap(config: DirectusConfig): Promise<SitemapArticle[]> {
+  const collected: SitemapArticle[] = [];
+  let offset = 0;
+
+  for (;;) {
+    const body = await request<{ data: SitemapArticle[]; meta?: { filter_count?: unknown } }>(
+      config,
+      "articles",
+      {
+        fields: SITEMAP_ARTICLE_FIELDS,
+        "filter[status][_eq]": "published",
+        sort: "-published_at",
+        limit: SITEMAP_FETCH_PAGE_SIZE,
+        offset,
+        meta: "filter_count",
+      }
+    );
+    const items = Array.isArray(body.data) ? body.data : [];
+    collected.push(...items);
+
+    const totalCount = parseFilterCount(body.meta?.filter_count);
+    if (items.length < SITEMAP_FETCH_PAGE_SIZE) break;
+    if (totalCount !== null && collected.length >= totalCount) break;
+    offset += SITEMAP_FETCH_PAGE_SIZE;
+  }
+
+  return collected;
+}
+
 /**
  * Powiązane artykuły do sekcji „Czytaj dalej”: najpierw z tej samej kategorii,
  * w razie niedoboru uzupełnione najnowszymi wpisami z innych działów (wyłącznie `ARTICLE_LIST_FIELDS`).

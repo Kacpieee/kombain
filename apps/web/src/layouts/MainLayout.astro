@@ -1,6 +1,7 @@
 ---
 import SiteHeader from "../components/SiteHeader.astro";
 import type { Category } from "../lib/directus";
+import { robotsMetaContent, type NoindexDirective } from "../lib/robots";
 import "../styles/tokens.css";
 import "../styles/global.css";
 
@@ -12,7 +13,7 @@ interface Props {
   ogType?: "website" | "article";
   ogImage?: string | null;
   publishedTime?: string | null;
-  noindex?: boolean;
+  noindex?: NoindexDirective;
   canonicalUrl?: string;
   prevUrl?: string | null;
   nextUrl?: string | null;
@@ -36,6 +37,7 @@ const canonical = canonicalUrl ?? new URL(Astro.url.pathname, Astro.site ?? Astr
 const pageTitle = /kombain\.pl/i.test(title) ? title : `${title} — KombAIn.pl`;
 const twitterCard = ogImage ? "summary_large_image" : "summary";
 const currentYear = new Date().getFullYear();
+const robotsContent = robotsMetaContent(noindex);
 ---
 <!doctype html>
 <html lang="pl">
@@ -45,10 +47,10 @@ const currentYear = new Date().getFullYear();
     <meta name="color-scheme" content="light" />
     <title>{pageTitle}</title>
     <meta name="description" content={description} />
-    {noindex && <meta name="robots" content="noindex" />}
+    {robotsContent && <meta name="robots" content={robotsContent} />}
     <link rel="canonical" href={canonical} />
-    {!noindex && prevUrl && <link rel="prev" href={prevUrl} />}
-    {!noindex && nextUrl && <link rel="next" href={nextUrl} />}
+    {!robotsContent && prevUrl && <link rel="prev" href={prevUrl} />}
+    {!robotsContent && nextUrl && <link rel="next" href={nextUrl} />}
     <meta property="og:locale" content="pl_PL" />
     <meta property="og:type" content={ogType} />
     <meta property="og:site_name" content="kombAIn.pl" />

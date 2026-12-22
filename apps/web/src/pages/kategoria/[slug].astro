@@ -16,6 +16,7 @@ import {
   type PaginatedArticles,
 } from "../../lib/directus";
 import { buildPaginationSeo, isPageOutOfRange, parsePageParam } from "../../lib/pagination";
+import { categoryNoindexDirective } from "../../lib/robots";
 
 const slug = Astro.params.slug ?? "";
 const runtimeEnv = Astro.locals.runtime?.env ?? {};
@@ -62,6 +63,10 @@ if (isNotFound) {
 const siteUrl = Astro.site ?? Astro.url;
 const seo = category && result && !isNotFound ? buildPaginationSeo(basePath, siteUrl, result.page, result.totalPages) : null;
 
+// Pusta kategoria (200, brak opublikowanych artykułów) → noindex,follow i poza sitemapą;
+// kategoria z artykułami pozostaje indeksowalna; 404 bez zmian (samo noindex).
+const noindexDirective = categoryNoindexDirective(isNotFound, result?.totalCount ?? null);
+
 const articles = result?.items ?? [];
 const isFirstPage = (result?.page ?? 1) === 1;
 const title = isNotFound
@@ -78,7 +83,7 @@ const ogImage = category ? categoryDefaultImage(category.slug) : null;
   categories={categories}
   activeCategory={category?.slug}
   ogImage={ogImage}
-  noindex={isNotFound}
+  noindex={noindexDirective}
   canonicalUrl={seo?.canonical}
   prevUrl={seo?.prev}
   nextUrl={seo?.next}

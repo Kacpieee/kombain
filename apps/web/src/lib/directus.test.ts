@@ -14,6 +14,7 @@ import {
   estimateReadingTime,
   excerpt,
   fetchArticleBySlug,
+  fetchAllPublishedArticlesForSitemap,
   fetchCategories,
   fetchPublishedArticles,
   fetchPublishedArticlesPage,
@@ -30,6 +31,7 @@ import {
   resolveConfig,
   safeSourceUrl,
   sourceHost,
+  SITEMAP_FETCH_PAGE_SIZE,
 } from "./directus.js";
 
 const CONFIG = { baseUrl: "https://cms.example", token: "read-token" };
@@ -563,5 +565,83 @@ describe("pola zapytań i paginacja Directusa", () => {
     const [url] = fetchMock.mock.calls[0] as unknown as [URL];
     expect(url.searchParams.get("filter[category_id][_eq]")).toBeNull();
     expect(url.searchParams.get("limit")).toBe("2");
+  });
+});
+
+describe("fetchAllPublishedArticlesForSitemap", () => {
+  const sitemapArticle = (slug: string, categoryId: string | null = "c1") => ({
+    slug,
+    category_id: categoryId,
+    published_at: "2026-10-20T10:00:00Z",
+    created_at: "2026-10-19T10:00:00Z",
+  });
+
+  it("pobiera wyłącznie published z lekkim zestawem pól (bez treści i mediów)", async () => {
+    const fetchMock = mockFetch({ data: [sitemapArticle("drony-w-rolnictwie")], meta: { filter_count: 1 } });
+
+    const articles = await fetchAllPublishedArticlesForSitemap(CONFIG);
+
+    expect(articles).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
+    expect(url.searchParams.get("fields")).toBe("slug,category_id,published_at,created_at");
+    expect(url.searchParams.get("fields")).not.toContain("text_content");
+    expect(url.searchParams.get("limit")).toBe(String(SITEMAP_FETCH_PAGE_SIZE));
+    expect(url.searchParams.get("offset")).toBe("0");
+    expect(url.searchParams.get("meta")).toBe("filter_count");
+  });
+
+  it("przewija paginację Directusa do wyczerpania — bez ucinającego limitu", async () => {
+    const firstPage = Array.from({ length: SITEMAP_FETCH_PAGE_SIZE }, (_, index) =>
+      sitemapArticle(`artykul-${index}`)
+    );
+    const lastPage = [sitemapArticle("artykul-100", "c2")];
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ data: firstPage, meta: { filter_count: 101 } }))
+      .mockResolvedValueOnce(jsonResponse({ data: lastPage, meta: { filter_count: 101 } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const articles = await fetchAllPublishedArticlesForSitemap(CONFIG);
+
+    expect(articles).toHaveLength(101);
+    expect(articles[100]?.slug).toBe("artykul-100");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [firstUrl] = fetchMock.mock.calls[0] as unknown as [URL];
+    const [secondUrl] = fetchMock.mock.calls[1] as unknown as [URL];
+    expect(firstUrl.searchParams.get("offset")).toBe("0");
+    expect(secondUrl.searchParams.get("offset")).toBe(String(SITEMAP_FETCH_PAGE_SIZE));
+  });
+
+  it("kończy wcześniej, gdy filter_count jest już w całości pobrany (także jako string z PG)", async () => {
+    const fullPage = Array.from({ length: SITEMAP_FETCH_PAGE_SIZE }, (_, index) =>
+      sitemapArticle(`artykul-${index}`)
+    );
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ data: fullPage, meta: { filter_count: "100" } }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const articles = await fetchAllPublishedArticlesForSitemap(CONFIG);
+
+    expect(articles).toHaveLength(100);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("pusty wynik → pusta lista bez dodatkowych requestów", async () => {
+    const fetchMock = mockFetch({ data: [], meta: { filter_count: 0 } });
+
+    await expect(fetchAllPublishedArticlesForSitemap(CONFIG)).resolves.toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("błąd Directusa → DirectusError ze statusem", async () => {
+    mockFetch({ errors: [{ message: "forbidden" }] }, 403);
+
+    await expect(fetchAllPublishedArticlesForSitemap(CONFIG)).rejects.toMatchObject({
+      name: "DirectusError",
+      status: 403,
+    });
   });
 });
