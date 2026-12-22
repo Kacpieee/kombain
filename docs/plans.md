@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] OPS/DX: idempotentny skrypt `deploy/scripts/configure-directus-fields.sh` (Directus UI `directus_fields.meta`, Priorytet 1: `select-dropdown` dla `articles.status`, `sources.language`, `sources.fetch_interval_minutes`; `select-radio` dla `sources.type`; `slider` dla `sources.priority`; `boolean` dla `articles.needs_human_check` i `sources.is_active`, tryb `--dry-run`, bez zmian PG) + aktualizacja `deploy/README.md` (użycie skryptu i Directus Flow dla `published_at`) — `[FAST]`
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)

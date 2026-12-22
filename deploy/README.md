@@ -117,6 +117,33 @@ Relacje:
 
 Sprawdź też: `articles.tldr` i `articles.tech_summary` = JSON, `status` ∈ `published/rejected/draft`.
 
+### Interfejsy pól Directusa (Priorytet 1)
+
+Po rejestracji kolekcji skonfiguruj wygodne interfejsy redakcyjne dla 7 pól (Priorytet 1) w `directus_fields.meta`:
+- `articles.status` — `select-dropdown` (`published`/`draft`/`rejected`) + kolorowe etykiety `labels` (`showAsDot: true`),
+- `articles.needs_human_check` — `boolean` (`display: boolean`),
+- `sources.type` — `select-radio` (`rss` / `scraper`) + etykiety `labels`,
+- `sources.language` — `select-dropdown` (`pl`, `en`, `de`, `fr`, `es`, `it`, `nl`, `uk`, `allowOther: true`),
+- `sources.fetch_interval_minutes` — `select-dropdown` z wartościami liczbowymi JSON (`60`, `180`, `360`, `720`, `1440`, `allowOther: true`),
+- `sources.priority` — `slider` (`1..10`, krok `1`, `alwaysShowValue: true`),
+- `sources.is_active` — `boolean` (`display: boolean`).
+
+Skrypt wysyła wyłącznie `PATCH /fields/:collection/:field` z obiektem `{"meta": ...}` (bez kluczy `schema` ani `type`), a przed każdym `PATCH` weryfikuje przez `GET`, że kolumna istnieje w bazie (`schema != null`). Nie wykonuje żadnego DDL w PostgreSQL — typy kolumn i rzutowania `::varchar` w workerze pozostają nietknięte. Jest idempotentny.
+
+Uruchom najpierw podgląd `--dry-run` (robi tylko `GET`, wypisuje obecny vs docelowy `interface`, pomija `PATCH` i czyszczenie cache), a następnie właściwe wdrożenie (wykonuje `PATCH`, czyści cache danych i schematu przez `POST /utils/cache/clear?system=true` i weryfikuje wszystkie 7 pól):
+
+```bash
+cd ~/kombain-deploy
+bash deploy/scripts/configure-directus-fields.sh --dry-run
+bash deploy/scripts/configure-directus-fields.sh
+```
+
+Logowanie działa tak samo jak w `register-collections.sh` (`DIRECTUS_URL`, `DIRECTUS_ADMIN_EMAIL`, `DIRECTUS_ADMIN_PASSWORD` w env lub prompt `read -s` bez historii).
+
+**Dodanie nowej wartości bez migracji PostgreSQL** (np. nowy język w `sources.language` albo nowy interwał w `sources.fetch_interval_minutes`):
+- jednorazowo w panelu: oba pola mają `allowOther: true`, więc dowolną nową wartość można wpisać od razu w formularzu;
+- trwale na liście wyboru: dopisz wpis do `choices` w `deploy/scripts/configure-directus-fields.sh` (dla `fetch_interval_minutes` jako liczbę całkowitą JSON, nie string) i uruchom skrypt ponownie — nie wymaga to zmian w `packages/db/schema.sql` ani migracji bazy.
+
 ### Migracja bazy utworzonej przed `article_tags.id`
 
 Bazy postawione wcześniejszą wersją `schema.sql` mają złożony PK `(article_id, tag_id)` — Directus 10 takiej kolekcji nie widzi. `init-db.sh` nie rusza istniejącego schematu, więc migrację wykonuje się raz, ręcznie (tabele zwykle puste):
@@ -472,6 +499,51 @@ curl -fsS -X POST "$PAGES_DEPLOY_HOOK_URL" -o /dev/null -w '%{http_code}\n'
 ```
 
 `PAGES_DEPLOY_HOOK_URL` trzymaj w Directusie/Cloudflare, nie w repo ani w `.env` workera.
+
+### 15.3a Directus Flow: automatyczne `published_at` przy ręcznej publikacji
+
+Worker przy publikacji wpisuje `published_at = NOW()` bezpośrednio w SQL. Gdy redaktor ręcznie zmieni `articles.status` z `draft` na `published` w panelu Directusa, kolumna `published_at` zostaje `NULL`, przez co artykuł wypada ze standardowego sortowania frontendu (`apps/web` sortuje po `-published_at`).
+
+Aby Directus 10.13 sam uzupełniał `published_at` przy ręcznej publikacji — bez nadpisywania już istniejącej daty przy kolejnych edycjach opublikowanego artykułu — dodaj w **Settings → Flows** flow blokujący:
+
+1. **Trigger — Event Hook:**
+   - **Type:** `Filter (Blocking)`
+   - **Scope:** `items.update`
+   - **Collections:** `articles`
+   - **Response Body:** `Data of Last Operation` (zwrócony obiekt zastępuje payload przekazywany do zapisu)
+2. **Operacja 1 — Read Data** (klucz: `existing_article`):
+   - **Permissions:** `Full Access` (lub rola z odczytem kolekcji `articles`)
+   - **Collection:** `articles`
+   - **IDs:** pozostaw **puste** (*ważne:* standardowe pole `IDs` w Directus 10.13 jest interfejsem tagów/CSV — wpisanie tam `{{$trigger.keys}}` bez przełączenia pola na `Edit Raw Value` zawija tablicę w `[["<uuid>"]]` i powoduje błąd PostgreSQL `invalid input syntax for type uuid`, blokując każdy zapis)
+   - **Query:** `{"filter": {"id": {"_in": "{{$trigger.keys}}"}}, "fields": ["id", "published_at"]}`
+   - *Dlaczego `Read Data` jest potrzebne:* w Directus 10 przy `items.update` obiekt `$trigger.payload` zawiera wyłącznie zmienione pola z formularza (często tylko `{"status": "published"}` bez aktualnej wartości `published_at` z bazy). Odczyt rekordu przed zapisem przez filtr `_in` na `{{$trigger.keys}}` chroni przed nadpisaniem istniejącego `published_at`.
+3. **Operacja 2 — Run Script** (klucz: `set_published_at`, podpięta jako Resolve po `existing_article`):
+
+```js
+module.exports = async function (data) {
+  const payload = { ...(data.$trigger?.payload || {}) };
+
+  // Nie zmieniaj payloadu, jeśli to nie jest przejście na published albo redaktor podał datę ręcznie
+  if (payload.status !== 'published' || payload.published_at) {
+    return payload;
+  }
+
+  const rows = Array.isArray(data.existing_article)
+    ? data.existing_article
+    : data.existing_article ? [data.existing_article] : [];
+
+  // Uzupełnij published_at tylko dla pojedynczej edycji, gdy rekord w bazie nie ma jeszcze daty publikacji
+  if (rows.length === 1 && !rows[0]?.published_at) {
+    payload.published_at = new Date().toISOString();
+  }
+
+  return payload;
+};
+```
+
+- Liniowy układ `Read Data → Run Script` bez gałęzi `Reject` gwarantuje, że zwykłe edycje (gdy `status !== 'published'`) zawsze zwracają nietknięty `payload` i nigdy nie blokują zapisu.
+- Przy masowej edycji wielu rekordów naraz (`rows.length !== 1`) data `published_at` nie jest uzupełniana automatycznie (i zapis nie rzuca błędu) — w Directusie batch `items.update` współdzieli jeden payload dla wszystkich kluczy, więc unikamy nadpisania dat już opublikowanych artykułów.
+- Tak jak Flow w §15.3, ten Event Hook dotyczy wyłącznie ręcznych edycji w panelu/API Directusa (worker zapisuje bezpośrednio do PostgreSQL).
 
 ### 15.4 Cache po publikacji
 
