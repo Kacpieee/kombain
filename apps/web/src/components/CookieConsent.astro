@@ -1,0 +1,177 @@
+---
+/**
+ * CookieConsent — baner cookies (vanilla-cookieconsent v3, język PL)
+ * zintegrowany z Google Consent Mode v2 i GA4.
+ *
+ * - Consent Mode v2 default=denied jest emitowany w <head> przez MainLayout
+ *   (PRZED tym komponentem i przed jakimikolwiek innymi skryptami).
+ * - GA4 (gtag.js) NIE jest ładowany domyślnie — dopiero po akceptacji kategorii
+ *   `analytics` skrypt wstrzykiwany jest dynamicznie.
+ * - Przy każdej zmianie zgód wywoływane jest `gtag('consent', 'update', {...})`.
+ * - Kategoria `marketing` jest gotowa na przyszły AdSense — na razie bez ładowania
+ *   żadnych skryptów reklamowych.
+ *
+ * Skrypt jest podzielony na dwie części, ponieważ `define:vars` implikuje
+ * `is:inline` — taki skrypt NIE jest przetwarzany przez Vite, więc importy
+ * w jego treści trafiłyby dosłownie do przeglądarki (SyntaxError):
+ * - inline <script define:vars> wstrzykuje WYŁĄCZNIE konfigurację GA4 na window,
+ * - zwykły <script> (bundle Vite, type="module") zawiera importy i logikę banera.
+ */
+import { isRealGa4Id, resolveGa4Id } from "../lib/consent";
+import "vanilla-cookieconsent/dist/cookieconsent.css";
+
+const ga4Id = resolveGa4Id(import.meta.env.PUBLIC_GA4_ID);
+const ga4Enabled = isRealGa4Id(ga4Id);
+---
+
+<script is:inline define:vars={{ ga4Id, ga4Enabled }}>
+  window.__GA4_ID__ = ga4Id;
+  window.__GA4_ENABLED__ = ga4Enabled;
+</script>
+
+<script>
+  import * as CookieConsent from "vanilla-cookieconsent";
+  import { buildConsentUpdate } from "../lib/consent";
+
+  // Konfiguracja wstrzyknięta przez inline <script define:vars> powyżej.
+  // Skrypt inline wykonuje się podczas parsowania HTML, a ten skrypt jest
+  // odroczony (type="module"), więc wartości są już ustawione na window.
+  const ga4Id = window.__GA4_ID__ ?? "";
+  const ga4Enabled = window.__GA4_ENABLED__ ?? false;
+
+  // --- Google Consent Mode v2 + GA4 loader ---------------------------------
+
+  /** Czy gtag.js został już wstrzyknięty do dokumentu. */
+  let gtagScriptLoaded = false;
+
+  /**
+   * Dynamicznie wstrzykuje <script src="https://www.googletagmanager.com/gtag/js?id=...">
+   * oraz konfiguruje GA4 przez gtag('config', ...). Wywoływane TYLKO po akceptacji
+   * kategorii `analytics`. Przy placeholderze G-XXXXXXXXXX ładowanie jest pomijane.
+   * Korzysta z globalnego window.gtag zdefiniowanego w <head> przez MainLayout
+   * (stub kolejkujący dataLayer; gtag.js nadpisuje go po załadowaniu).
+   */
+  function loadGa4Once() {
+    if (gtagScriptLoaded || !ga4Enabled) return;
+    gtagScriptLoaded = true;
+
+    const script = document.createElement("script");
+    script.async = true;
+    script.src = `https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(ga4Id)}`;
+    document.head.appendChild(script);
+
+    window.gtag("js", new Date());
+    window.gtag("config", ga4Id);
+  }
+
+  /**
+   * Wysyła `gtag('consent', 'update', {...})` z aktualnymi wartościami
+   * na podstawie zaakceptowanych kategorii vanilla-cookieconsent.
+   * Jeśli kategoria `analytics` jest zaakceptowana — ładuje GA4 (jednokrotnie).
+   */
+  function applyConsent(acceptedCategories: readonly string[]) {
+    window.gtag("consent", "update", buildConsentUpdate(acceptedCategories));
+    if (acceptedCategories.includes("analytics")) {
+      loadGa4Once();
+    }
+  }
+
+  // --- Konfiguracja vanilla-cookieconsent (PL) ------------------------------
+
+  CookieConsent.run({
+    mode: "opt-in",
+    autoShow: true,
+    revision: 0,
+    cookie: {
+      name: "cc_cookie",
+      expiresAfterDays: 182,
+      sameSite: "Lax",
+    },
+    categories: {
+      necessary: {
+        readOnly: true,
+      },
+      analytics: {},
+      marketing: {},
+    },
+    language: {
+      default: "pl",
+      autoDetect: "document",
+      translations: {
+        pl: {
+          consentModal: {
+            title: "Szanujemy Twoją prywatność",
+            description:
+              "Używamy plików cookies, aby zapewnić prawidłowe działanie strony, " +
+              "analizować ruch (GA4) i — za Twoją zgodą — wyświetlać reklamy. " +
+              "Możesz zaakceptować wszystkie, wybrać tylko niezbędne lub dostosować wybór.",
+            acceptAllBtn: "Akceptuję wszystkie",
+            acceptNecessaryBtn: "Tylko niezbędne",
+            showPreferencesBtn: "Ustawienia",
+            footer: '<a href="/polityka-prywatnosci">Polityka prywatności</a>',
+          },
+          preferencesModal: {
+            title: "Ustawienia cookies",
+            acceptAllBtn: "Akceptuję wszystkie",
+            acceptNecessaryBtn: "Tylko niezbędne",
+            savePreferencesBtn: "Zapisz preferencje",
+            closeIconLabel: "Zamknij",
+            serviceCounterLabel: "Usługa|Usługi",
+            sections: [
+              {
+                title: "Wykorzystanie plików cookies",
+                description:
+                  "Używamy plików cookies, aby zapewnić podstawowe funkcje strony " +
+                  "oraz — za Twoją zgodą — analizować ruch i personalizować reklamy.",
+              },
+              {
+                title: "Niezbędne",
+                description:
+                  "Te pliki cookies są wymagane do prawidłowego działania strony " +
+                  "i nie można ich wyłączyć.",
+                linkedCategory: "necessary",
+              },
+              {
+                title: "Analityka",
+                description:
+                  "Pomagają nam zrozumieć, jak odwiedzający korzystają ze strony " +
+                  "(Google Analytics 4). Dane są anonimowe i służą wyłącznie do " +
+                  "ulepszania treści.",
+                linkedCategory: "analytics",
+              },
+              {
+                title: "Marketing",
+                description:
+                  "Używane do wyświetlania spersonalizowanych reklam (w przyszłości " +
+                  "Google AdSense). Bez tej zgody reklamy nie są ładowane.",
+                linkedCategory: "marketing",
+              },
+              {
+                title: "Więcej informacji",
+                description:
+                  'Szczegóły znajdziesz w <a href="/polityka-prywatnosci">polityce prywatności</a>. ' +
+                  "Możesz w każdej chwili zmienić lub wycofać zgodę przez link " +
+                  '"Ustawienia cookies" w stopce strony.',
+              },
+            ],
+          },
+        },
+      },
+    },
+    onConsent({ cookie }) {
+      applyConsent(cookie.categories);
+    },
+    onChange({ cookie }) {
+      applyConsent(cookie.categories);
+    },
+  });
+
+  // --- Przycisk "Ustawienia cookies" w stopce -------------------------------
+
+  document.querySelectorAll("[data-cc-show-preferences]").forEach((btn) => {
+    btn.addEventListener("click", (event) => {
+      event.preventDefault();
+      CookieConsent.showPreferences();
+    });
+  });
+</script>

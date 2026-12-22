@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@astrojs/cloudflare": "^11.2.0",
-    "astro": "^4.0.0"
+    "astro": "^4.0.0",
+    "vanilla-cookieconsent": "^3.3.1"
   }
 }

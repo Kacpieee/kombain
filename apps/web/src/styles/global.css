@@ -1284,6 +1284,105 @@ img {
   font-weight: 600;
 }
 
+.footer-cookie-settings {
+  margin-block-start: 0.5rem;
+}
+
+.footer-cookie-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: var(--tap-min);
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-brand-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.footer-cookie-btn:hover {
+  background: var(--color-surface-section);
+  border-color: var(--color-brand-primary);
+  color: var(--color-brand-hover);
+}
+
+.footer-cookie-btn:focus-visible {
+  outline: 3px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+/* ==========================================================================
+ * Baner cookies (vanilla-cookieconsent v3) — motyw zgodny z tokenami KombAIn.pl
+ * ========================================================================== */
+
+:root {
+  /* Nadpisanie zmiennych CSS vanilla-cookieconsent paletą projektu */
+  --cc-bg: var(--color-surface);
+  --cc-text: var(--color-ink);
+  --cc-btn-primary-bg: var(--color-brand-primary);
+  --cc-btn-primary-text: var(--color-on-dark);
+  --cc-btn-primary-hover-bg: var(--color-brand-hover);
+  --cc-btn-secondary-bg: var(--color-surface-section);
+  --cc-btn-secondary-text: var(--color-ink-strong);
+  --cc-btn-secondary-hover-bg: var(--color-border);
+  --cc-toggle-bg-off: var(--color-border-strong);
+  --cc-toggle-bg-on: var(--color-brand-primary);
+  --cc-toggle-bg-readonly: var(--color-border);
+  --cc-toggle-knob-bg: var(--color-surface);
+  --cc-toggle-knob-icon-color: var(--color-brand-primary);
+  --cc-cookie-category-block-bg: var(--color-bg);
+  --cc-cookie-category-block-bg-hover: var(--color-surface-section);
+  --cc-section-border: var(--color-border);
+  --cc-cookie-table-border: var(--color-border);
+  --cc-overlay-bg: rgb(10 24 18 / 66%);
+  --cc-webkit-scrollbar-bg: var(--color-surface-section);
+  --cc-webkit-scrollbar-bg-hover: var(--color-border-strong);
+  --cc-footer-color: var(--color-muted);
+  --cc-footer-border-color: var(--color-border);
+  --cc-btn-border-radius: var(--radius-sm);
+  --cc-modal-border-radius: var(--radius-lg);
+  --cc-modal-transition-duration: var(--transition-fast);
+  --cc-modal-margin: 1rem;
+  --cc-modal-box-shadow: var(--shadow-hero);
+  --cc-font-family: var(--font-sans);
+}
+
+/* Responsywność banera: pełna szerokość na mobile, wyśrodkowany box na desktopie */
+
+@media (max-width: 37.49rem) {
+  :root {
+    --cc-modal-margin: 0.75rem;
+  }
+}
+
+/* Linki w stopce modala i opisach — spójne z resztą strony */
+
+#cc-main a {
+  color: var(--color-brand-primary);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 0.2em;
+}
+
+#cc-main a:hover {
+  color: var(--color-brand-hover);
+}
+
+/* Fokus widoczny zgodny z design systemem */
+
+#cc-main :where(a, button, [tabindex]):focus-visible {
+  outline: 3px solid var(--color-focus);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
 /* ==========================================================================
  * Źródła uzupełniające (external_refs) i paginacja SSR
  * ========================================================================== */

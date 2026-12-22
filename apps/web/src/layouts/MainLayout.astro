@@ -1,5 +1,7 @@
 ---
+import CookieConsent from "../components/CookieConsent.astro";
 import SiteHeader from "../components/SiteHeader.astro";
+import { buildConsentDefault } from "../lib/consent";
 import type { Category } from "../lib/directus";
 import { buildOgImageMeta, buildPageTitle, limitMetaDescription } from "../lib/meta";
 import { robotsMetaContent, type NoindexDirective } from "../lib/robots";
@@ -57,12 +59,22 @@ const ogImageTags = buildOgImageMeta(ogImage, ogImageAlt);
 const twitterCard = ogImage ? "summary_large_image" : "summary";
 const currentYear = new Date().getFullYear();
 const robotsContent = robotsMetaContent(noindex);
+/** Domyślny stan Consent Mode v2 (wszystko 'denied') — pojedyncze źródło prawdy w lib/consent. */
+const consentDefault = buildConsentDefault();
 /** Dane strukturalne wyłącznie na stronach indeksowalnych — nigdy na 404/noindex. */
 const jsonLdSchemas = shouldEmitJsonLd(noindex) ? [buildOrganizationJsonLd(), ...jsonLd] : [];
 ---
 <!doctype html>
 <html lang="pl">
   <head>
+    <!-- Google Consent Mode v2: domyślny stan 'denied' PRZED jakimikolwiek skryptami -->
+    <script is:inline define:vars={{ consentDefault }}>
+      window.dataLayer = window.dataLayer || [];
+      window.gtag = function () {
+        window.dataLayer.push(arguments);
+      };
+      window.gtag("consent", "default", consentDefault);
+    </script>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
@@ -104,7 +116,14 @@ const jsonLdSchemas = shouldEmitJsonLd(noindex) ? [buildOrganizationJsonLd(), ..
       <div class="shell footer-inner">
         <p class="footer-copy">© {currentYear} KombAIn.pl</p>
         <p class="muted">Portal informacyjny o nowoczesnych technologiach w rolnictwie.</p>
+        <p class="footer-cookie-settings">
+          <button type="button" class="footer-cookie-btn" data-cc-show-preferences>
+            Ustawienia cookies
+          </button>
+        </p>
       </div>
     </footer>
+
+    <CookieConsent />
   </body>
 </html>

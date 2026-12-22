@@ -16,6 +16,7 @@
 - **Testy i bramka:** 890 testów unit (`vitest`), `tsc --noEmit`, `astro build` + testy integracyjne PG (`scripts/db-test.sh`) spięte przez `scripts/verify.py`.
 
 ## Pending manual proof
+- **PROD-1 baner cookies (`Done (auto) / Pending manual proof`):** po deployu sprawdzić: baner przy pierwszej wizycie (PL, desktop+mobile 320–1440px bez overflow); przed akceptacją zero requestów do googletagmanager.com w DevTools; „Akceptuję wszystkie” ładuje gtag.js + `consent update` z `analytics_storage=granted`; „Tylko niezbędne” bez GA4 + `denied`; „Ustawienia cookies” w stopce otwiera modal; konsola bez błędów; ustawić realny `PUBLIC_GA4_ID` w env Cloudflare Pages.
 - **HERO-1 lista wpisów (`Done (auto) / Pending manual proof`):** po deployu przy min. 3 artykułach sprawdzić hero=nr1 i listę od nr2 bez duplikatu; przy N+2 zweryfikować ciągłość strony 2 i 404 dla strony 3; przy jednym artykule pusty stan bez paginacji; desktop/mobile 320–1440 px oraz regresja SEO-1/2/3.
 - **SEO-3 metadane (`Done (auto) / Pending manual proof`):** po deployu sprawdzić live title ≤60 i description ≤160 oraz ich zgodność z OG/Twitter, pełne headline/description Article JSON-LD względem H1/TL;DR, OG image 1200×675 z alt, pisownię KombAIn.pl w meta i alt/ARIA logo, social preview oraz regresję SEO-1/SEO-2.
 - **SEO-2 JSON-LD (`Done (auto) / Pending manual proof`):** po deployu zwalidować Schema.org/Rich Results dla `/`, kategorii i artykułu; sprawdzić brak WebSite na `/?page=2`, zero JSON-LD na 404/`noindex`, zgodność widocznych breadcrumbs z BreadcrumbList na desktop/mobile 320–1440 px bez overflow oraz regresję SEO-1.
@@ -26,6 +27,7 @@
 - **OPS (użytkownik, VPS):** wdrożenie aktualnej wersji F4 na VPS przez `deploy/scripts/release-worker.sh`, wykonanie migracji `deploy/sql/migrate-f4-scaling.sql` oraz nadanie uprawnienia odczytu `articles.external_refs` w Directus `Public API` przed deployem `apps/web` (szczegóły: `docs/plans.md` oraz `DR-6`).
 
 ## Ostatnie zmiany (max 10)
+- 2026-12-22: PROD-1 — baner cookies `vanilla-cookieconsent` (PL) + Consent Mode v2 (default=denied jako pierwszy skrypt w `<head>`) + GA4 ładowany dopiero po zgodzie analytics z guardem na placeholder `G-XXXXXXXXXX`; link „Ustawienia cookies” w stopce; 907 unit, verify 6/6, Approve R2/3 (`Done (auto) / Pending manual proof`, nowy niski DR-11).
 - 2026-12-22: OPS www — `www.kombain.pl` skonsolidowane z HTTPS apex; live proof: jeden redirect dla HTTP apex i obu wariantów www, zero dla HTTPS apex, zachowana ścieżka/query, finał `200` z Cloudflare (`Done`).
 - 2026-12-22: HERO-1 — „Najnowsze wpisy” zaczyna od drugiego artykułu bez powielania hero; paginacja z poprawnym offset/count i pustym stanem przy jednym wpisie; 890 unit, verify 6/6, Approve R1/3 (`Done (auto) / Pending manual proof`, nowy niski DR-10).
 - 2026-12-22: SEO-3 — limity title 60 i description 160, kompletne OG image oraz spójna marka KombAIn.pl; Article JSON-LD zachowuje pełne dane widocznej treści; 881 unit, verify 6/6, Approve R2/3 (`Done (auto) / Pending manual proof`).

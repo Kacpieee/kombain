@@ -50,3 +50,10 @@
 - **Problem i wpływ:** Sortowanie wyłącznie `-published_at` nie determinuje kolejności artykułów z identycznym znacznikiem czasu. Przy masowej publikacji i paginacji offsetowej teoretycznie możliwe są duplikaty lub pominięcia między stronami.
 - **Kierunek naprawy:** Dodać unikalny tiebreaker, np. `sort=-published_at,-id`, spójnie dla strony głównej i kategorii w osobnym tasku.
 - **Weryfikacja po naprawie:** Test fetcherów sprawdzający parametr sort oraz fixture z identycznym `published_at` na granicy stron; ciągłość bez duplikatów/pominięć i `verify.py` exit 0.
+
+### DR-11. Kategoria `marketing` w banerze cookies nie ładuje żadnych skryptów (gotowość na AdSense)
+- **Priorytet:** Niski | **Wykryto:** 2026-12-22 (PROD-1 — Reviewer Runda 2/3)
+- **Lokalizacja:** `apps/web/src/components/CookieConsent.astro`
+- **Problem i wpływ:** Kategoria `marketing` jest konfigurowalna w modalu preferencji, ale nie podpina żadnego loadera skryptów reklamowych. Przyszły task AdSense nie może zakładać, że zgoda marketingowa „już coś robi” — trzeba dopiero zaimplementować warunkowe ładowanie skryptów AdSense po `marketing=granted`.
+- **Kierunek naprawy:** W tasku AdSense dodać loader analogiczny do `loadGa4Once` dla skryptów reklamowych, wywoływany gdy kategoria `marketing` jest zaakceptowana.
+- **Weryfikacja po naprawie:** Test w przeglądarce: akceptacja `marketing` ładuje skrypt AdSense; brak zgody = brak requestów reklamowych.
