@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] PROD-3 `[FAST]`: strona `/polityka-prywatnosci` (administrator: Redakcja kombain.pl, kontakt@kombain.pl; sekcje: charakter informacyjny, dane z formularza kontaktowego, logi Cloudflare, cookies + GA4 po zgodzie, AdSense po zgodzie marketingowej, wycofanie zgody przez stopkę/przeglądarkę) + link w stopce.
 - [ ] PROD-4 `[FAST]`: weryfikacja istniejącej `404.astro` — spójność z designem, przycisk powrotu na `/`, `noindex` + `no-store`; ewentualne poprawki tylko jeśli audyt wykaże braki.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 

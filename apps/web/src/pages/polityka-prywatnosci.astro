@@ -1,0 +1,106 @@
+---
+import MainLayout from "../layouts/MainLayout.astro";
+import { applyCacheHeaders, fetchCategories, resolveConfig } from "../lib/directus";
+
+const runtimeEnv = Astro.locals.runtime?.env ?? {};
+const config = resolveConfig(
+  runtimeEnv.DIRECTUS_URL ?? import.meta.env.DIRECTUS_URL,
+  runtimeEnv.DIRECTUS_PUBLIC_READ_TOKEN ?? import.meta.env.DIRECTUS_PUBLIC_READ_TOKEN
+);
+
+const categories = await fetchCategories(config).catch(() => []);
+applyCacheHeaders(Astro.response.headers);
+const canonicalUrl = new URL("/polityka-prywatnosci", Astro.site ?? Astro.url).toString();
+---
+
+<MainLayout
+  title="Polityka prywatności"
+  description="Polityka prywatności KombAIn.pl: administrator, kontakt, logi Cloudflare, cookies, GA4 i sposób wycofania zgody."
+  categories={categories}
+  canonicalUrl={canonicalUrl}
+  noindex={false}
+>
+  <section class="page-banner page-banner--centered">
+    <div class="shell">
+      <p class="eyebrow">Informacje prawne</p>
+      <h1>Polityka prywatności</h1>
+      <p class="page-banner-lead">
+        Informacje o danych przetwarzanych w związku z korzystaniem z serwisu KombAIn.pl.
+      </p>
+    </div>
+  </section>
+
+  <div class="article-main-wrap shell">
+    <div class="article-container article-surface">
+      <div class="article-body">
+        <section aria-labelledby="privacy-administrator">
+          <h2 id="privacy-administrator">1. Administrator i charakter serwisu</h2>
+          <p>
+            KombAIn.pl jest serwisem informacyjnym poświęconym nowoczesnym technologiom w rolnictwie.
+            Administratorem danych osobowych jest <strong>Redakcja kombain.pl</strong>. Kontakt w sprawach
+            prywatności: <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-contact-form">
+          <h2 id="privacy-contact-form">2. Dane z formularza kontaktowego</h2>
+          <p>
+            W <a href="/kontakt">formularzu kontaktowym</a> możesz przekazać dane w polach
+            <code>name</code>, <code>email</code> i <code>message</code>. Trafiają one do Directus na VPS,
+            do kolekcji <code>contact_messages</code>, w celu obsługi korespondencji i udzielenia odpowiedzi. Możesz również napisać bezpośrednio na
+            <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-cloudflare">
+          <h2 id="privacy-cloudflare">3. Logi Cloudflare</h2>
+          <p>
+            Cloudflare dostarcza stronę i zapewnia jej zabezpieczenia. Logi mogą zawierać adres IP, czas,
+            żądany URL i identyfikatory klienta. Informacje te są wykorzystywane do dostarczania strony
+            i jej ochrony.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-cookies">
+          <h2 id="privacy-cookies">4. Cookies i Google Analytics 4</h2>
+          <p>
+            Niezbędne pliki cookies zapewniają podstawowe działanie strony i m.in. zapamiętują wybór zgody.
+            Przed wyrażeniem zgody Consent Mode ma ustawienie default=denied. Google Analytics 4 (GA4)
+            ładuje się dopiero po wyrażeniu zgody w kategorii analitycznej, czyli analytics=granted.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-adsense">
+          <h2 id="privacy-adsense">5. AdSense — stan obecny i przyszłość</h2>
+          <p>
+            <strong>Obecnie:</strong> kategoria marketing istnieje w ustawieniach cookies, ale nie ładujemy
+            skryptów Google AdSense (DR-11).
+          </p>
+          <p>
+            <strong>Ewentualna przyszłość:</strong> jeśli AdSense zostanie wdrożony, jego skrypty mają
+            ładować się dopiero po marketing=granted.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-withdrawal">
+          <h2 id="privacy-withdrawal">6. Zmiana i wycofanie zgody</h2>
+          <p>
+            Zgodę możesz w każdej chwili zmienić lub wycofać przez przycisk „Ustawienia cookies” w stopce
+            strony. Możesz też usunąć lub zablokować cookies w ustawieniach przeglądarki; wyłączenie
+            niezbędnych cookies może wpłynąć na działanie strony.
+          </p>
+        </section>
+
+        <section aria-labelledby="privacy-rights">
+          <h2 id="privacy-rights">7. Prawa użytkownika i kontakt</h2>
+          <p>
+            W zakresie przewidzianym przepisami możesz zwrócić się do nas w sprawie dostępu do danych,
+            ich sprostowania, usunięcia, ograniczenia przetwarzania, przenoszenia oraz sprzeciwu, a także
+            wnieść skargę do organu nadzorczego. W tych sprawach napisz na
+            <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>.
+          </p>
+        </section>
+      </div>
+    </div>
+  </div>
+</MainLayout>
