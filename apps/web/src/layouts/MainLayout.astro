@@ -1,8 +1,15 @@
 ---
 import SiteHeader from "../components/SiteHeader.astro";
 import type { Category } from "../lib/directus";
+import { buildOgImageMeta, buildPageTitle, limitMetaDescription } from "../lib/meta";
 import { robotsMetaContent, type NoindexDirective } from "../lib/robots";
-import { buildOrganizationJsonLd, serializeJsonLd, shouldEmitJsonLd } from "../lib/structured-data";
+import {
+  SITE_DESCRIPTION,
+  SITE_NAME,
+  buildOrganizationJsonLd,
+  serializeJsonLd,
+  shouldEmitJsonLd,
+} from "../lib/structured-data";
 import "../styles/tokens.css";
 import "../styles/global.css";
 
@@ -13,6 +20,8 @@ interface Props {
   activeCategory?: string;
   ogType?: "website" | "article";
   ogImage?: string | null;
+  /** Opisowe og:image:alt oparte na realnym alt/title obrazu (emitowane tylko z og:image). */
+  ogImageAlt?: string | null;
   publishedTime?: string | null;
   noindex?: NoindexDirective;
   canonicalUrl?: string;
@@ -24,11 +33,12 @@ interface Props {
 
 const {
   title,
-  description = "KombAIn.pl — portal informacyjny o nowoczesnych technologiach w rolnictwie: AI, rolnictwo precyzyjne, drony, biotechnologia i agroenergetyka.",
+  description = SITE_DESCRIPTION,
   categories = [],
   activeCategory,
   ogType = "website",
   ogImage = null,
+  ogImageAlt = null,
   publishedTime = null,
   noindex = false,
   canonicalUrl,
@@ -38,7 +48,12 @@ const {
 } = Astro.props;
 
 const canonical = canonicalUrl ?? new URL(Astro.url.pathname, Astro.site ?? Astro.url).toString();
-const pageTitle = /kombain\.pl/i.test(title) ? title : `${title} — KombAIn.pl`;
+/** Finalny <title> z limitem 60 znaków Unicode — ten sam string trafia do og:title/twitter:title. */
+const pageTitle = buildPageTitle(title);
+/** Meta description z limitem 160 znaków Unicode — spójny z og:description/twitter:description. */
+const metaDescription = limitMetaDescription(description);
+/** og:image z width/height/alt tylko gdy obraz istnieje — zero pustych atrybutów. */
+const ogImageTags = buildOgImageMeta(ogImage, ogImageAlt);
 const twitterCard = ogImage ? "summary_large_image" : "summary";
 const currentYear = new Date().getFullYear();
 const robotsContent = robotsMetaContent(noindex);
@@ -52,22 +67,22 @@ const jsonLdSchemas = shouldEmitJsonLd(noindex) ? [buildOrganizationJsonLd(), ..
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
     <title>{pageTitle}</title>
-    <meta name="description" content={description} />
+    <meta name="description" content={metaDescription} />
     {robotsContent && <meta name="robots" content={robotsContent} />}
     <link rel="canonical" href={canonical} />
     {!robotsContent && prevUrl && <link rel="prev" href={prevUrl} />}
     {!robotsContent && nextUrl && <link rel="next" href={nextUrl} />}
     <meta property="og:locale" content="pl_PL" />
     <meta property="og:type" content={ogType} />
-    <meta property="og:site_name" content="kombAIn.pl" />
+    <meta property="og:site_name" content={SITE_NAME} />
     <meta property="og:title" content={pageTitle} />
-    <meta property="og:description" content={description} />
+    <meta property="og:description" content={metaDescription} />
     <meta property="og:url" content={canonical} />
-    {ogImage && <meta property="og:image" content={ogImage} />}
+    {ogImageTags.map((tag) => <meta property={tag.property} content={tag.content} />)}
     {ogType === "article" && publishedTime && <meta property="article:published_time" content={publishedTime} />}
     <meta name="twitter:card" content={twitterCard} />
     <meta name="twitter:title" content={pageTitle} />
-    <meta name="twitter:description" content={description} />
+    <meta name="twitter:description" content={metaDescription} />
     {ogImage && <meta name="twitter:image" content={ogImage} />}
     <meta name="theme-color" content="#105c39" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />

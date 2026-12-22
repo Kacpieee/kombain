@@ -100,6 +100,7 @@ const ogImage = category ? categoryDefaultImage(category.slug) : null;
   categories={categories}
   activeCategory={category?.slug}
   ogImage={ogImage}
+  ogImageAlt={category ? category.name : null}
   noindex={noindexDirective}
   canonicalUrl={seo?.canonical}
   prevUrl={seo?.prev}

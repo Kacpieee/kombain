@@ -13,9 +13,10 @@
 - **Media AI i R2 (`apps/worker/src/services/media.ts`):** 100% generowane grafiki AI (`gemini-3.1-flash-lite-image` / `fal-ai/flux/schnell` / `off`, zero re-hostingu `og:image`), okładka + 1–2 zdjęcia śródtekstowe wstrzykiwane po R1–R3, `sharp` 1200×675 webp80 → R2 + fallback `defaults/{slug}.webp`.
 - **CLI i obserwowalność (`cli.ts`, `notify.ts`):** `--dry-run`, `--url`, `--limit/--source-id`, `preview-prompt`, `check-env` (maskowane), `scripts/check-sources.sh`, Telegram (`run_summary` z `draft_rate` i `research_failed` + alerty), healthchecks, `deploy/scripts/release-worker.sh`.
 - **Frontend (`apps/web`):** Astro 4 Hybrid SSR + `@astrojs/cloudflare` (`output: "server"`, cache `s-maxage=3600`, 404 = `no-store` + `noindex`), Hero Split/Bento 65/35, paginacja SSR (`/` i `/kategoria/[slug]`), strona artykułu z TL;DR, `TechSummary`, `ExternalRefsBox`, `Czytaj dalej` i RWD 320–2560 px.
-- **Testy i bramka:** 853 testów unit (`vitest`), `tsc --noEmit`, `astro build` + testy integracyjne PG (`scripts/db-test.sh`) spięte przez `scripts/verify.py`.
+- **Testy i bramka:** 881 testów unit (`vitest`), `tsc --noEmit`, `astro build` + testy integracyjne PG (`scripts/db-test.sh`) spięte przez `scripts/verify.py`.
 
 ## Pending manual proof
+- **SEO-3 metadane (`Done (auto) / Pending manual proof`):** po deployu sprawdzić live title ≤60 i description ≤160 oraz ich zgodność z OG/Twitter, pełne headline/description Article JSON-LD względem H1/TL;DR, OG image 1200×675 z alt, pisownię KombAIn.pl w meta i alt/ARIA logo, social preview oraz regresję SEO-1/SEO-2.
 - **SEO-2 JSON-LD (`Done (auto) / Pending manual proof`):** po deployu zwalidować Schema.org/Rich Results dla `/`, kategorii i artykułu; sprawdzić brak WebSite na `/?page=2`, zero JSON-LD na 404/`noindex`, zgodność widocznych breadcrumbs z BreadcrumbList na desktop/mobile 320–1440 px bez overflow oraz regresję SEO-1.
 - **SEO-1 crawlowanie (`Done (auto) / Pending manual proof`):** po deployu sprawdzić live `GET /robots.txt` i `/sitemap.xml` (`200`, właściwe typy i cache), komplet opublikowanych kanonicznych URL-i bez draftów/404/`noindex`/pustych kategorii, `noindex,follow` pustej kategorii oraz brak nadpisania `robots.txt` przez Cloudflare; opcjonalnie zgłosić sitemapę w GSC.
 - **ZeroClaw webhook (`Done (auto) / Pending manual proof`):** ustawić `COMPLETION_WEBHOOK_*` w `deploy/worker.env`, upewnić się że ZeroClaw nasłuchuje na bramie mostka `n8n-docker_default` (nie tylko `127.0.0.1:42617`), sprawdzić `check-env` (maskowanie sekretów), odpalić `run --dry-run --notify-mode webhook --trigger zeroclaw` i zweryfikować odbiór `POST /sop/kombain-done` oraz fallback na Telegram przy niedostępnym webhooku.
@@ -24,6 +25,7 @@
 - **OPS (użytkownik, VPS):** wdrożenie aktualnej wersji F4 na VPS przez `deploy/scripts/release-worker.sh`, wykonanie migracji `deploy/sql/migrate-f4-scaling.sql` oraz nadanie uprawnienia odczytu `articles.external_refs` w Directus `Public API` przed deployem `apps/web` (szczegóły: `docs/plans.md` oraz `DR-6`).
 
 ## Ostatnie zmiany (max 10)
+- 2026-12-22: SEO-3 — limity title 60 i description 160, kompletne OG image oraz spójna marka KombAIn.pl; Article JSON-LD zachowuje pełne dane widocznej treści; 881 unit, verify 6/6, Approve R2/3 (`Done (auto) / Pending manual proof`).
 - 2026-12-22: SEO-2 — bezpieczne JSON-LD WebSite/Organization/Article/BreadcrumbList oraz widoczne responsywne breadcrumbs; WebSite tylko na pierwszej stronie; 853 unit, verify 6/6, Approve R2/3 (`Done (auto) / Pending manual proof`).
 - 2026-12-22: SEO-1 — własny `robots.txt`, dynamiczna sitemap SSR z pełną paginacją Directusa oraz `noindex,follow` i wykluczenie pustych kategorii; 831 unit, verify 6/6, Approve R1/3 (`Done (auto) / Pending manual proof`).
 - 2026-12-22: Completion webhook dla ZeroClaw (`COMPLETION_WEBHOOK_*`, `--run-id`, `--trigger`, `--notify-mode <telegram|webhook|both|auto>`, jednoprzebiegowy `redactText`, osobny kanał bez 60s rate-limitu, `articles[]`, fatal catch w `cli.ts`, `extra_hosts` w `worker.compose.yml`); 806 unit (`Done (auto) / Pending manual proof`).
@@ -33,7 +35,6 @@
 - 2026-12-21: Migracja na uniwersalny harness `_harness` v2.0 (`AGENTS.md`, `docs/project.md`, `.agents/roles/{coder,reviewer,shaper}.md`, `scripts/verify.py`, usunięcie starych pluginów/konfiguracji oraz zamknięcie nieaktualnych `DR-1`/`DR-2`).
 - 2026-12-20: Filtr wariantów językowych w `buildArticleExternalRefs` (`apps/worker/src/pipeline.ts`); 773 unit + `astro build`.
 - 2026-12-20: Obserwowalność `run_summary` (`research_failed` + `draft_rate` w `pipeline.ts`, `orchestrator.ts`, `notify.ts`); 768 unit.
-- 2026-12-20: Pakiet higieny VPS (zamknięte `DR-3`/`DR-5` + retencja `article_failures` >30d w `failures.ts`); 765 unit.
 
 ## Znane ograniczenia
 - Lokalnie brak demona Docker dla `scripts/db-test.sh` — testy integracyjne PG wymagają środowiska z Dockerem (lub VPS/CI).

@@ -95,6 +95,9 @@ if (article && canonicalUrl) {
   breadcrumbItems.push({ name: article.title, url: canonicalUrl });
 }
 
+// Article JSON-LD celowo na surowych danych źródłowych (article.title i pełny opis
+// z articleMetaDescription) — zgodnie z widocznym H1 i TL;DR, bez sufiksu marki i ellipsis.
+// Limity 60/160 dotyczą wyłącznie warstwy <title>/meta/OG/Twitter, którą domyka MainLayout.
 const jsonLd =
   article && canonicalUrl
     ? [
@@ -117,6 +120,7 @@ const jsonLd =
   activeCategory={category?.slug}
   ogType={article ? "article" : "website"}
   ogImage={image?.src ?? null}
+  ogImageAlt={article ? article.title : null}
   publishedTime={publishedIso}
   noindex={!article}
   canonicalUrl={canonicalUrl ?? undefined}
