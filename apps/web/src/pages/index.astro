@@ -10,15 +10,16 @@ import {
   articleMetaDescription,
   categoryById,
   fetchCategories,
-  fetchPublishedArticlesPage,
+  fetchHomeArticlesPage,
   formatDate,
+  homeEmptyListMessage,
   isDefaultCategoryImageUrl,
   normalizeTldr,
   publishedDate,
   resolveArticleImage,
   resolveConfig,
   type Category,
-  type PaginatedArticles,
+  type HomeArticlesPage,
 } from "../lib/directus";
 import { buildPaginationSeo, isPageOutOfRange, parsePageParam } from "../lib/pagination";
 import { websiteJsonLdEntries } from "../lib/structured-data";
@@ -40,14 +41,14 @@ if (parsed.kind === "redirect_first") {
 const requestedPage: number | null = parsed.kind === "ok" ? parsed.page : null;
 
 let categories: Category[] = [];
-let result: PaginatedArticles | null = null;
+let result: HomeArticlesPage | null = null;
 
 if (requestedPage === null) {
   categories = await fetchCategories(config);
 } else {
   const [fetchedCategories, pageResult] = await Promise.all([
     fetchCategories(config),
-    fetchPublishedArticlesPage(config, { page: requestedPage, pageSize: ARTICLES_PER_PAGE }),
+    fetchHomeArticlesPage(config, { page: requestedPage, pageSize: ARTICLES_PER_PAGE }),
   ]);
   categories = fetchedCategories;
   result = pageResult;
@@ -67,12 +68,18 @@ if (isNotFound) {
 const siteUrl = Astro.site ?? Astro.url;
 const seo = result && !isNotFound ? buildPaginationSeo("/", siteUrl, result.page, result.totalPages) : null;
 
-const articles = result?.items ?? [];
+const hero = result?.hero ?? null;
+const listArticles = result?.items ?? [];
+// Wszystkie artykuły bieżącej strony (hero + lista) — do kafelków kategorii i daty aktualizacji.
+const articles = hero ? [hero, ...listArticles] : listArticles;
 const cards = articles.map((article) => ({ article, category: categoryById(categories, article.category_id) }));
+const listCards = listArticles.map((article) => ({ article, category: categoryById(categories, article.category_id) }));
 const isFirstPage = (result?.page ?? 1) === 1;
 const featured = isFirstPage ? cards[0] ?? null : null;
-const radarCards = isFirstPage && cards.length >= 2 ? cards.slice(1, 5) : [];
-const latestGridCards = isFirstPage && cards.length > 5 ? cards.slice(5) : cards;
+// Radar pokazuje pierwsze pozycje listy (artykuły nr 2–5) tak jak dotychczas.
+const radarCards = isFirstPage ? listCards.slice(0, 4) : [];
+// „Najnowsze wpisy” to cała lista bez hero: strona 1 → nr 2..N+1, strony 2+ → kolejne N pozycji.
+const latestGridCards = listCards;
 const featuredTldr = featured ? normalizeTldr(featured.article.tldr) : [];
 const featuredSubtitle = featured ? articleMetaDescription(featured.article, featuredTldr) : null;
 const featuredImage = featured ? resolveArticleImage(featured.article, featured.category?.slug) : null;
@@ -248,7 +255,7 @@ const pageTitle = isNotFound
             ))}
           </div>
         ) : (
-          <p class="muted empty-state">Brak opublikowanych artykułów. Worker dopiero rozgrzewa kombajn.</p>
+          <p class="muted empty-state">{homeEmptyListMessage(featured !== null)}</p>
         )}
 
         {result && (

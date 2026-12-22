@@ -43,3 +43,10 @@
 - **Problem i wpływ:** `findHtmlCompletenessIssues()` oznacza `<h2>` bezpośrednio przed `<h3>` (sekcja otwierana od razu podsekcją) jako osierocony nagłówek oraz `<p>` kończący się `:` przed kolejnym `<p>` (np. wprowadzenie cytatu w osobnym akapicie) jako osierocone intro. Nie grozi utratą artykułu (kieruje do retry R1 / `draft`), ale przy wzroście `draft_rate` może generować zbędne retry.
 - **Kierunek naprawy:** Jeśli logi produkcyjne pokażą false-positive, dopuścić `h3` bezpośrednio po `h2` (z walidacją, że `h3` ma dalej blok treści) oraz rozważyć wyjątek dla `<p>...:</p>` przed `<p><em>„...` (cytat).
 - **Weryfikacja po naprawie:** Testy w `apps/worker/src/services/review.test.ts` (poprawne `<h2>...</h2><h3>...</h3><p>...</p>` przechodzi `validateTechnical()` bez błędu, a osierocone `<h2>` przed kolejnym `<h2>` lub EOF nadal failuje).
+
+### DR-10. Sortowanie listingów bez unikalnego tiebreakera przy identycznym `published_at`
+- **Priorytet:** Niski | **Wykryto:** 2026-12-22 (HERO-1 — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/web/src/lib/directus.ts:222` (ten sam wzorzec w listingu kategorii)
+- **Problem i wpływ:** Sortowanie wyłącznie `-published_at` nie determinuje kolejności artykułów z identycznym znacznikiem czasu. Przy masowej publikacji i paginacji offsetowej teoretycznie możliwe są duplikaty lub pominięcia między stronami.
+- **Kierunek naprawy:** Dodać unikalny tiebreaker, np. `sort=-published_at,-id`, spójnie dla strony głównej i kategorii w osobnym tasku.
+- **Weryfikacja po naprawie:** Test fetcherów sprawdzający parametr sort oraz fixture z identycznym `published_at` na granicy stron; ciągłość bez duplikatów/pominięć i `verify.py` exit 0.

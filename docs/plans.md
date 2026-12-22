@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] HERO-1 `[FAST]`: na `/` hero pozostaje najnowszym artykułem, a „Najnowsze wpisy” pokazuje kolejne artykuły od drugiego; paginacja bez duplikatów i pominięć, a przy braku kolejnych wpisów pusty stan zamiast powielenia hero. Kryterium: testy dla 1/2/N/N+1 artykułów i kolejnych stron + `verify.py` + manual proof z min. 3 opublikowanymi artykułami na desktop/mobile.
 - [ ] OPS (użytkownik, DNS/Cloudflare): konsolidacja `www.kombain.pl` z `kombain.pl` i jeden redirect z każdego wariantu HTTP/HTTPS/www do kanonicznego HTTPS apex; agent nie wykonuje zmian w panelu ani DNS.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 

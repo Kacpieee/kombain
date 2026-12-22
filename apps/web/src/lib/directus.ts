@@ -181,6 +181,71 @@ function parseFilterCount(value: unknown): number | null {
   return null;
 }
 
+export interface HomeArticlesQuery {
+  page?: number;
+  pageSize?: number;
+}
+
+export interface HomeArticlesPage {
+  /** Hero (artykuł nr 1) — wyłącznie na stronie 1; na stronach 2+ zawsze `null`. */
+  hero: Article | null;
+  /** Lista „Najnowsze wpisy” bez hero: strona 1 → artykuły nr 2..N+1, strona k → kolejne N pozycji od nr (k-1)·N+2. */
+  items: Article[];
+  page: number;
+  pageSize: number;
+  /** Wszystkie opublikowane artykuły (Directus `filter_count`). */
+  totalCount: number;
+  /** Pozycje listy bez hero (`totalCount - 1`). */
+  listCount: number;
+  /** Liczba stron listy liczona bez hero — strona 1 mieści hero + N pozycji listy. */
+  totalPages: number;
+}
+
+/**
+ * Strona główna z hero wykluczonym z listy „Najnowsze wpisy” (HERO-1).
+ * Strona 1 czyta jedno okno `limit = N+1, offset = 0` (hero + pierwsza strona listy),
+ * a strony 2+ czytają `limit = N, offset = 1 + (page-1)·N`, więc lista kontynuuje
+ * od artykułu nr N+2 bez duplikatów i pominięć między stronami. Licznik stron
+ * liczony jest od `totalCount - 1` (lista bez hero); przy samym hero wychodzi 0 stron
+ * listy, czyli strona 1 z pustym stanem zamiast powielenia hero.
+ */
+export async function fetchHomeArticlesPage(
+  config: DirectusConfig,
+  { page = 1, pageSize = ARTICLES_PER_PAGE }: HomeArticlesQuery = {}
+): Promise<HomeArticlesPage> {
+  const safePageSize = Number.isFinite(pageSize) ? Math.max(1, Math.floor(pageSize)) : ARTICLES_PER_PAGE;
+  const safePage = Number.isFinite(page) ? Math.max(1, Math.floor(page)) : 1;
+
+  const offset = safePage === 1 ? 0 : 1 + (safePage - 1) * safePageSize;
+  const limit = safePage === 1 ? safePageSize + 1 : safePageSize;
+
+  const body = await request<{ data: Article[]; meta?: { filter_count?: unknown } }>(config, "articles", {
+    fields: ARTICLE_LIST_FIELDS,
+    "filter[status][_eq]": "published",
+    sort: "-published_at",
+    limit,
+    offset,
+    meta: "filter_count",
+  });
+
+  const fetched = Array.isArray(body.data) ? body.data : [];
+  const hero = safePage === 1 ? (fetched[0] ?? null) : null;
+  const items = safePage === 1 ? fetched.slice(1) : fetched;
+
+  const totalCount = parseFilterCount(body.meta?.filter_count) ?? offset + fetched.length;
+  const listCount = Math.max(0, totalCount - 1);
+  const totalPages = listCount > 0 ? Math.ceil(listCount / safePageSize) : 0;
+
+  return { hero, items, page: safePage, pageSize: safePageSize, totalCount, listCount, totalPages };
+}
+
+/** Komunikat pustego stanu listy „Najnowsze wpisy”: przy samym hero inny tekst niż przy zerze artykułów. */
+export function homeEmptyListMessage(hasHero: boolean): string {
+  return hasHero
+    ? "Brak kolejnych opublikowanych artykułów. Worker dopiero rozgrzewa kombajn."
+    : "Brak opublikowanych artykułów. Worker dopiero rozgrzewa kombajn.";
+}
+
 export async function fetchArticleBySlug(config: DirectusConfig, slug: string): Promise<Article | null> {
   const body = await request<{ data: Article[] }>(config, "articles", {
     fields: ARTICLE_DETAIL_FIELDS,

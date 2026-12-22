@@ -16,11 +16,13 @@ import {
   fetchArticleBySlug,
   fetchAllPublishedArticlesForSitemap,
   fetchCategories,
+  fetchHomeArticlesPage,
   fetchPublishedArticles,
   fetchPublishedArticlesPage,
   fetchRelatedArticles,
   formatDate,
   formatReadingTime,
+  homeEmptyListMessage,
   normalizeExternalRefs,
   normalizeTechSummary,
   normalizeTldr,
@@ -33,6 +35,7 @@ import {
   sourceHost,
   SITEMAP_FETCH_PAGE_SIZE,
 } from "./directus.js";
+import { isPageOutOfRange } from "./pagination.js";
 
 const CONFIG = { baseUrl: "https://cms.example", token: "read-token" };
 const ARTICLE = {
@@ -643,5 +646,194 @@ describe("fetchAllPublishedArticlesForSitemap", () => {
       name: "DirectusError",
       status: 403,
     });
+  });
+});
+
+describe("fetchHomeArticlesPage (HERO-1: hero wykluczony z listy „Najnowsze wpisy”)", () => {
+  const PAGE = ARTICLES_PER_PAGE;
+
+  /** Artykuły nr 1..count posortowane malejąco po dacie (nr 1 = najnowszy = hero). */
+  function makeArticles(count: number) {
+    return Array.from({ length: count }, (_, index) => ({
+      ...ARTICLE,
+      id: `a${index + 1}`,
+      slug: `wpis-${index + 1}`,
+      title: `Wpis ${index + 1}`,
+      published_at: new Date(Date.UTC(2026, 9, 21 - index)).toISOString(),
+    }));
+  }
+
+  const ids = (from: number, to: number) =>
+    Array.from({ length: Math.max(0, to - from + 1) }, (_, index) => `a${from + index}`);
+
+  /** Atrapa Directusa: sortuje malejąco po `published_at`, tnie wg offset/limit, `filter_count` = wszystkie. */
+  function mockDirectus(all: ReturnType<typeof makeArticles>) {
+    const sorted = [...all].sort((a, b) => String(b.published_at).localeCompare(String(a.published_at)));
+    const fn = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const limit = Number(url.searchParams.get("limit") ?? "100");
+      return jsonResponse({
+        data: sorted.slice(offset, offset + limit),
+        meta: { filter_count: sorted.length },
+      });
+    });
+    vi.stubGlobal("fetch", fn);
+    return fn;
+  }
+
+  it("strona 1: jedno okno limit=N+1 offset=0; hero=nr1, lista=nr2..N+1 bez hero", async () => {
+    const fetchMock = mockDirectus(makeArticles(20));
+
+    const page = await fetchHomeArticlesPage(CONFIG, { page: 1, pageSize: PAGE });
+
+    const [url] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(url.searchParams.get("limit")).toBe(String(PAGE + 1));
+    expect(url.searchParams.get("offset")).toBe("0");
+    expect(url.searchParams.get("meta")).toBe("filter_count");
+    expect(url.searchParams.get("sort")).toBe("-published_at");
+    expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
+    expect(url.searchParams.get("fields")).not.toContain("external_refs");
+    expect(page.hero?.id).toBe("a1");
+    expect(page.items.map((article) => article.id)).toEqual(ids(2, PAGE + 1));
+    expect(page.items.some((article) => article.id === page.hero?.id)).toBe(false);
+    expect(page).toMatchObject({ page: 1, pageSize: PAGE, totalCount: 20, listCount: 19, totalPages: 2 });
+  });
+
+  it("strony 2+: limit=N, offset=1+(page-1)*N, hero=null, kontynuacja od nr N+2", async () => {
+    const fetchMock = mockDirectus(makeArticles(40));
+
+    const page2 = await fetchHomeArticlesPage(CONFIG, { page: 2, pageSize: PAGE });
+    const [url2] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(url2.searchParams.get("limit")).toBe(String(PAGE));
+    expect(url2.searchParams.get("offset")).toBe(String(1 + PAGE));
+    expect(page2.hero).toBeNull();
+    expect(page2.items.map((article) => article.id)).toEqual(ids(PAGE + 2, 2 * PAGE + 1));
+
+    const page3 = await fetchHomeArticlesPage(CONFIG, { page: 3, pageSize: PAGE });
+    const [url3] = fetchMock.mock.calls[1] as unknown as [URL];
+    expect(url3.searchParams.get("offset")).toBe(String(1 + 2 * PAGE));
+    expect(page3.items.map((article) => article.id)).toEqual(ids(2 * PAGE + 2, 3 * PAGE + 1));
+    expect(page3.totalPages).toBe(4);
+  });
+
+  it("przypadki 0/1/2/N/N+1/N+2/2N+1/2N+2: hero, lista, liczniki i zakres stron", async () => {
+    const cases: Array<{ total: number; heroId: string | null; firstList: string[]; totalPages: number }> = [
+      { total: 0, heroId: null, firstList: [], totalPages: 0 },
+      { total: 1, heroId: "a1", firstList: [], totalPages: 0 },
+      { total: 2, heroId: "a1", firstList: ids(2, 2), totalPages: 1 },
+      { total: PAGE, heroId: "a1", firstList: ids(2, PAGE), totalPages: 1 },
+      { total: PAGE + 1, heroId: "a1", firstList: ids(2, PAGE + 1), totalPages: 1 },
+      { total: PAGE + 2, heroId: "a1", firstList: ids(2, PAGE + 1), totalPages: 2 },
+      { total: 2 * PAGE + 1, heroId: "a1", firstList: ids(2, PAGE + 1), totalPages: 2 },
+      { total: 2 * PAGE + 2, heroId: "a1", firstList: ids(2, PAGE + 1), totalPages: 3 },
+    ];
+
+    for (const testCase of cases) {
+      mockDirectus(makeArticles(testCase.total));
+
+      const page = await fetchHomeArticlesPage(CONFIG, { page: 1, pageSize: PAGE });
+
+      expect(page.hero?.id ?? null).toBe(testCase.heroId);
+      expect(page.items.map((article) => article.id)).toEqual(testCase.firstList);
+      expect(page.totalCount).toBe(testCase.total);
+      expect(page.listCount).toBe(Math.max(0, testCase.total - 1));
+      expect(page.totalPages).toBe(testCase.totalPages);
+      // strona poza zakresem → 404 (przy totalPages=0 pierwszą niedozwoloną jest strona 2)
+      expect(isPageOutOfRange(Math.max(2, testCase.totalPages + 1), testCase.totalPages)).toBe(true);
+      if (testCase.totalPages >= 2) {
+        expect(isPageOutOfRange(testCase.totalPages, testCase.totalPages)).toBe(false);
+      }
+    }
+  });
+
+  it("ciągłość między stronami: brak duplikatów i pominięć, kolejność malejąca po dacie", async () => {
+    for (const total of [0, 1, 2, 5, PAGE, PAGE + 1, PAGE + 2, 2 * PAGE + 1, 2 * PAGE + 2, 40]) {
+      const all = makeArticles(total);
+      mockDirectus(all);
+
+      const seen: string[] = [];
+      const first = await fetchHomeArticlesPage(CONFIG, { page: 1, pageSize: PAGE });
+      if (first.hero) seen.push(first.hero.id);
+      seen.push(...first.items.map((article) => article.id));
+      expect(first.items.some((article) => article.id === first.hero?.id)).toBe(false);
+
+      for (let pageNo = 2; pageNo <= first.totalPages; pageNo += 1) {
+        const page = await fetchHomeArticlesPage(CONFIG, { page: pageNo, pageSize: PAGE });
+        expect(page.hero).toBeNull();
+        expect(page.items.some((article) => article.id === first.hero?.id)).toBe(false);
+        seen.push(...page.items.map((article) => article.id));
+      }
+
+      // pełny ciąg 1:1 z bazą posortowaną malejąco — zero duplikatów i pominięć między stronami
+      expect(seen).toEqual(all.map((article) => article.id));
+      const dates = first.items.map((article) => article.published_at);
+      expect(dates).toEqual([...dates].sort().reverse());
+    }
+  });
+
+  it("filter_count jako numeryczny string z PG", async () => {
+    const all = makeArticles(PAGE + 2);
+    const fn = vi.fn(async (input: unknown) => {
+      const url = new URL(String(input));
+      const offset = Number(url.searchParams.get("offset") ?? "0");
+      const limit = Number(url.searchParams.get("limit") ?? "100");
+      return jsonResponse({ data: all.slice(offset, offset + limit), meta: { filter_count: String(all.length) } });
+    });
+    vi.stubGlobal("fetch", fn);
+
+    await expect(fetchHomeArticlesPage(CONFIG, { page: 2, pageSize: PAGE })).resolves.toMatchObject({
+      totalCount: PAGE + 2,
+      listCount: PAGE + 1,
+      totalPages: 2,
+    });
+  });
+
+  it("brak meta → fallback offset + items.length (także dla okna strony 1 z hero)", async () => {
+    const fullWindow = vi.fn(async () => jsonResponse({ data: makeArticles(PAGE + 1) }));
+    vi.stubGlobal("fetch", fullWindow);
+    await expect(fetchHomeArticlesPage(CONFIG, { page: 1, pageSize: PAGE })).resolves.toMatchObject({
+      totalCount: PAGE + 1,
+      listCount: PAGE,
+      totalPages: 1,
+    });
+
+    const shortPage = vi.fn(async () => jsonResponse({ data: [makeArticles(PAGE + 2)[PAGE + 1]] }));
+    vi.stubGlobal("fetch", shortPage);
+    await expect(fetchHomeArticlesPage(CONFIG, { page: 2, pageSize: PAGE })).resolves.toMatchObject({
+      totalCount: 1 + PAGE + 1,
+      listCount: PAGE + 1,
+      totalPages: 2,
+    });
+  });
+
+  it("normalizuje błędne page/pageSize", async () => {
+    const fetchMock = mockDirectus(makeArticles(3));
+
+    await expect(fetchHomeArticlesPage(CONFIG, { page: 0, pageSize: 0 })).resolves.toMatchObject({
+      page: 1,
+      pageSize: 1,
+    });
+
+    const [url] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(url.searchParams.get("limit")).toBe("2");
+    expect(url.searchParams.get("offset")).toBe("0");
+  });
+
+  it("błąd Directusa → DirectusError ze statusem", async () => {
+    mockFetch({ errors: [{ message: "forbidden" }] }, 403);
+
+    await expect(fetchHomeArticlesPage(CONFIG)).rejects.toMatchObject({
+      name: "DirectusError",
+      status: 403,
+    });
+  });
+
+  it("homeEmptyListMessage: przy samym hero czytelny pusty stan inny niż przy zerze artykułów", () => {
+    expect(homeEmptyListMessage(true)).toBe(
+      "Brak kolejnych opublikowanych artykułów. Worker dopiero rozgrzewa kombajn."
+    );
+    expect(homeEmptyListMessage(false)).toBe("Brak opublikowanych artykułów. Worker dopiero rozgrzewa kombajn.");
+    expect(homeEmptyListMessage(true)).not.toBe(homeEmptyListMessage(false));
   });
 });
