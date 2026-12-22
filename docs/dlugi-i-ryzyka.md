@@ -36,3 +36,10 @@
 - **Problem i wpływ:** Regex `\b\d+(?:[.,]\d+)?` w `extractClaimEntities` dopuszcza tylko jedną grupę po separatorze `[.,]`, przez co liczby z wieloma separatorami tysięcy (np. `1.000.000`, `1,250,000`) są dzielone na dwa tokeny (`"1.000"` oraz `"000"`), co utrudnia dopasowanie dowodu ze sklejonym zapisem `1000000`.
 - **Kierunek naprawy:** Rozszerzyć wzorzec o `(?:[.,]\d+)+` (lub powtarzane grupy 3-cyfrowe przy separatorach tysięcy).
 - **Weryfikacja po naprawie:** Test w `apps/worker/src/services/factcheck.test.ts`: `isRelevantEvidence("Produkcja osiągnęła 1.000.000 ton.", ev("Output reached 1000000 tonnes."))` → `true` oraz negatywny `"Output reached 1,000 tonnes."` → `false`.
+
+### DR-9. Potencjalne false-positive w `findHtmlCompletenessIssues` dla `<h2>` przed `<h3>` oraz `<p>...:</p>` przed cytatem
+- **Priorytet:** Niski | **Wykryto:** 2026-12-22 (naprawa kadłubowych `<li>` po `stripInferences` — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/worker/src/services/review.ts:243-256`
+- **Problem i wpływ:** `findHtmlCompletenessIssues()` oznacza `<h2>` bezpośrednio przed `<h3>` (sekcja otwierana od razu podsekcją) jako osierocony nagłówek oraz `<p>` kończący się `:` przed kolejnym `<p>` (np. wprowadzenie cytatu w osobnym akapicie) jako osierocone intro. Nie grozi utratą artykułu (kieruje do retry R1 / `draft`), ale przy wzroście `draft_rate` może generować zbędne retry.
+- **Kierunek naprawy:** Jeśli logi produkcyjne pokażą false-positive, dopuścić `h3` bezpośrednio po `h2` (z walidacją, że `h3` ma dalej blok treści) oraz rozważyć wyjątek dla `<p>...:</p>` przed `<p><em>„...` (cytat).
+- **Weryfikacja po naprawie:** Testy w `apps/worker/src/services/review.test.ts` (poprawne `<h2>...</h2><h3>...</h3><p>...</p>` przechodzi `validateTechnical()` bez błędu, a osierocone `<h2>` przed kolejnym `<h2>` lub EOF nadal failuje).

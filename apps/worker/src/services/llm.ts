@@ -238,6 +238,9 @@ async function callGemini(apiKey: string, request: GeminiRequest, signal: AbortS
       ...(request.search ? { tools: [{ googleSearch: {} }] } : {}),
     },
   });
+  if (String(response.candidates?.[0]?.finishReason ?? "") === "MAX_TOKENS") {
+    throw new NonRetryableLlmError("Gemini LLM: odpowiedź obcięta (finishReason=MAX_TOKENS)");
+  }
   return response.text ?? "";
 }
 
@@ -257,7 +260,7 @@ export interface DeepSeekGeneratorOptions {
 }
 
 /** Błąd bez retry (HTTP 4xx, obcięta/pusta odpowiedź) — nie mylić z błędem przejściowym sieci. */
-class NonRetryableLlmError extends Error {
+export class NonRetryableLlmError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "NonRetryableLlmError";

@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
-import { CATEGORIES, buildEditorPrompt, buildR2Prompt, type EditorFeedback, type EditorOut, type R2Atom } from "../prompts.js";
+import { CATEGORIES, buildEditorPrompt, buildR1Prompt, buildR2Prompt, type EditorFeedback, type EditorOut, type R2Atom } from "../prompts.js";
 import { synthesizeArticle, type GenerateFn } from "./llm.js";
 import {
   buildSourceLink,
   coveredByResearch,
+  findHtmlCompletenessIssues,
+  pruneStripArtifacts,
   reviewArticle,
   sanitizeEditorHtml,
   stripInferences,
+  stripInferencesWithReport,
   validateTechnical,
 } from "./review.js";
 
@@ -1513,5 +1516,175 @@ describe("reviewArticle — synteza wieloźródłowa", () => {
       evidence_url: "https://e.com/raport",
       evidence_title: "Raport rynkowy",
     });
+  });
+});
+
+describe("kompletność HTML i obrona przed kadłubami (R1/R2)", () => {
+  it("buildR1Prompt i buildR2Prompt zawierają reguły kompletności list i nagłówków", () => {
+    const r1 = buildR1Prompt(ARTICLE);
+    expect(r1).toContain("(9)");
+    expect(r1).toContain("<li>");
+    expect(r1).toContain("<ul>/<ol>");
+    expect(r1).toContain("<h2>/<h3>");
+
+    const r2 = buildR2Prompt(ARTICLE, "źródło");
+    expect(r2).toContain("CAŁĄ treść punktu <li>");
+    expect(r2).toContain("pustej etykiety");
+  });
+
+  it("przypadek produkcyjny z artykułu o biometanowni: usuwa kadłuby i kieruje do draft (R2, needsHumanCheck)", async () => {
+    const html = [
+      "<h2>Parametry instalacji</h2>",
+      "<ul>",
+      "<li><strong>Pojemność:</strong> Poprawny fakt ze źródła.</li>",
+      "<li><strong>Moc układu kogeneracyjnego:</strong> Szacowana moc nie wynika ze źródła.</li>",
+      "<li><strong>Zasilanie:</strong> Kolejny fakt ze źródła.</li>",
+      "</ul>",
+      "<p>Warto zwrócić uwagę na trzy kluczowe wnioski:</p>",
+      "<ol>",
+      "<li><strong>Wniosek pierwszy:</strong> Poprawny wniosek ze źródła.</li>",
+      "<li><strong>Wniosek drugi:</strong> Drugi poprawny wniosek ze źródła.</li>",
+      "<li><strong>Skalowalność modelu 1 MW biometanu z własnym CHP:</strong> Model zapewni szybki zwrot w całym kraju.</li>",
+      "</ol>",
+    ].join("");
+    const inferences: R2Atom[] = [
+      { text: "Szacowana moc nie wynika ze źródła.", type: "inference", evidence: "" },
+      { text: "Model zapewni szybki zwrot w całym kraju.", type: "inference", evidence: "" },
+    ];
+
+    const stripped = stripInferencesWithReport(html, inferences);
+    expect(stripped.missed).toEqual([]);
+    expect(stripped.prunedStubs).toEqual([
+      "Moc układu kogeneracyjnego:",
+      "Skalowalność modelu 1 MW biometanu z własnym CHP:",
+    ]);
+    expect(stripped.html).not.toContain("Moc układu kogeneracyjnego:");
+    expect(stripped.html).not.toContain("Skalowalność modelu 1 MW biometanu z własnym CHP:");
+    expect(stripped.html).toContain("Poprawny fakt ze źródła.");
+    expect(stripped.html).toContain("Wniosek pierwszy:");
+
+    const repair = vi.fn(async () => ARTICLE);
+    const result = await reviewArticle(
+      { ...ARTICLE, content_html: html },
+      "źródło",
+      {
+        maxRepairAttempts: 1,
+        repair,
+        runR1: async () => ({ pass: true, issues: [] }),
+        runR2: async () => [
+          { text: "Poprawny fakt ze źródła.", type: "supported", evidence: "cytat" },
+          ...inferences,
+        ],
+      }
+    );
+
+    expect(result.status).toBe("draft");
+    expect(result.stage).toBe("R2");
+    expect(result.needsHumanCheck).toBe(true);
+    expect(result.issues.join(" ")).toContain("Moc układu kogeneracyjnego:");
+    expect(result.issues.join(" ")).toContain("Skalowalność modelu 1 MW biometanu z własnym CHP:");
+    expect(result.cleanedHtml).not.toContain("Moc układu kogeneracyjnego:");
+    expect(result.article.content_html).toBe(result.cleanedHtml);
+    expect(repair).not.toHaveBeenCalled();
+  });
+
+  it("wycięcie wszystkich <li> usuwa puste <ul>/<ol>, a osierocone <p>...:</p> wyłapuje post-strip validateTechnical", async () => {
+    const html = [
+      "<h2>Podsumowanie</h2>",
+      "<p>Wstęp do listy:</p>",
+      "<ul>",
+      "<li>Pierwsza spekulacja bez dowodu.</li>",
+      "<li>Druga spekulacja bez dowodu.</li>",
+      "</ul>",
+      "<p>Zakończenie artykułu.</p>",
+    ].join("");
+    const inferences: R2Atom[] = [
+      { text: "Pierwsza spekulacja bez dowodu.", type: "inference", evidence: "" },
+      { text: "Druga spekulacja bez dowodu.", type: "inference", evidence: "" },
+    ];
+
+    const stripped = stripInferencesWithReport(html, inferences);
+    expect(stripped.html).not.toContain("<ul");
+    expect(stripped.html).not.toContain("<li");
+    expect(stripped.prunedStubs).toEqual([]);
+    expect(stripped.html).toContain("<p>Wstęp do listy:</p>");
+
+    const result = await reviewArticle(
+      { ...ARTICLE, content_html: html },
+      "źródło",
+      {
+        runR1: async () => ({ pass: true, issues: [] }),
+        runR2: async () => [
+          { text: "Zakończenie artykułu.", type: "supported", evidence: "cytat" },
+          ...inferences,
+        ],
+      }
+    );
+
+    expect(result.status).toBe("draft");
+    expect(result.stage).toBe("R2");
+    expect(result.needsHumanCheck).toBe(true);
+    expect(result.issues.join(" ")).toContain("dwukropkiem bez następującej listy");
+    expect(result.cleanedHtml).not.toContain("<ul>");
+  });
+
+  it("wykrywa i usuwa <p><strong>Etykieta:</strong></p>, <p><strong></strong></p>, <h2><strong></strong></h2> oraz NBSP", () => {
+    const html = "<p><strong>Etykieta:</strong></p><p><strong></strong></p><h2><strong></strong></h2><p>Fakt.</p>";
+    const issues = findHtmlCompletenessIssues(html);
+    expect(issues.some((i) => i.includes('Niedokończony akapit <p>'))).toBe(true);
+    expect(issues.some((i) => i.includes("Pusty element <p>"))).toBe(true);
+    expect(issues.some((i) => i.includes("Pusty element <h2>"))).toBe(true);
+    expect(issues.some((i) => i.includes("Pusty element <strong>"))).toBe(true);
+
+    const pruned = pruneStripArtifacts(html);
+    expect(pruned.html).toBe("<p>Fakt.</p>");
+    expect(pruned.prunedStubs).toEqual(["Etykieta:"]);
+
+    const nbspIssues = findHtmlCompletenessIssues("<ul><li><strong>Etykieta:</strong>&nbsp;</li></ul>");
+    expect(nbspIssues.some((i) => i.includes("Niedokończony element <li>"))).toBe(true);
+  });
+
+  it("wykrywa osierocony <h2> przed kolejnym <h2> i na końcu artykułu", () => {
+    const issues = findHtmlCompletenessIssues("<h2>Sekcja 1</h2><h2>Sekcja 2</h2><p>Treść.</p><h2>Końcowy bez treści</h2>");
+    expect(issues.some((i) => i.includes('Osierocony nagłówek <h2>') && i.includes("Sekcja 1"))).toBe(true);
+    expect(issues.some((i) => i.includes('Osierocony nagłówek <h2>') && i.includes("Końcowy bez treści"))).toBe(true);
+  });
+
+  it("brak false-positive dla prawidłowego artykułu z listą, dwukropkiem w środku zdania i pytaniem", () => {
+    const validArticle: EditorOut = {
+      ...ARTICLE,
+      content_html: [
+        "<h2>Sekcja</h2>",
+        "<p>Wstęp do listy:</p>",
+        "<ul><li><strong>Punkt:</strong> pełny opis.</li></ul>",
+        "<p>Cytat eksperta: „Technologia działa stabilnie”.</p>",
+        "<p>Czy system zwróci się szybciej?</p>",
+      ].join(""),
+    };
+
+    expect(validateTechnical(validArticle)).toEqual({ pass: true, issues: [] });
+  });
+
+  it("validateTechnical odrzuca kadłubowy <li> → retry R1 (1x) → przy ponownym failu draft (R1)", async () => {
+    const broken: EditorOut = {
+      ...ARTICLE,
+      content_html: "<h2>Sekcja</h2><ul><li><strong>Moc układu:</strong></li></ul>",
+    };
+    expect(validateTechnical(broken).pass).toBe(false);
+
+    const regenerate = vi.fn(async () => broken);
+    const runR2 = vi.fn(async () => [{ text: "x", type: "supported" as const, evidence: "y" }]);
+
+    const result = await reviewArticle(broken, "źródło", {
+      regenerate,
+      runR1: async () => ({ pass: true, issues: [] }),
+      runR2,
+    });
+
+    expect(regenerate).toHaveBeenCalledTimes(1);
+    expect(runR2).not.toHaveBeenCalled();
+    expect(result.status).toBe("draft");
+    expect(result.stage).toBe("R1");
+    expect(result.issues.join(" ")).toContain("Niedokończony element <li>");
   });
 });

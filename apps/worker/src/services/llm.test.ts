@@ -1,10 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CATEGORIES, GatekeeperSchema, buildGatekeeperPrompt } from "../prompts.js";
+
+const { geminiGenerateContentMock } = vi.hoisted(() => ({ geminiGenerateContentMock: vi.fn() }));
+
+vi.mock("@google/genai", () => ({
+  GoogleGenAI: class {
+    models = { generateContent: geminiGenerateContentMock };
+  },
+}));
+
 import {
   DEFAULT_DECISION_MODEL,
   DEFAULT_EDITOR_MODEL,
   DEFAULT_GEMINI_LITE_MODEL,
   GATEKEEPER_RESPONSE_SCHEMA,
+  NonRetryableLlmError,
   classifyArticle,
   createDeepSeekGenerator,
   createDecisionGenerator,
@@ -425,6 +435,19 @@ describe("createGenerator (Gemini) — timeout", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("finishReason=MAX_TOKENS → rzuca NonRetryableLlmError", async () => {
+    geminiGenerateContentMock.mockResolvedValueOnce({
+      text: '{"title":"Obcięty',
+      candidates: [{ finishReason: "MAX_TOKENS" }],
+    });
+    const generate = createGenerator("test-key", { timeoutMs: 5_000 });
+
+    await expect(generate({ model: DEFAULT_EDITOR_MODEL, prompt: "p" })).rejects.toSatisfy(
+      (error: unknown) => error instanceof NonRetryableLlmError && /MAX_TOKENS/.test(error.message)
+    );
+    expect(geminiGenerateContentMock).toHaveBeenCalledTimes(1);
   });
 });
 

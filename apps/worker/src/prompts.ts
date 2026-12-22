@@ -443,7 +443,7 @@ External refs: ${JSON.stringify(article.external_refs)}
 HTML:
 ${article.content_html}
 
-Sprawdź: (1) tylko tagi p, h2, h3, strong, em, ul, ol, li; (2) tytuł <= 60 znaków; (3) tldr 3-5 pozycji; (4) tagi <= 4, małe litery; (5) tech_summary kompletne; (6) struktura ma wstęp, co najmniej dwa nagłówki i zakończenie; (7) brak linku "Źródło:" i URL-i w treści; (8) brak treści sprzedażowej.
+Sprawdź: (1) tylko tagi p, h2, h3, strong, em, ul, ol, li; (2) tytuł <= 60 znaków; (3) tldr 3-5 pozycji; (4) tagi <= 4, małe litery; (5) tech_summary kompletne; (6) struktura ma wstęp, co najmniej dwa nagłówki i zakończenie; (7) brak linku "Źródło:" i URL-i w treści; (8) brak treści sprzedażowej; (9) brak pustych lub urwanych elementów listy <li> (w tym samej pogrubionej etykiety kończącej się na ":"), brak pustych <ul>/<ol> oraz brak osieroconych nagłówków <h2>/<h3> bez treści.
 Zwróć JSON: {"pass": boolean, "issues": string[]}.`;
 }
 
@@ -463,7 +463,7 @@ Dla każdego atomu (tylko twierdzenia faktograficzne i opinie, nie każde zdanie
 - "supported" — fakt wynika wprost z TEKSTU ŹRÓDŁOWEGO albo z USTALONYCH FAKTÓW Z RESEARCHU (evidence: krótki cytat ze źródła lub z faktu z researchu),
 - "external" — **każde** konkretne, weryfikowalne twierdzenie faktograficzne spoza tekstu źródłowego i researchu: liczby, procenty, kwoty, parametry techniczne, daty/lata, nazwy firm/produktów/osób/instytucji, regulacje, certyfikaty, wyniki badań. Zero poluzowania: brak pokrycia w źródle i researchu = atom nie jest supported.
   NIE oznaczaj jako external ogólnych twierdzeń przyczynowych, ocen i przewidywań, które nie wnoszą żadnej nowej liczby, daty, nazwy, parametru ani regulacji.
-- "inference" — wniosek/opinia/przewidywanie autora bez dowodu (evidence puste).
+- "inference" — wniosek/opinia/przewidywanie autora bez dowodu (evidence puste). Jeśli cały punkt listy <li> (np. <strong>Etykieta:</strong> wniosek) opiera się na jednym niepotwierdzonym wniosku "inference", w polu "text" ujmij CAŁĄ treść punktu <li> razem z etykietą, aby usunięcie nie zostawiało pustej etykiety.
 
 KOMENTARZ ANALITYCZNY (nie zgłaszaj jako "inference" ani "external"): ogólna interpretacja znaczenia opisanej technologii dla gospodarstw oraz wyjaśnienie mechanizmu wdrożeniowego wynikające bezpośrednio z podanych faktów — **wyłącznie pod warunkiem**, że zdanie nie wprowadza żadnych nowych liczb, dat, nazw własnych, parametrów ani regulacji i nie przypisuje podmiotom niepotwierdzonych planów ani deklaracji.
 

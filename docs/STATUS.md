@@ -13,7 +13,7 @@
 - **Media AI i R2 (`apps/worker/src/services/media.ts`):** 100% generowane grafiki AI (`gemini-3.1-flash-lite-image` / `fal-ai/flux/schnell` / `off`, zero re-hostingu `og:image`), okładka + 1–2 zdjęcia śródtekstowe wstrzykiwane po R1–R3, `sharp` 1200×675 webp80 → R2 + fallback `defaults/{slug}.webp`.
 - **CLI i obserwowalność (`cli.ts`, `notify.ts`):** `--dry-run`, `--url`, `--limit/--source-id`, `preview-prompt`, `check-env` (maskowane), `scripts/check-sources.sh`, Telegram (`run_summary` z `draft_rate` i `research_failed` + alerty), healthchecks, `deploy/scripts/release-worker.sh`.
 - **Frontend (`apps/web`):** Astro 4 Hybrid SSR + `@astrojs/cloudflare` (`output: "server"`, cache `s-maxage=3600`, 404 = `no-store` + `noindex`), Hero Split/Bento 65/35, paginacja SSR (`/` i `/kategoria/[slug]`), strona artykułu z TL;DR, `TechSummary`, `ExternalRefsBox`, `Czytaj dalej` i RWD 320–2560 px.
-- **Testy i bramka:** 773 testy unit (`vitest`), `tsc --noEmit`, `astro build` + testy integracyjne PG (`scripts/db-test.sh`) spięte przez `scripts/verify.py`.
+- **Testy i bramka:** 781 testów unit (`vitest`), `tsc --noEmit`, `astro build` + testy integracyjne PG (`scripts/db-test.sh`) spięte przez `scripts/verify.py`.
 
 ## Pending manual proof
 - **Directus UX (`Done (auto) / Pending manual proof`):** po uruchomieniu `configure-directus-fields.sh` (bez `--dry-run`), odpalić z desktopa `bash deploy/scripts/configure-directus-ux.sh --dry-run`, potem bez flagi (i powtórny run pod idempotencję); w panelu sprawdzić 4 otwarte sekcje `articles`, brak TinyMCE na `text_content`, pola `readonly`/`conditions`, bookmarki „Szkice do sprawdzenia” i „Tablica (Kanban)” oraz oba Flows (`Kombain: auto published_at`, `Opublikuj zaznaczone`).
@@ -21,6 +21,7 @@
 - **OPS (użytkownik, VPS):** wdrożenie aktualnej wersji F4 na VPS przez `deploy/scripts/release-worker.sh`, wykonanie migracji `deploy/sql/migrate-f4-scaling.sql` oraz nadanie uprawnienia odczytu `articles.external_refs` w Directus `Public API` przed deployem `apps/web` (szczegóły: `docs/plans.md` oraz `DR-6`).
 
 ## Ostatnie zmiany (max 10)
+- 2026-12-22: Naprawa `[CORE]` uciętych `<li><strong>...:</strong></li>` po `stripInferences()` (helpery DOM `findHtmlCompletenessIssues` + `pruneStripArtifacts`, Wariant A `prunedStubs.length > 0`/post-strip fail → `draft` R2, prompty R1/R2, guard `MAX_TOKENS` w `callGemini`); 781 unit + `astro build`.
 - 2026-12-22: Skrypt `deploy/scripts/configure-directus-ux.sh` (4 sekcje `group-detail` w `articles` bez TinyMCE, `readonly`/`conditions`, globalne bookmarki „Szkice do sprawdzenia” i „Tablica (Kanban)”, 2 Flows z wielofazowym upsert operacji i bezpiecznym `GET /fields/articles`) + `deploy/README.md` (`Done (auto) / Pending manual proof`).
 - 2026-12-22: Skrypt `deploy/scripts/configure-directus-fields.sh` (7 kontrolek UI Directusa Priorytet 1 wyłącznie przez `directus_fields.meta`, bez zmian PG, z `--dry-run` i `cache/clear?system=true`) + instrukcja użycia i Directus Flow `published_at` w `deploy/README.md` (`Done (auto) / Pending manual proof`).
 - 2026-12-21: Migracja na uniwersalny harness `_harness` v2.0 (`AGENTS.md`, `docs/project.md`, `.agents/roles/{coder,reviewer,shaper}.md`, `scripts/verify.py`, usunięcie starych pluginów/konfiguracji oraz zamknięcie nieaktualnych `DR-1`/`DR-2`).
@@ -30,8 +31,7 @@
 - 2026-12-20: Hardening bramki weryfikacji (brak maskowania exit code, lint promptów, rozszerzony skan sekretów i SQL).
 - 2026-12-20: Ujednolicenie haseł portalu w `apps/web` (Hero, „O portalu”, stopka, meta tagi).
 - 2026-12-20: Fix mobile RWD w `global.css` (brak wychodzenia `.hero-featured` i `.category-tile` poza ekran na 320–600 px).
-- 2026-12-11: Wieloobrazowe media AI (`ARTICLE_IMAGES_MIN=2`..`MAX=3`, okładka + 1–2 inline, zamknięty `DR-7`); 757 unit.
 
 ## Znane ograniczenia
 - Lokalnie brak demona Docker dla `scripts/db-test.sh` — testy integracyjne PG wymagają środowiska z Dockerem (lub VPS/CI).
-- Aktywne nieblokujące długi i ryzyka: `docs/dlugi-i-ryzyka.md` (`DR-4`, `DR-6`, `DR-8`).
+- Aktywne nieblokujące długi i ryzyka: `docs/dlugi-i-ryzyka.md` (`DR-4`, `DR-6`, `DR-8`, `DR-9`).

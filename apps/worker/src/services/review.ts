@@ -160,16 +160,173 @@ export function validateTechnical(article: EditorOut): { pass: boolean; issues: 
   }
   if (/Źródło:/i.test(html)) issues.push("Link źródła dokleja kod, nie model");
   if (/https?:\/\//i.test(html)) issues.push("URL w treści (ryzyko halucynacji)");
+  issues.push(...findHtmlCompletenessIssues(html));
 
   return { pass: issues.length === 0, issues };
 }
 
-/** Wycina zdania-wnioski bez dowodu. Zdanie przecięte tagiem = `missed` (recenzja → draft). */
-export function stripInferences(
+function normalizeVisibleText(text: string): string {
+  return text.replace(/&nbsp;/gi, " ").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function truncateLabel(text: string, max = 80): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+function textExcludingSublists(node: Node): string {
+  let out = "";
+  for (const child of node.childNodes) {
+    if (child.nodeType === 3) {
+      out += child.textContent ?? "";
+    } else if (child.nodeType === 1) {
+      const tag = (child as Element).tagName.toLowerCase();
+      if (tag === "ul" || tag === "ol") continue;
+      out += textExcludingSublists(child);
+    }
+  }
+  return out;
+}
+
+function hasNonEmptySublist(element: Element): boolean {
+  for (const child of element.children) {
+    const tag = child.tagName.toLowerCase();
+    if ((tag === "ul" || tag === "ol") && normalizeVisibleText(child.textContent ?? "").length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isBoldOnlyColonStub(element: Element): boolean {
+  const text = normalizeVisibleText(element.textContent ?? "");
+  if (!text.endsWith(":")) return false;
+  let hasStrong = false;
+  for (const child of element.childNodes) {
+    if (child.nodeType === 3) {
+      if (normalizeVisibleText(child.textContent ?? "").length > 0) return false;
+    } else if (child.nodeType === 1) {
+      const tag = (child as Element).tagName.toLowerCase();
+      if (tag === "strong") {
+        if (normalizeVisibleText(child.textContent ?? "").length > 0) hasStrong = true;
+      } else {
+        return false;
+      }
+    }
+  }
+  return hasStrong;
+}
+
+/** Deterministyczna kontrola kompletności strukturalnej HTML (puste tagi, kadłuby z dwukropkiem, osierocone nagłówki). */
+export function findHtmlCompletenessIssues(html: string): string[] {
+  const { document } = parseHTML(`<div id="__check">${html}</div>`);
+  const root = document.getElementById("__check");
+  if (!root) return [];
+
+  const issues: string[] = [];
+  for (const element of root.querySelectorAll("strong, em, li, p, h2, h3, ul, ol")) {
+    const tag = element.tagName.toLowerCase();
+    const text = normalizeVisibleText(element.textContent ?? "");
+
+    if (!text) {
+      issues.push(`Pusty element <${tag}>`);
+      continue;
+    }
+
+    if (tag === "li") {
+      const ownText = normalizeVisibleText(textExcludingSublists(element));
+      if (ownText.endsWith(":") && !hasNonEmptySublist(element)) {
+        issues.push(`Niedokończony element <li>: "${truncateLabel(ownText)}"`);
+      }
+      continue;
+    }
+
+    if (tag === "p" && text.endsWith(":")) {
+      const nextTag = element.nextElementSibling?.tagName.toLowerCase();
+      if (nextTag !== "ul" && nextTag !== "ol") {
+        issues.push(`Niedokończony akapit <p> kończący się dwukropkiem bez następującej listy: "${truncateLabel(text)}"`);
+      }
+      continue;
+    }
+
+    if (tag === "h2" || tag === "h3") {
+      const nextTag = element.nextElementSibling?.tagName.toLowerCase();
+      if (nextTag !== "p" && nextTag !== "ul" && nextTag !== "ol") {
+        issues.push(`Osierocony nagłówek <${tag}> bez następującego bloku treści: "${truncateLabel(text)}"`);
+      }
+    }
+  }
+
+  return issues;
+}
+
+/** Iteracyjnie usuwa puste artefakty oraz kadłubowe elementy pozostawione po wycięciu inference. */
+export function pruneStripArtifacts(html: string): { html: string; prunedStubs: string[] } {
+  const { document } = parseHTML(`<div id="__prune">${html}</div>`);
+  const root = document.getElementById("__prune");
+  if (!root) return { html: "", prunedStubs: [] };
+
+  const prunedStubs: string[] = [];
+  for (let pass = 0; pass < 20; pass++) {
+    let changed = false;
+
+    for (const element of [...root.querySelectorAll("strong, em")]) {
+      if (!normalizeVisibleText(element.textContent ?? "")) {
+        element.remove();
+        changed = true;
+      }
+    }
+
+    for (const element of [...root.querySelectorAll("li")]) {
+      const text = normalizeVisibleText(element.textContent ?? "");
+      if (!text) {
+        element.remove();
+        changed = true;
+        continue;
+      }
+      const ownText = normalizeVisibleText(textExcludingSublists(element));
+      if (ownText.endsWith(":") && !hasNonEmptySublist(element)) {
+        prunedStubs.push(truncateLabel(ownText));
+        element.remove();
+        changed = true;
+      }
+    }
+
+    for (const element of [...root.querySelectorAll("ul, ol, h2, h3")]) {
+      if (!normalizeVisibleText(element.textContent ?? "")) {
+        element.remove();
+        changed = true;
+      }
+    }
+
+    for (const element of [...root.querySelectorAll("p")]) {
+      const text = normalizeVisibleText(element.textContent ?? "");
+      if (!text) {
+        element.remove();
+        changed = true;
+        continue;
+      }
+      if (isBoldOnlyColonStub(element)) {
+        const nextTag = element.nextElementSibling?.tagName.toLowerCase();
+        if (nextTag !== "ul" && nextTag !== "ol") {
+          prunedStubs.push(truncateLabel(text));
+          element.remove();
+          changed = true;
+        }
+      }
+    }
+
+    if (!changed) break;
+  }
+
+  return { html: root.innerHTML.trim(), prunedStubs };
+}
+
+/** Wycina zdania-wnioski bez dowodu i zwraca raport o wyciętych kadłubach. */
+export function stripInferencesWithReport(
   html: string,
   inferences: R2Atom[],
   allAtoms: R2Atom[] = []
-): { html: string; removed: string[]; missed: string[] } {
+): { html: string; removed: string[]; missed: string[]; prunedStubs: string[] } {
   const targets = inferences
     .filter((atom) => atom.type === "inference")
     .map((atom) => atom.text.trim())
@@ -210,14 +367,23 @@ export function stripInferences(
     (found ? removed : missed).push(sentence);
   }
 
-  const cleaned = parts
+  const preliminary = parts
     .join("")
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\s+<\//g, "</")
-    .replace(/<h([23])>\s*<\/h\1>/g, "")
-    .replace(/<p>\s*<\/p>/g, "")
     .trim();
+  const pruned = pruneStripArtifacts(preliminary);
 
+  return { html: pruned.html, removed, missed, prunedStubs: pruned.prunedStubs };
+}
+
+/** Wycina zdania-wnioski bez dowodu. Zdanie przecięte tagiem = `missed` (recenzja → draft). */
+export function stripInferences(
+  html: string,
+  inferences: R2Atom[],
+  allAtoms: R2Atom[] = []
+): { html: string; removed: string[]; missed: string[] } {
+  const { html: cleaned, removed, missed } = stripInferencesWithReport(html, inferences, allAtoms);
   return { html: cleaned, removed, missed };
 }
 
@@ -664,7 +830,7 @@ async function reviewOnce(
   );
   let removedInferences: string[] = [];
   if (inferences.length > 0) {
-    const stripped = stripInferences(cleanedHtml, inferences, atoms);
+    const stripped = stripInferencesWithReport(cleanedHtml, inferences, atoms);
     cleanedHtml = stripped.html;
     article = { ...article, content_html: cleanedHtml };
     removedInferences = stripped.removed;
@@ -689,10 +855,34 @@ async function reviewOnce(
         }
       );
     }
+    if (stripped.prunedStubs.length > 0) {
+      const samples = stripped.prunedStubs.slice(0, 5).join(" | ");
+      const suffix = stripped.prunedStubs.length > 5 ? ` … (+${stripped.prunedStubs.length - 5})` : "";
+      return draft(
+        "R2",
+        [`Wycięcie niepotwierdzonych wniosków (R2) pozostawiło niedokończone elementy: ${samples}${suffix}`],
+        article,
+        cleanedHtml,
+        {
+          needsHumanCheck: true,
+          removedInferences,
+        }
+      );
+    }
   }
 
   if (cleanedHtml.replace(/<[^>]+>/g, "").trim().length === 0) {
     return draft("R2", ["Po wycięciu wniosków treść jest pusta"], article, cleanedHtml, { removedInferences });
+  }
+
+  if (inferences.length > 0) {
+    const postStrip = validateTechnical(article);
+    if (!postStrip.pass) {
+      return draft("R2", postStrip.issues, article, cleanedHtml, {
+        needsHumanCheck: true,
+        removedInferences,
+      });
+    }
   }
 
   const externalAtoms = mergeExternalAtoms(atoms, article.external_refs).filter(
