@@ -471,7 +471,11 @@ docker exec n8n-docker-postgres-1 psql -U kombain_user -d kombain -c "SELECT sou
 ```bash
 DIRECTUS_URL=https://cms.kombain.pl
 DIRECTUS_PUBLIC_READ_TOKEN=<token read-only>
+TURNSTILE_SITE_KEY=<site key widgetu Turnstile>
+TURNSTILE_SECRET_KEY=<sekret Turnstile — wyłącznie server-side, jako secret>
 ```
+
+**Turnstile (formularz `/kontakt`):** widget musi być utworzony w dashboardzie Cloudflare → Turnstile w trybie **Invisible** (para sitekey/secret powyżej). Token z formularza jest obowiązkowo weryfikowany server-side przez Siteverify przed zapisem do Directusa (fail closed: brak/błędny token, błąd Siteverify lub brak konfiguracji = brak zapisu). Warunkiem włączenia trybu Invisible przez Cloudflare jest odwołanie do Cloudflare Turnstile Privacy Addendum w polityce prywatności serwisu.
 
 **Cache:** trasy SSR ustawiają `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`; strony 404 mają `no-store`. Po ręcznej edycji artykułu w Directusie uruchom deploy hook / purge (§15).
 

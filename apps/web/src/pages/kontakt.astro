@@ -16,6 +16,9 @@ const config = resolveConfig(
 
 const categories = await fetchCategories(config).catch(() => []);
 applyCacheHeaders(Astro.response.headers);
+
+/** Publiczny site key Turnstile (widget w trybie Invisible z dashboardu Cloudflare); brak klucza = brak widgetu, a serwer i tak fail-closed. */
+const turnstileSiteKey = (runtimeEnv.TURNSTILE_SITE_KEY ?? import.meta.env.TURNSTILE_SITE_KEY ?? "").trim();
 ---
 <MainLayout
   title="Kontakt"
@@ -38,7 +41,7 @@ applyCacheHeaders(Astro.response.headers);
       <h2 id="contact-form-heading" class="contact-card-title">Formularz kontaktowy</h2>
       <form class="contact-form" data-contact-form action="/api/contact" method="post">
         <div class="form-field">
-          <label for="contact-name">Imię lub nazwa</label>
+          <label for="contact-name">Imię lub firma</label>
           <input
             id="contact-name"
             name="name"
@@ -68,24 +71,44 @@ applyCacheHeaders(Astro.response.headers);
             maxlength={CONTACT_MESSAGE_MAX}
             rows="6"></textarea>
         </div>
+        <!-- Honeypot: nieobowiązkowy checkbox poza ekranem (nie display:none — boty omijają tak ukryte pola).
+             Etykieta widoczna w markupie dla botów scrapujących; człowiek pola nie widzi i nie zaznacza. -->
         <div class="form-honeypot" aria-hidden="true">
-          <label for="contact-website">Strona internetowa</label>
+          <label for="contact-website">nie jestem robotem</label>
           <input
             id="contact-website"
             name={HONEYPOT_FIELD}
-            type="text"
+            type="checkbox"
             tabindex="-1"
             autocomplete="off"
           />
         </div>
+        {turnstileSiteKey && <div id="contact-turnstile"></div>}
         <button class="btn-solid-brand contact-submit" type="submit" data-contact-submit>
           Wyślij wiadomość
         </button>
         <p class="form-status" data-contact-status role="status" aria-live="polite"></p>
       </form>
+      {turnstileSiteKey && (
+        <>
+          <script is:inline define:vars={{ turnstileSiteKey }}>
+            window.onContactTurnstileLoad = function () {
+              window.contactTurnstileId = window.turnstile.render("#contact-turnstile", {
+                sitekey: turnstileSiteKey,
+                appearance: "interaction-only",
+              });
+            };
+          </script>
+          <script
+            is:inline
+            src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=onContactTurnstileLoad"
+            defer
+          ></script>
+        </>
+      )}
       <p class="contact-direct">
-        Wolisz własny program pocztowy? Napisz na
-        <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>.
+        Wolisz napisać bezpośrednio? Napisz na
+        <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>
       </p>
       <noscript>
         <p class="muted">
@@ -108,6 +131,17 @@ applyCacheHeaders(Astro.response.headers);
       statusEl.dataset.kind = kind;
     };
 
+    /** Odświeża token Turnstile po każdej próbie wysyłki (tokeny są jednorazowe, ważne 300 s). */
+    const resetTurnstile = () => {
+      try {
+        if (window.contactTurnstileId !== undefined) {
+          window.turnstile?.reset(window.contactTurnstileId);
+        }
+      } catch {
+        // Widget niedostępny — kolejna próba i tak zostanie odrzucona fail-closed po stronie serwera.
+      }
+    };
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       submitBtn.disabled = true;
@@ -128,7 +162,7 @@ applyCacheHeaders(Astro.response.headers);
 
         if (response.ok && result?.ok === true) {
           form.reset();
-          setStatus("Dziękujemy — wiadomość została wysłana.", "success");
+          setStatus("Dziękujemy - wiadomość została wysłana.", "success");
         } else {
           setStatus(
             result?.error ?? "Nie udało się wysłać wiadomości. Spróbuj ponownie później.",
@@ -139,6 +173,7 @@ applyCacheHeaders(Astro.response.headers);
         setStatus("Brak połączenia z serwerem. Sprawdź sieć i spróbuj ponownie.", "error");
       } finally {
         submitBtn.disabled = false;
+        resetTurnstile();
       }
     });
   }

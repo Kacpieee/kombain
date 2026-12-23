@@ -5,6 +5,12 @@
  * serwera: token `DIRECTUS_WRITE_TOKEN` nigdy nie trafia do bundle'u klienta,
  * logów ani odpowiedzi HTTP. Rola zapisu nie ma uprawnienia read, więc każdy
  * status 2xx Directusa jest sukcesem — body odpowiedzi jest ignorowane.
+ *
+ * Antyspam: Cloudflare Turnstile (widget w trybie Invisible) — token z ukrytego
+ * pola `cf-turnstile-response` jest OBOWIĄZKOWO weryfikowany przez Siteverify
+ * przed zapisem. Fail closed: brak tokena, błędny token, błąd/timeout Siteverify
+ * albo brak konfiguracji = odrzucenie bez zapisu rekordu (żadnego bypassu).
+ * Sekret `TURNSTILE_SECRET_KEY` wyłącznie server-side; site key jest publiczny.
  */
 
 /** Limity zgodne ze schematem DB (name 200, email 320) oraz jawny limit wiadomości spójny z UI. */
@@ -12,8 +18,14 @@ export const CONTACT_NAME_MAX = 200;
 export const CONTACT_EMAIL_MAX = 320;
 export const CONTACT_MESSAGE_MAX = 5000;
 
-/** Nazwa pola honeypot — niewidoczne dla ludzi, wypełniane przez boty. */
+/** Nazwa pola honeypot — niewidoczny dla ludzi checkbox, zaznaczany przez boty. */
 export const HONEYPOT_FIELD = "website";
+
+/** Nazwa ukrytego pola z tokenem Turnstile (domyślny `response-field-name` widgetu). */
+export const TURNSTILE_RESPONSE_FIELD = "cf-turnstile-response";
+
+/** Endpoint Siteverify — weryfikacja tokena wyłącznie po stronie serwera. */
+const TURNSTILE_SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -21,6 +33,7 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export interface ContactEnv {
   DIRECTUS_URL?: string;
   DIRECTUS_WRITE_TOKEN?: string;
+  TURNSTILE_SECRET_KEY?: string;
 }
 
 export interface ContactPayload {
@@ -60,9 +73,9 @@ export function validateContactInput(raw: unknown): ContactValidation {
 
   const errors: ContactFieldErrors = {};
   if (!name) {
-    errors.name = "Podaj imię lub nazwę.";
+    errors.name = "Podaj imię lub firmę.";
   } else if (name.length > CONTACT_NAME_MAX) {
-    errors.name = `Imię lub nazwa może mieć najwyżej ${CONTACT_NAME_MAX} znaków.`;
+    errors.name = `Imię lub firma może mieć najwyżej ${CONTACT_NAME_MAX} znaków.`;
   }
   if (!email) {
     errors.email = "Podaj adres e-mail.";
@@ -81,11 +94,38 @@ export function validateContactInput(raw: unknown): ContactValidation {
   return { ok: true, value: { name, email, message } };
 }
 
-/** Honeypot wypełniony → bot; zapis do Directus nigdy nie następuje. */
+/** Honeypot zaznaczony (checkbox „on”/true albo dowolna niepusta wartość) → bot; zapis nigdy nie następuje. */
 function isHoneypotFilled(raw: unknown): boolean {
   const record = (raw ?? {}) as Record<string, unknown>;
   const value = record[HONEYPOT_FIELD];
+  if (value === true) return true;
   return typeof value === "string" && value.trim().length > 0;
+}
+
+export type TurnstileVerification = { ok: true } | { ok: false; reason: "invalid" | "error" };
+
+/**
+ * Weryfikacja tokena Turnstile przez Cloudflare Siteverify (fail closed):
+ * błąd sieci/timeout, non-2xx albo `success != true` → odrzucenie bez zapisu.
+ * Sekret nigdy nie trafia do odpowiedzi HTTP ani logów.
+ */
+export async function verifyTurnstileToken(secret: string, token: string): Promise<TurnstileVerification> {
+  let response: Response;
+  try {
+    response = await fetch(TURNSTILE_SITEVERIFY_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ secret, response: token }).toString(),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    return { ok: false, reason: "error" };
+  }
+  if (!response.ok) {
+    return { ok: false, reason: "error" };
+  }
+  const result = (await response.json().catch(() => null)) as { success?: unknown } | null;
+  return result?.success === true ? { ok: true } : { ok: false, reason: "invalid" };
 }
 
 /**
@@ -104,7 +144,7 @@ export async function handleContactPost(env: ContactEnv, request: Request): Prom
     return jsonResponse(400, { ok: false, error: "Nieprawidłowe żądanie." });
   }
 
-  // Bot dostaje pozorny sukces, ale fetch do Directusa nie jest wykonywany.
+  // Bot dostaje pozorny sukces, ale żaden fetch (Siteverify ani Directus) nie jest wykonywany.
   if (isHoneypotFilled(raw)) {
     return jsonResponse(200, { ok: true });
   }
@@ -120,11 +160,36 @@ export async function handleContactPost(env: ContactEnv, request: Request): Prom
 
   const baseUrl = env.DIRECTUS_URL?.trim().replace(/\/+$/, "") ?? "";
   const token = env.DIRECTUS_WRITE_TOKEN?.trim() ?? "";
-  if (!baseUrl || !token) {
+  const turnstileSecret = env.TURNSTILE_SECRET_KEY?.trim() ?? "";
+  if (!baseUrl || !token || !turnstileSecret) {
     return jsonResponse(500, {
       ok: false,
       error: "Formularz jest chwilowo niedostępny. Spróbuj ponownie później.",
     });
+  }
+
+  // Fail closed: brak tokena Turnstile → odrzucenie bez Siteverify i bez zapisu.
+  const record = (raw ?? {}) as Record<string, unknown>;
+  const rawTurnstileToken = record[TURNSTILE_RESPONSE_FIELD];
+  const turnstileToken = typeof rawTurnstileToken === "string" ? rawTurnstileToken.trim() : "";
+  if (!turnstileToken) {
+    return jsonResponse(400, {
+      ok: false,
+      error: "Brakuje potwierdzenia antyspamowego. Odśwież stronę i spróbuj ponownie.",
+    });
+  }
+
+  const turnstile = await verifyTurnstileToken(turnstileSecret, turnstileToken);
+  if (!turnstile.ok) {
+    return turnstile.reason === "invalid"
+      ? jsonResponse(403, {
+          ok: false,
+          error: "Weryfikacja antyspamowa nie powiodła się. Odśwież stronę i spróbuj ponownie.",
+        })
+      : jsonResponse(502, {
+          ok: false,
+          error: "Nie udało się wysłać wiadomości. Spróbuj ponownie później.",
+        });
   }
 
   try {

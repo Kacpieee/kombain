@@ -14,6 +14,7 @@ function resolveEnv(locals: APIContext["locals"]): ContactEnv {
   return {
     DIRECTUS_URL: runtimeEnv.DIRECTUS_URL ?? import.meta.env.DIRECTUS_URL,
     DIRECTUS_WRITE_TOKEN: runtimeEnv.DIRECTUS_WRITE_TOKEN ?? import.meta.env.DIRECTUS_WRITE_TOKEN,
+    TURNSTILE_SECRET_KEY: runtimeEnv.TURNSTILE_SECRET_KEY ?? import.meta.env.TURNSTILE_SECRET_KEY,
   };
 }
 

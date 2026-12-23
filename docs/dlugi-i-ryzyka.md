@@ -61,9 +61,9 @@
 ### DR-12. Brak rate-limitingu endpointu `/api/contact`
 - **Priorytet:** Niski | **Wykryto:** 2026-12-22 (PROD-2 — Reviewer Runda 1/3)
 - **Lokalizacja:** `apps/web/src/pages/api/contact.ts`
-- **Problem i wpływ:** Honeypot ogranicza proste boty, ale nie zatrzyma zdeterminowanego spamu. Powtarzane żądania mogą tworzyć niechciane rekordy `contact_messages` i zużywać zasoby Cloudflare/Directus.
-- **Kierunek naprawy:** W osobnym tasku po decyzji Architekta rozważyć regułę rate-limit/WAF Cloudflare albo Turnstile, z zachowaniem obecnego kontraktu formularza.
-- **Weryfikacja po naprawie:** Test przekroczenia limitu zwraca `429` bez zapisu do Directus; poprawne żądanie i honeypot nadal działają zgodnie z kontraktem, a `verify.py` kończy się `exit 0`.
+- **Problem i wpływ:** Honeypot i Turnstile ograniczają automatyczny spam, ale nie zastępują rate-limitingu. Powtarzane żądania mogą nadal zużywać zasoby Cloudflare/Directus i przy poprawnych tokenach tworzyć niechciane rekordy `contact_messages`.
+- **Kierunek naprawy:** W osobnym tasku po decyzji Architekta rozważyć regułę rate-limit/WAF Cloudflare, z zachowaniem obecnego kontraktu formularza i weryfikacji Turnstile.
+- **Weryfikacja po naprawie:** Test przekroczenia limitu zwraca `429` bez zapisu do Directus; poprawne żądanie, Turnstile i honeypot nadal działają zgodnie z kontraktem, a `verify.py` kończy się `exit 0`.
 
 ### DR-13. Niepotwierdzony sygnał błędu dev-only w `CookieConsent`
 - **Priorytet:** Niski | **Wykryto:** 2026-12-22 (PROD-4 — Coder i Reviewer Runda 1/3)
@@ -71,3 +71,10 @@
 - **Problem i wpływ:** Coder zgłosił błąd skanera Vite wyłącznie w trybie dev, ale nie zachowano jego treści, stacku ani reprodukcji. Build, pełny `verify.py` oraz live proof GA4 i 404 przechodzą, więc nie potwierdzono problemu produkcyjnego. Gdyby sygnał był prawdziwy, potencjalny wpływ dotyczyłby inicjalizacji banera/Consent Mode i konsoli.
 - **Kierunek naprawy:** W osobnym tasku diagnozy zachować pełny błąd Vite ze stackiem, odtworzyć go na czystym środowisku dev i sprawdzić inicjalizację oraz preferencje cookies na buildzie produkcyjnym. Nie zmieniać kodu bez reprodukcji.
 - **Weryfikacja po naprawie:** Udokumentowana reprodukcja i przyczyna albo potwierdzenie false-positive; testy inicjalizacji i zgód na dev oraz buildzie produkcyjnym, a następnie `verify.py` z `exit 0`.
+
+### DR-14. Warunki aktywacji produkcyjnej Cloudflare Turnstile
+- **Priorytet:** Średni | **Wykryto:** 2026-12-23 (WEB formularz `/kontakt` — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/web/src/pages/kontakt.astro`, `apps/web/src/pages/api/contact.ts`, `deploy/README.md`
+- **Problem i wpływ:** Kod jest fail-closed i nie aktywuje Turnstile bez `TURNSTILE_SECRET_KEY`. Przed ustawieniem zmiennych w Pages trzeba utworzyć widget jako **Invisible**, skonfigurować site key i secret oraz zapewnić odniesienie do Cloudflare Turnstile Privacy Addendum w polityce prywatności. Błędny tryb Managed może pokazać użytkownikowi checkbox, a brak wymaganego odniesienia narusza warunki Cloudflare.
+- **Kierunek naprawy:** Przed aktywacją uzyskać decyzję Architekta o treści prawnej, dodać odniesienie do Turnstile Privacy Addendum, utworzyć widget jako Invisible i ustawić `TURNSTILE_SITE_KEY` oraz sekretny `TURNSTILE_SECRET_KEY` w Cloudflare Pages.
+- **Weryfikacja po naprawie:** Na produkcji widget nie wymaga interakcji, polityka prywatności zawiera wymagane odniesienie, poprawny token tworzy jeden rekord i e-mail, a brak/błędny token lub brak sekretu kończy się odpowiednio 400/403/500 bez zapisu; desktop/mobile 320–1440 px bez overflow i z czystą konsolą.
