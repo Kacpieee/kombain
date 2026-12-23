@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] PUB-1 `[CORE]`: po preflight popraw kontrakt ręcznej publikacji w `configure-directus-ux.sh` — manual create z wymaganym unikalnym `source_url`, `published_at` dla create/update i hurtowa publikacja tylko poprawnych draftów — oraz testy. Drafty pozostają obsługiwane ręcznie.
 - [ ] OPS (użytkownik, VPS): po PUB-1 wykonaj dry-run/apply poprawionej konfiguracji Directusa, domknij potwierdzone braki migracji/uprawnień i opublikuj jeden testowy artykuł przez update. Bez masowej publikacji i bez crona.
 - [ ] VERIFY-PUB (orkiestrator): po teście użytkownika zweryfikuj live detail 200/`external_refs`, listing, kategorię, sitemapę i SEO; wydaj GREEN/NO-GO dla ręcznej publikacji. Ewentualne poprawki jako osobne taski.
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).

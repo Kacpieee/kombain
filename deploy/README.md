@@ -147,9 +147,11 @@ Logowanie działa tak samo jak w `register-collections.sh` (`DIRECTUS_URL`, `DIR
 ### UX panelu Directusa (sekcje formularza, bookmarki i Flows)
 
 Po uruchomieniu `configure-directus-fields.sh` uruchom osobny, idempotentny skrypt `deploy/scripts/configure-directus-ux.sh`, który konfiguruje warstwę UX w Directusie 10.13 w 3 modułach:
-1. **Układ formularza `articles` i pola pomocnicze (`articles` + `sources`):** tworzy 4 aliasy `group-detail` (`grp_publication`, `grp_content`, `grp_ai`, `grp_diagnostics`), porządkuje pola (`group`/`sort`/`width`) oraz ustawia `readonly` i `conditions` (m.in. ukrycie `articles.rejection_reason` dla `status == 'published'` i `sources.link_selector` dla `type != 'scraper'`).
+1. **Układ formularza `articles` i pola pomocnicze (`articles` + `sources`):** tworzy 4 aliasy `group-detail` (`grp_publication`, `grp_content`, `grp_ai`, `grp_diagnostics`), porządkuje pola (`group`/`sort`/`width`), konfiguruje `articles.source_url` pod ręczne tworzenie artykułów (`readonly: false`, `required: true`, `interface: "input"` oraz polską notatkę o wymagalności i unikalności — celowo bez warunkowego `readonly` opartego o `id._nnull`, aby nie ryzykować niespójności w formularzu create Directusa 10.13 i umożliwić poprawę literówki w ręcznym szkicu) oraz ustawia `readonly` i `conditions` na pozostałych polach (m.in. ukrycie `articles.rejection_reason` dla `status == 'published'` i `sources.link_selector` dla `type != 'scraper'`).
 2. **Globalne bookmarki (`/presets`, `user: null`, `role: null`):** „Szkice do sprawdzenia” (`tabular`) oraz „Tablica (Kanban)” (`kanban`, bez nadpisywania domyślnego presetu `bookmark: null`).
-3. **Flows i Operations (`/flows` + `/operations`):** automatyczne uzupełnianie `published_at` („Kombain: auto published_at”) oraz akcję hurtową „Opublikuj zaznaczone” (z filtrem `category_id._nnull` i bez nadpisywania istniejącego `published_at`).
+3. **Flows i Operations (`/flows` + `/operations`):**
+   - **„Kombain: auto published_at”** (Event Hook `Filter (Blocking)` na `items.create` i `items.update` dla `articles`): root `exec` (`prepare_event`) dla `items.create` od razu waliduje niepusty `slug`/`category_id` przy `status == 'published'` oraz uzupełnia brakujące `published_at`, po czym `condition` (`check_is_update`) kieruje `create` gałęzią `reject` do bezskryptowego `transform` (`return_create_payload`, bez `exec` po `condition.reject` — ochrona przed błędem `isolated-vm` w Directus 10.13.4), a `items.update` gałęzią `resolve` do `existing_article` (`id`, `status`, `published_at`, `slug`, `category_id`) → `set_published_at` (walidacja publikacji i wyzerowania `slug`/`category_id` na opublikowanym artykule oraz uzupełnienie `published_at` wyłącznie przy pojedynczej edycji bez nadpisywania istniejącej daty).
+   - **„Opublikuj zaznaczone”** (Manual Flow, `location: "collection"`, z potwierdzeniem): publikuje wyłącznie poprawne szkice (`status == 'draft'`, `needs_human_check == false`, `category_id._nnull`, `slug._nnull` + `slug._nempty`), nie rusza rekordów `rejected`, już opublikowanych ani nie nadpisuje istniejącego `published_at`.
 
 Zasady bezpieczeństwa i rozdziału odpowiedzialności:
 - **Zero zmian w PostgreSQL** — `PATCH` na istniejących kolumnach wysyła wyłącznie `meta` (po weryfikacji `schema != null`), a aliasy grup sprawdzają `schema == null` (ochrona przed kolizją z kolumną PG).
@@ -550,52 +552,46 @@ curl -fsS -X POST "$PAGES_DEPLOY_HOOK_URL" -o /dev/null -w '%{http_code}\n'
 
 `PAGES_DEPLOY_HOOK_URL` trzymaj w Directusie/Cloudflare, nie w repo ani w `.env` workera.
 
-### 15.3a Directus Flow: automatyczne `published_at` przy ręcznej publikacji
+### 15.3a Directus Flow: automatyczne `published_at` i walidacja ręcznej publikacji
 
-> Ten Flow oraz hurtowy przycisk „Opublikuj zaznaczone” tworzy automatycznie skrypt `deploy/scripts/configure-directus-ux.sh` (patrz §6). Poniższy opis pozostaje jako referencja ręczna i audytowa.
+> Ten Flow oraz hurtowy przycisk „Opublikuj zaznaczone” tworzy i idempotentnie migruje skrypt `deploy/scripts/configure-directus-ux.sh` (patrz §6). Poniższy opis pozostaje jako referencja ręczna i audytowa.
 
-Worker przy publikacji wpisuje `published_at = NOW()` bezpośrednio w SQL. Gdy redaktor ręcznie zmieni `articles.status` z `draft` na `published` w panelu Directusa, kolumna `published_at` zostaje `NULL`, przez co artykuł wypada ze standardowego sortowania frontendu (`apps/web` sortuje po `-published_at`).
+Worker przy publikacji wpisuje `published_at = NOW()` bezpośrednio w SQL. Gdy redaktor ręcznie utworzy artykuł jako `published` albo zmieni `articles.status` z `draft` na `published` w panelu Directusa, kolumna `published_at` zostałaby `NULL` (artykuł wypada ze standardowego sortowania frontendu po `-published_at`), a pusty `slug` lub brak `category_id` zepsułyby trasowanie strony.
 
-Aby Directus 10.13 sam uzupełniał `published_at` przy ręcznej publikacji — bez nadpisywania już istniejącej daty przy kolejnych edycjach opublikowanego artykułu — dodaj w **Settings → Flows** flow blokujący:
+Aby Directus 10.13 obsługiwał zarówno `items.create`, jak i `items.update` — bez błędu na brak `$trigger.keys` przy `create`, bez błędu `isolated-vm` (`ExternalCopy`) na obiektach `Joi.ValidationError` po gałęzi `condition.reject`, bez nadpisywania istniejącego `published_at` i z twardą walidacją niepustego `slug` oraz `category_id` — Flow **„Kombain: auto published_at”** ma 5-operacyjną topologię drzewa (wymaganą przez `UNIQUE` na `directus_operations.resolve`/`reject`, bez żadnej operacji `exec` osiągalnej po `condition.reject`):
 
 1. **Trigger — Event Hook:**
    - **Type:** `Filter (Blocking)`
-   - **Scope:** `items.update`
+   - **Scope:** `items.create`, `items.update`
    - **Collections:** `articles`
-   - **Response Body:** `Data of Last Operation` (zwrócony obiekt zastępuje payload przekazywany do zapisu)
-2. **Operacja 1 — Read Data** (klucz: `existing_article`):
-   - **Permissions:** `Full Access` (lub rola z odczytem kolekcji `articles`)
+   - **Response Body:** `Data of Last Operation` (`$last` — zwrócony obiekt zastępuje payload przekazywany do zapisu)
+2. **Operacja 1 (root) — Run Script** (klucz: `prepare_event`, Resolve → `check_is_update`):
+   - Uruchamia się jako pierwsza na czystym `keyedData`.
+   - Dla `items.update` (`$trigger.event` kończące się na `items.update`) zwraca `{ is_update: true }`.
+   - Dla `items.create`: gdy `payload.status === 'published'`, waliduje niepusty `slug` (`trim().length > 0`) i `category_id` (w razie braku rzuca `Error` i przerywa zapis), a gdy brak `payload.published_at`, ustawia `new Date().toISOString()`; zwraca `{ is_update: false, payload }` (dla `draft`/`rejected` z nietkniętym `payload`).
+3. **Operacja 2 — Condition** (klucz: `check_is_update`):
+   - **Filter:** `{"prepare_event": {"is_update": {"_eq": true}}}`
+   - **Resolve (`items.update`):** przechodzi z czystym `keyedData` do `existing_article` → `set_published_at`.
+   - **Reject (`items.create`):** omija `existing_article` (na `create` brak `$trigger.keys`) i przechodzi do operacji `transform` (`return_create_payload`), bez uruchamiania `exec` po `condition.reject`.
+4. **Operacja 3a (gałąź `update`) — Read Data** (klucz: `existing_article`, Resolve po `check_is_update`):
+   - **Permissions:** `Full Access`
    - **Collection:** `articles`
-   - **IDs:** pozostaw **puste** (*ważne:* standardowe pole `IDs` w Directus 10.13 jest interfejsem tagów/CSV — wpisanie tam `{{$trigger.keys}}` bez przełączenia pola na `Edit Raw Value` zawija tablicę w `[["<uuid>"]]` i powoduje błąd PostgreSQL `invalid input syntax for type uuid`, blokując każdy zapis)
-   - **Query:** `{"filter": {"id": {"_in": "{{$trigger.keys}}"}}, "fields": ["id", "published_at"]}`
-   - *Dlaczego `Read Data` jest potrzebne:* w Directus 10 przy `items.update` obiekt `$trigger.payload` zawiera wyłącznie zmienione pola z formularza (często tylko `{"status": "published"}` bez aktualnej wartości `published_at` z bazy). Odczyt rekordu przed zapisem przez filtr `_in` na `{{$trigger.keys}}` chroni przed nadpisaniem istniejącego `published_at`.
-3. **Operacja 2 — Run Script** (klucz: `set_published_at`, podpięta jako Resolve po `existing_article`):
+   - **IDs:** pozostaw **puste** (*ważne:* pole `IDs` w Directus 10.13 potrafi zawinąć tablicę w `[["<uuid>"]]` i wywołać błąd PostgreSQL `invalid input syntax for type uuid`)
+   - **Query:** `{"filter": {"id": {"_in": "{{$trigger.keys}}"}}, "fields": ["id", "status", "published_at", "slug", "category_id"]}`
+   - *Dlaczego `Read Data` jest potrzebne:* w Directus 10 przy `items.update` obiekt `$trigger.payload` zawiera wyłącznie zmienione pola z formularza. Odczyt rekordu pozwala połączyć `existing` + `payload` (np. zwykła edycja tytułu na opublikowanym artykule bez podawania `slug`/`category_id` przechodzi czysto, a istniejące `published_at` nie jest nadpisywane).
+5. **Operacja 4a (gałąź `update`) — Run Script** (klucz: `set_published_at`, Resolve po `existing_article`):
+   - Dla każdego aktualizowanego rekordu oblicza efektywny `status`, `slug` i `category_id` (`existing` + `payload`).
+   - Jeśli `payload.status === 'published'` lub edycja opublikowanego artykułu jawnie modyfikuje `slug`/`category_id`, weryfikuje niepusty `slug` (`trim().length > 0`) oraz niepuste `category_id`; w razie braku rzuca `Error` (blokuje zapis).
+   - Przy pojedynczej edycji (`rows.length === 1`), gdy `payload.status === 'published'`, brak `payload.published_at` i brak `rows[0].published_at`, ustawia `payload.published_at = new Date().toISOString()`.
+   - Przy masowej edycji (`rows.length !== 1`) nie ustawia/nie nadpisuje `published_at`, a zwykłe edycje `draft`/`rejected` zawsze zwracają nietknięty `payload`.
+6. **Operacja 3b (gałąź `create`) — Transform Payload** (klucz: `return_create_payload`, Reject po `check_is_update`):
+   - **Type:** `transform`
+   - **Options:** `{"json": "{{prepare_event.payload}}"}`
+   - `applyOptionsData` + `optionToObject` zwracają bezpośrednio obiekt `prepare_event.payload` jako `$last` ze statusem `resolve` (bez `isolated-vm`), dzięki czemu Directus kończy `items.create` z gotowym payloadem.
 
-```js
-module.exports = async function (data) {
-  const payload = { ...(data.$trigger?.payload || {}) };
+Równoległy Manual Flow **„Opublikuj zaznaczone”** (`location: "collection"`, `requireConfirmation: true`) ma 3 operacje: `build_now` (zwraca `{ now }`) → `publish_without_date` (szkice z istniejącym `published_at`, ustawia wyłącznie `status: "published"`) → `publish_with_date` (szkice bez `published_at`, ustawia `status: "published"` i `published_at: "{{build_now.now}}"`). Obie operacje `item-update` filtrują jawnie przez `_and`: `id._in`, `status._eq: "draft"`, `needs_human_check._eq: false`, `category_id._nnull: true`, `slug._nnull: true`, `slug._nempty: true` (operator `_nempty` zamiast `_neq: ""` wymagany przez Directus 10.13).
 
-  // Nie zmieniaj payloadu, jeśli to nie jest przejście na published albo redaktor podał datę ręcznie
-  if (payload.status !== 'published' || payload.published_at) {
-    return payload;
-  }
-
-  const rows = Array.isArray(data.existing_article)
-    ? data.existing_article
-    : data.existing_article ? [data.existing_article] : [];
-
-  // Uzupełnij published_at tylko dla pojedynczej edycji, gdy rekord w bazie nie ma jeszcze daty publikacji
-  if (rows.length === 1 && !rows[0]?.published_at) {
-    payload.published_at = new Date().toISOString();
-  }
-
-  return payload;
-};
-```
-
-- Liniowy układ `Read Data → Run Script` bez gałęzi `Reject` gwarantuje, że zwykłe edycje (gdy `status !== 'published'`) zawsze zwracają nietknięty `payload` i nigdy nie blokują zapisu.
-- Przy masowej edycji wielu rekordów naraz (`rows.length !== 1`) data `published_at` nie jest uzupełniana automatycznie (i zapis nie rzuca błędu) — w Directusie batch `items.update` współdzieli jeden payload dla wszystkich kluczy, więc unikamy nadpisania dat już opublikowanych artykułów.
-- Tak jak Flow w §15.3, ten Event Hook dotyczy wyłącznie ręcznych edycji w panelu/API Directusa (worker zapisuje bezpośrednio do PostgreSQL).
+- Tak jak Flow w §15.3, te Flows dotyczą wyłącznie ręcznych operacji w panelu/API Directusa (worker zapisuje bezpośrednio do PostgreSQL).
 
 ### 15.4 Cache po publikacji
 

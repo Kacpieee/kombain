@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # configure-directus-ux.sh — konfiguruje UX panelu Directusa 10.13:
 #   1) sekcje formularza articles (4 aliasy group-detail), kolejność/szerokość pól oraz
-#      readonly/conditions na articles i sources (zero DDL, zero nadpisywania 7 pól z fields.sh,
-#      zero input-rich-text-html/TinyMCE na articles.text_content),
+#      readonly/required/interface/conditions na articles i sources (m.in. edytowalne i wymagane
+#      articles.source_url pod ręczne tworzenie artykułu; zero DDL, zero nadpisywania 7 pól
+#      z fields.sh, zero input-rich-text-html/TinyMCE na articles.text_content),
 #   2) globalne bookmarki (/presets, user:null, role:null): „Szkice do sprawdzenia” i „Tablica (Kanban)”,
-#   3) 2 Flows (/flows + /operations): „Kombain: auto published_at” oraz „Opublikuj zaznaczone”.
+#   3) 2 Flows (/flows + /operations): „Kombain: auto published_at” (items.create + items.update
+#      z walidacją slug/category_id) oraz „Opublikuj zaznaczone” (tylko poprawne szkice draft).
 # Idempotentny; hasło i token nie trafiają do argv, historii ani repo.
 set -euo pipefail
 
@@ -152,7 +154,22 @@ COLUMN_FIELD_UPDATES = [
     ("articles", "category_id", {"group": "grp_publication", "sort": 3, "width": "half"}),
     ("articles", "published_at", {"group": "grp_publication", "sort": 4, "width": "half"}),
     ("articles", "source_id", {"group": "grp_publication", "sort": 5, "width": "half"}),
-    ("articles", "source_url", {"group": "grp_publication", "sort": 6, "width": "half", "readonly": True}),
+    (
+        "articles",
+        "source_url",
+        {
+            "group": "grp_publication",
+            "sort": 6,
+            "width": "half",
+            "readonly": False,
+            "required": True,
+            "interface": "input",
+            "note": (
+                "Wymagany i unikalny URL źródłowy (albo unikalny identyfikator dla wpisu "
+                "ręcznego, np. manual://slug). Nie zmieniaj na wpisach workera — służy do deduplikacji."
+            ),
+        },
+    ),
     # grp_content
     ("articles", "title", {"group": "grp_content", "sort": 1, "width": "full"}),
     ("articles", "slug", {"group": "grp_content", "sort": 2, "width": "full"}),
@@ -236,18 +253,107 @@ PRESETS_SPEC = [
     },
 ]
 
-AUTO_PUBLISHED_AT_CODE = """module.exports = async function (data) {
-  const payload = { ...(data.$trigger?.payload || {}) };
-
-  if (payload.status !== 'published' || payload.published_at) {
-    return payload;
+AUTO_PUBLISHED_AT_PREPARE_CODE = """module.exports = async function (data) {
+  const event = String(data.$trigger?.event || '');
+  if (event.endsWith('items.update')) {
+    return { is_update: true };
   }
+
+  const payload = { ...(data.$trigger?.payload || {}) };
+  const hasNonEmptyString = (val) => typeof val === 'string' && val.trim().length > 0;
+  const hasCategory = (val) => {
+    if (val === null || val === undefined) return false;
+    if (typeof val === 'string') return val.trim().length > 0;
+    if (typeof val === 'object') return hasNonEmptyString(val.id);
+    return true;
+  };
+  const hasDate = (val) => {
+    if (val === null || val === undefined) return false;
+    if (typeof val === 'string') return val.trim().length > 0;
+    return true;
+  };
+
+  if (payload.status === 'published') {
+    if (!hasNonEmptyString(payload.slug)) {
+      throw new Error('Publikacja artykułu wymaga niepustego pola slug.');
+    }
+    if (!hasCategory(payload.category_id)) {
+      throw new Error('Publikacja artykułu wymaga wybrania kategorii (category_id).');
+    }
+    if (!hasDate(payload.published_at)) {
+      payload.published_at = new Date().toISOString();
+    }
+  }
+
+  return { is_update: false, payload };
+};"""
+
+AUTO_PUBLISHED_AT_UPDATE_CODE = """module.exports = async function (data) {
+  const payload = { ...(data.$trigger?.payload || {}) };
+  const hasDefined = (obj, key) =>
+    Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined;
+  const hasNonEmptyString = (val) => typeof val === 'string' && val.trim().length > 0;
+  const hasCategory = (val) => {
+    if (val === null || val === undefined) return false;
+    if (typeof val === 'string') return val.trim().length > 0;
+    if (typeof val === 'object') return hasNonEmptyString(val.id);
+    return true;
+  };
+  const hasDate = (val) => {
+    if (val === null || val === undefined) return false;
+    if (typeof val === 'string') return val.trim().length > 0;
+    return true;
+  };
 
   const rows = Array.isArray(data.existing_article)
     ? data.existing_article
-    : data.existing_article ? [data.existing_article] : [];
+    : data.existing_article
+      ? [data.existing_article]
+      : [];
 
-  if (rows.length === 1 && !rows[0]?.published_at) {
+  const isPublishing = payload.status === 'published';
+  const touchesSlugOrCategory = hasDefined(payload, 'slug') || hasDefined(payload, 'category_id');
+
+  if (rows.length === 0) {
+    if (isPublishing) {
+      if (!hasNonEmptyString(payload.slug)) {
+        throw new Error('Publikacja artykułu wymaga niepustego pola slug.');
+      }
+      if (!hasCategory(payload.category_id)) {
+        throw new Error('Publikacja artykułu wymaga wybrania kategorii (category_id).');
+      }
+    }
+    return payload;
+  }
+
+  for (const row of rows) {
+    const effectiveStatus = hasDefined(payload, 'status') ? payload.status : row?.status;
+    if (effectiveStatus !== 'published') {
+      continue;
+    }
+    if (!isPublishing && !touchesSlugOrCategory) {
+      continue;
+    }
+
+    const effectiveSlug = hasDefined(payload, 'slug') ? payload.slug : row?.slug;
+    const effectiveCategory = hasDefined(payload, 'category_id')
+      ? payload.category_id
+      : row?.category_id;
+
+    if (!hasNonEmptyString(effectiveSlug)) {
+      throw new Error('Publikacja artykułu wymaga niepustego pola slug.');
+    }
+    if (!hasCategory(effectiveCategory)) {
+      throw new Error('Publikacja artykułu wymaga wybrania kategorii (category_id).');
+    }
+  }
+
+  if (
+    isPublishing &&
+    rows.length === 1 &&
+    !hasDate(payload.published_at) &&
+    !hasDate(rows[0]?.published_at)
+  ) {
     payload.published_at = new Date().toISOString();
   }
 
@@ -262,17 +368,43 @@ FLOWS_SPEC = [
         "icon": "event_available",
         "options": {
             "type": "filter",
-            "scope": ["items.update"],
+            "scope": ["items.create", "items.update"],
             "collections": ["articles"],
             "return": "$last",
         },
-        "root_key": "existing_article",
+        "root_key": "prepare_event",
         "operations": [
+            {
+                "key": "prepare_event",
+                "name": "Przygotuj zdarzenie (create / update)",
+                "type": "exec",
+                "position_x": 19,
+                "position_y": 1,
+                "options": {"code": AUTO_PUBLISHED_AT_PREPARE_CODE},
+                "resolve_key": "check_is_update",
+                "reject_key": None,
+            },
+            {
+                "key": "check_is_update",
+                "name": "Sprawdź czy to aktualizacja",
+                "type": "condition",
+                "position_x": 37,
+                "position_y": 1,
+                "options": {
+                    "filter": {
+                        "prepare_event": {
+                            "is_update": {"_eq": True},
+                        }
+                    }
+                },
+                "resolve_key": "existing_article",
+                "reject_key": "return_create_payload",
+            },
             {
                 "key": "existing_article",
                 "name": "Odczytaj istniejący artykuł",
                 "type": "item-read",
-                "position_x": 19,
+                "position_x": 55,
                 "position_y": 1,
                 "options": {
                     "collection": "articles",
@@ -281,7 +413,7 @@ FLOWS_SPEC = [
                         "filter": {
                             "id": {"_in": "{{$trigger.keys}}"}
                         },
-                        "fields": ["id", "published_at"],
+                        "fields": ["id", "status", "published_at", "slug", "category_id"],
                     },
                 },
                 "resolve_key": "set_published_at",
@@ -289,11 +421,23 @@ FLOWS_SPEC = [
             },
             {
                 "key": "set_published_at",
-                "name": "Ustaw published_at",
+                "name": "Waliduj i ustaw published_at (update)",
                 "type": "exec",
-                "position_x": 37,
+                "position_x": 73,
                 "position_y": 1,
-                "options": {"code": AUTO_PUBLISHED_AT_CODE},
+                "options": {"code": AUTO_PUBLISHED_AT_UPDATE_CODE},
+                "resolve_key": None,
+                "reject_key": None,
+            },
+            {
+                "key": "return_create_payload",
+                "name": "Zwróć payload dla create",
+                "type": "transform",
+                "position_x": 55,
+                "position_y": 19,
+                "options": {
+                    "json": "{{prepare_event.payload}}",
+                },
                 "resolve_key": None,
                 "reject_key": None,
             },
@@ -306,11 +450,13 @@ FLOWS_SPEC = [
         "icon": "publish",
         "options": {
             "collections": ["articles"],
-            "location": "both",
+            "location": "collection",
             "requireConfirmation": True,
             "confirmationDescription": (
-                "Opublikować zaznaczone artykuły? Wpisy bez kategorii zostaną pominięte, "
-                "a istniejące daty published_at nie zostaną nadpisane."
+                "Opublikować zaznaczone szkice? Opublikowane zostaną wyłącznie wpisy "
+                "ze statusem draft, bez flagi needs_human_check, z ustawioną kategorią "
+                "i niepustym slugiem. Wpisy odrzucone (rejected), już opublikowane oraz "
+                "istniejące daty published_at nie zostaną zmienione."
             ),
         },
         "root_key": "build_now",
@@ -322,14 +468,14 @@ FLOWS_SPEC = [
                 "position_x": 19,
                 "position_y": 1,
                 "options": {
-                    "code": "module.exports = async function() { return { nowIso: new Date().toISOString() }; };"
+                    "code": "module.exports = async function () { return { now: new Date().toISOString() }; };"
                 },
-                "resolve_key": "publish_with_date",
+                "resolve_key": "publish_without_date",
                 "reject_key": None,
             },
             {
-                "key": "publish_with_date",
-                "name": "Opublikuj z istniejącą datą",
+                "key": "publish_without_date",
+                "name": "Opublikuj szkice z istniejącą datą",
                 "type": "item-update",
                 "position_x": 37,
                 "position_y": 1,
@@ -338,21 +484,27 @@ FLOWS_SPEC = [
                     "permissions": "$full",
                     "query": {
                         "filter": {
-                            "id": {"_in": "{{$trigger.body.keys}}"},
-                            "category_id": {"_nnull": True},
-                            "published_at": {"_nnull": True},
+                            "_and": [
+                                {"id": {"_in": "{{$trigger.body.keys}}"}},
+                                {"status": {"_eq": "draft"}},
+                                {"needs_human_check": {"_eq": False}},
+                                {"category_id": {"_nnull": True}},
+                                {"slug": {"_nnull": True}},
+                                {"slug": {"_nempty": True}},
+                                {"published_at": {"_nnull": True}},
+                            ]
                         }
                     },
                     "payload": {
                         "status": "published",
                     },
                 },
-                "resolve_key": "publish_without_date",
+                "resolve_key": "publish_with_date",
                 "reject_key": None,
             },
             {
-                "key": "publish_without_date",
-                "name": "Opublikuj bez daty publikacji",
+                "key": "publish_with_date",
+                "name": "Opublikuj szkice bez daty (ustaw published_at)",
                 "type": "item-update",
                 "position_x": 55,
                 "position_y": 1,
@@ -361,14 +513,20 @@ FLOWS_SPEC = [
                     "permissions": "$full",
                     "query": {
                         "filter": {
-                            "id": {"_in": "{{$trigger.body.keys}}"},
-                            "category_id": {"_nnull": True},
-                            "published_at": {"_null": True},
+                            "_and": [
+                                {"id": {"_in": "{{$trigger.body.keys}}"}},
+                                {"status": {"_eq": "draft"}},
+                                {"needs_human_check": {"_eq": False}},
+                                {"category_id": {"_nnull": True}},
+                                {"slug": {"_nnull": True}},
+                                {"slug": {"_nempty": True}},
+                                {"published_at": {"_null": True}},
+                            ]
                         }
                     },
                     "payload": {
                         "status": "published",
-                        "published_at": "{{build_now.nowIso}}",
+                        "published_at": "{{build_now.now}}",
                     },
                 },
                 "resolve_key": None,
@@ -419,15 +577,61 @@ def validate_specs() -> None:
             fail(f"flow {flow['name']!r}: zduplikowane klucze operacji")
         if flow["root_key"] not in keys:
             fail(f"flow {flow['name']!r}: brak root_key w operacjach")
+        targeted_keys: set[str] = {flow["root_key"]}
+        ops_by_key = {op["key"]: op for op in flow["operations"]}
         for op in flow["operations"]:
             if op["type"] == "item-read" and "ids" in op.get("options", {}):
                 fail(f"flow {flow['name']!r}.{op['key']}: niedozwolony klucz ids w item-read")
             if op["type"] == "item-update" and "keys" in op.get("options", {}):
                 fail(f"flow {flow['name']!r}.{op['key']}: niedozwolony klucz keys w item-update")
-            if op["resolve_key"] is not None and op["resolve_key"] not in keys:
-                fail(f"flow {flow['name']!r}.{op['key']}: nieznany resolve_key")
-            if op["reject_key"] is not None and op["reject_key"] not in keys:
-                fail(f"flow {flow['name']!r}.{op['key']}: nieznany reject_key")
+            for edge_name in ("resolve_key", "reject_key"):
+                target = op[edge_name]
+                if target is None:
+                    continue
+                if target not in ops_by_key:
+                    fail(f"flow {flow['name']!r}.{op['key']}: nieznany {edge_name}")
+                if target in targeted_keys:
+                    fail(
+                        f"flow {flow['name']!r}.{op['key']}: {edge_name}={target!r} narusza topologię drzewa "
+                        "(wspólny węzeł docelowy — konflikt UNIQUE w directus_operations)"
+                    )
+                targeted_keys.add(target)
+        visited: set[str] = set()
+        stack = [flow["root_key"]]
+        while stack:
+            cur_k = stack.pop()
+            if cur_k in visited:
+                fail(f"flow {flow['name']!r}: cykl w grafie operacji przy {cur_k!r}")
+            visited.add(cur_k)
+            cur_op = ops_by_key[cur_k]
+            if cur_op["resolve_key"]:
+                stack.append(cur_op["resolve_key"])
+            if cur_op["reject_key"]:
+                stack.append(cur_op["reject_key"])
+        if visited != set(keys):
+            fail(f"flow {flow['name']!r}: nieosiągalne operacje: {sorted(set(keys) - visited)}")
+        # Strażnik Directus 10.13.4: condition.reject zapisuje w keyedData obiekty Joi.ValidationError,
+        # przez co późniejsza operacja exec (isolated-vm ExternalCopy) rzuca błędem klonowania.
+        for op in flow["operations"]:
+            if op["type"] != "condition" or op["reject_key"] is None:
+                continue
+            reject_stack = [op["reject_key"]]
+            reject_seen: set[str] = set()
+            while reject_stack:
+                rk = reject_stack.pop()
+                if rk in reject_seen:
+                    continue
+                reject_seen.add(rk)
+                rop = ops_by_key[rk]
+                if rop["type"] == "exec":
+                    fail(
+                        f"flow {flow['name']!r}: operacja exec {rk!r} jest osiągalna po gałęzi "
+                        f"reject z condition {op['key']!r} (błąd isolated-vm w Directus 10.13.4)"
+                    )
+                if rop["resolve_key"]:
+                    reject_stack.append(rop["resolve_key"])
+                if rop["reject_key"]:
+                    reject_stack.append(rop["reject_key"])
 
 
 def api(method: str, path: str, payload=None) -> tuple[int, object]:
@@ -792,7 +996,13 @@ def apply_flows() -> None:
                 key_to_id[key] = oid
                 print(f"ok   update op {name!r}.{key} (id={oid})")
 
-        # Faza 2: powiązania resolve/reject
+        # Faza 2: root operation na flow (przed linkowaniem resolve/reject, aby odpiąć stary root)
+        root_id = key_to_id[root_key]
+        f_code, f_body = api("PATCH", f"/flows/{flow_id}", {"operation": root_id})
+        require_ok("PATCH", f"/flows/{flow_id}", f_code, f_body)
+        print(f"ok   root operation for {name!r} -> {root_key} ({root_id})")
+
+        # Faza 3: powiązania resolve/reject
         for op in target_ops:
             key = op["key"]
             oid = key_to_id[key]
@@ -805,12 +1015,6 @@ def apply_flows() -> None:
             )
             require_ok("PATCH", f"/operations/{oid}", o_code, o_body)
         print(f"ok   linked operations for {name!r}")
-
-        # Faza 3: root operation na flow
-        root_id = key_to_id[root_key]
-        f_code, f_body = api("PATCH", f"/flows/{flow_id}", {"operation": root_id})
-        require_ok("PATCH", f"/flows/{flow_id}", f_code, f_body)
-        print(f"ok   root operation for {name!r} -> {root_key} ({root_id})")
 
         # Faza 4: usunięcie osieroconych operacji wewnątrz tego samego flow
         for key, ex in sorted(existing_ops.items()):
@@ -882,6 +1086,8 @@ def verify_all() -> None:
         if len(matches) != 1:
             fail(f"weryfikacja: flow {flow['name']!r} liczba trafień={len(matches)} (oczekiwano 1)")
         f = matches[0]
+        if not subset_matches(f, {"status": flow["status"], "options": flow["options"]}):
+            fail(f"weryfikacja: flow {flow['name']!r} ma niezgodne status/options")
         fid = f.get("id")
         root_id = f.get("operation")
         if not root_id:
@@ -894,9 +1100,14 @@ def verify_all() -> None:
             fail(f"weryfikacja: flow {flow['name']!r} root operation nie wskazuje na {flow['root_key']}")
         for op in flow["operations"]:
             cur = ops_by_key[op["key"]]
+            if cur.get("type") != op["type"] or cur.get("options") != op["options"]:
+                fail(f"weryfikacja: flow {flow['name']!r}.{op['key']} ma niezgodne type/options")
             expected_resolve_id = ops_by_key[op["resolve_key"]]["id"] if op["resolve_key"] else None
+            expected_reject_id = ops_by_key[op["reject_key"]]["id"] if op["reject_key"] else None
             if cur.get("resolve") != expected_resolve_id:
                 fail(f"weryfikacja: flow {flow['name']!r}.{op['key']} ma błędny resolve")
+            if cur.get("reject") != expected_reject_id:
+                fail(f"weryfikacja: flow {flow['name']!r}.{op['key']} ma błędny reject")
             if op["type"] == "item-read" and "ids" in (cur.get("options") or {}):
                 fail(f"weryfikacja: flow {flow['name']!r}.{op['key']} zawiera niedozwolony klucz ids")
             if op["type"] == "item-update" and "keys" in (cur.get("options") or {}):
