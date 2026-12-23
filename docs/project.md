@@ -50,7 +50,7 @@ Deterministyczny pipeline TypeScript (worker AgTech) oraz portal informacyjny `k
    - R3 verify (DeepSeek Search+Fetch + sędzia `deepseek-flash`; rollback `VERIFY_PROVIDER=gemini`): tylko atomy `external` → `{confirmed/refuted/uncertain + evidence URL}`. `refuted` / `uncertain` → max 1× bounded repair Redaktora (`REPAIR_MAX_ATTEMPTS=1` z `EditorFeedback`), potem `draft` (+ `needs_human_check` dla `uncertain`). Po repair pełny `R1 → R2 → R3`; publikacja wyłącznie gdy clean. `search_error`/`max_atoms_cap`/błąd LLM/R1 fail = `draft` bez repair.
 8. **Stany (ochrona przed utratą dobrego tematu):**
    - `rejected` = tylko permanentne (za krótki, `is_relevant=false`, `is_duplicate=true`). Dedup blokuje ponowienie.
-   - `draft`/`needs_human_check` = fail review po nieudanym repair, błąd LLM, `refuted/uncertain`. Dedup NIE blokuje: retry robi `ON CONFLICT(source_url) DO UPDATE`.
+   - `draft`/`needs_human_check` = fail review po nieudanym repair, błąd LLM, `refuted/uncertain`. **Decyzja Architekt (2026-12-23):** drafty są obsługiwane ręcznie w Directusie; automatyczny retry przez dedup/upsert jest wyłączony i istniejący draft nie jest automatycznie ponawiany.
    - `published` = wyłącznie po zielonym R1+R2+R3.
    - Ciche porzucenia (duplikat URL, duplikat semantyczny bramki) = licznik + log JSONL, bez wiersza w DB.
 9. **Persist i SQL:** `category_id NOT NULL`, `slug UNIQUE` (kolizja → 4-znakowy suffix), tagi `ON CONFLICT(slug)`, link `ON CONFLICT DO NOTHING`, całość w transakcji `BEGIN/COMMIT`. Wyłącznie zapytania parametryzowane (zakaz interpolacji `{{ }}`). `source_url` zawsze z wejścia `processArticle(link)`.

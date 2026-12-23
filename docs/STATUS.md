@@ -6,9 +6,10 @@
 - **Projekt:** kombain.pl (`automation` + `web`)
 - **Aktualizacja:** 2026-12-23
 - **Weryfikacja:** `python3 scripts/verify.py` (+ `bash scripts/db-test.sh` przy zmianach DB)
+- **Decyzje Architekt (2026-12-23):** preflight → kod → OPS; drafty obsługiwane ręcznie bez auto-retry; Directus tylko dla zaufanej redakcji, więc sanityzacja ręcznego HTML pozostaje hardeningiem, nie blokerem startu.
 
 ## Działa
-- **DB (`packages/db`):** PostgreSQL 16 DDL + migracja `deploy/sql/migrate-f4-scaling.sql` (6 tabel: `categories`, `sources`, `articles` z `external_refs` JSONB, `tags`, `article_tags`, `candidates`, `article_failures` z retencją >30d), 100% parametryzowany SQL, bezpieczny retry `draft`ów i kolejka `candidates` (6 stanów).
+- **DB (`packages/db`):** PostgreSQL 16 DDL + migracja `deploy/sql/migrate-f4-scaling.sql` (6 tabel: `categories`, `sources`, `articles` z `external_refs` JSONB, `tags`, `article_tags`, `candidates`, `article_failures` z retencją >30d), 100% parametryzowany SQL, `draft` bez auto-retry (ręczna obsługa) i kolejka `candidates` (6 stanów).
 - **Worker — Etap 1 i 2 (`apps/worker`):** 31 źródeł AgTech (30 aktywnych direct-fetch RSS), 2-etapowy `orchestrator.ts` (triage batch + klastrowanie na `deepseek-flash` z rollbackiem `gemini-3.1-flash-lite`, auto-pauza źródeł, capy `MAX_PUBLISHED_PER_RUN=2` / `MAX_PUBLISHED_PER_DAY=3`), synteza wieloźródłowa 1–3 artykułów, research + weryfikacja R3 (DeepSeek Search/Fetch + SERP fallback), Redaktor + R1/R2/bounded repair (`gemini-4-hydrogen`), filtr wariantów językowych w `external_refs`.
 - **Media AI i R2 (`apps/worker/src/services/media.ts`):** 100% generowane grafiki AI (`gemini-3.1-flash-lite-image` / `fal-ai/flux/schnell` / `off`, zero re-hostingu `og:image`), okładka + 1–2 zdjęcia śródtekstowe wstrzykiwane po R1–R3, `sharp` 1200×675 webp80 → R2 + fallback `defaults/{slug}.webp`.
 - **CLI i obserwowalność (`cli.ts`, `notify.ts`):** `--dry-run`, `--url`, `--limit/--source-id`, `preview-prompt`, `check-env` (maskowane), `scripts/check-sources.sh`, Telegram (`run_summary` z `draft_rate` i `research_failed` + alerty), healthchecks, `deploy/scripts/release-worker.sh`.
