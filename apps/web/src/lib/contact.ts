@@ -11,6 +11,9 @@
  * przed zapisem. Fail closed: brak tokena, błędny token, błąd/timeout Siteverify
  * albo brak konfiguracji = odrzucenie bez zapisu rekordu (żadnego bypassu).
  * Sekret `TURNSTILE_SECRET_KEY` wyłącznie server-side; site key jest publiczny.
+ *
+ * Zgoda na Politykę Prywatności: checkbox `consent` jest obowiązkowy w UI i w API
+ * (bramka przed walidacją pól i Turnstile); pole nie trafia do zapisu w Directus.
  */
 
 /** Limity zgodne ze schematem DB (name 200, email 320) oraz jawny limit wiadomości spójny z UI. */
@@ -23,6 +26,12 @@ export const HONEYPOT_FIELD = "website";
 
 /** Nazwa ukrytego pola z tokenem Turnstile (domyślny `response-field-name` widgetu). */
 export const TURNSTILE_RESPONSE_FIELD = "cf-turnstile-response";
+
+/** Nazwa pola checkboxa zgody na Politykę Prywatności (bramka — pole NIE jest zapisywane w Directus). */
+export const CONSENT_FIELD = "consent";
+
+/** Wartość wysyłana przez formularz, gdy checkbox zgody jest zaznaczony. */
+export const CONSENT_VALUE = "yes";
 
 /** Endpoint Siteverify — weryfikacja tokena wyłącznie po stronie serwera. */
 const TURNSTILE_SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
@@ -102,6 +111,18 @@ function isHoneypotFilled(raw: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+/**
+ * Bramka zgody na Politykę Prywatności: przechodzi wyłącznie jawne potwierdzenie
+ * (wartość wysyłana przez formularz albo true w JSON). Brak pola, pusta wartość,
+ * false/„off”/„on” i inne niepotwierdzone wartości → odrzucenie żądania.
+ */
+export function isConsentGiven(raw: unknown): boolean {
+  const record = (raw ?? {}) as Record<string, unknown>;
+  const value = record[CONSENT_FIELD];
+  if (value === true) return true;
+  return typeof value === "string" && value.trim() === CONSENT_VALUE;
+}
+
 export type TurnstileVerification = { ok: true } | { ok: false; reason: "invalid" | "error" };
 
 /**
@@ -142,6 +163,15 @@ export async function handleContactPost(env: ContactEnv, request: Request): Prom
     raw = await request.json();
   } catch {
     return jsonResponse(400, { ok: false, error: "Nieprawidłowe żądanie." });
+  }
+
+  // Bramka zgody: brak jawnego potwierdzenia → 400 zgodnie z konwencją błędów walidacji, zero zapisu.
+  if (!isConsentGiven(raw)) {
+    return jsonResponse(400, {
+      ok: false,
+      error: "Popraw wskazane pola i spróbuj ponownie.",
+      fields: { [CONSENT_FIELD]: "Potwierdź akceptację Polityki Prywatności." },
+    });
   }
 
   // Bot dostaje pozorny sukces, ale żaden fetch (Siteverify ani Directus) nie jest wykonywany.

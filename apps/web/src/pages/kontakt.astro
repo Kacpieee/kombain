@@ -1,6 +1,8 @@
 ---
 import MainLayout from "../layouts/MainLayout.astro";
 import {
+  CONSENT_FIELD,
+  CONSENT_VALUE,
   CONTACT_EMAIL_MAX,
   CONTACT_MESSAGE_MAX,
   CONTACT_NAME_MAX,
@@ -70,6 +72,20 @@ const turnstileSiteKey = (runtimeEnv.TURNSTILE_SITE_KEY ?? import.meta.env.TURNS
             required
             maxlength={CONTACT_MESSAGE_MAX}
             rows="6"></textarea>
+        </div>
+        <!-- Obowiązkowa zgoda na Politykę Prywatności: domyślnie odznaczona, required.
+             Link w etykiecie nie zaznacza checkboxa (interaktywny element w <label>) ani nie wysyła formularza. -->
+        <div class="form-field form-consent">
+          <input
+            id="contact-consent"
+            name={CONSENT_FIELD}
+            type="checkbox"
+            value={CONSENT_VALUE}
+            required
+          />
+          <label for="contact-consent">
+            Akceptuję <a href="/polityka-prywatnosci">Politykę Prywatności</a>
+          </label>
         </div>
         <!-- Honeypot: nieobowiązkowy checkbox poza ekranem (nie display:none — boty omijają tak ukryte pola).
              Etykieta widoczna w markupie dla botów scrapujących; człowiek pola nie widzi i nie zaznacza. -->

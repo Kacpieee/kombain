@@ -58,3 +58,34 @@ describe("zabezpieczenia formularza /kontakt", () => {
     expect(source).toContain('action="/api/contact"');
   });
 });
+
+describe("zgoda na Politykę Prywatności w formularzu /kontakt", () => {
+  const consentInput = source.match(/<input[^>]*name=\{CONSENT_FIELD\}[^>]*>/)?.[0] ?? "";
+
+  it("checkbox zgody jest wymagany (required) i domyślnie odznaczony (brak atrybutu checked)", () => {
+    expect(consentInput).toContain('type="checkbox"');
+    expect(consentInput).toContain("required");
+    expect(consentInput).toContain("value={CONSENT_VALUE}");
+    expect(consentInput).not.toContain("checked");
+  });
+
+  it("etykieta jest powiązana z checkboxem (for/id) — dostępna nazwa pochodzi z labela", () => {
+    expect(consentInput).toContain('id="contact-consent"');
+    expect(source).toContain('<label for="contact-consent">');
+  });
+
+  it("dokładny tekst „Akceptuję Politykę Prywatności” z linkiem do /polityka-prywatnosci (bez literówki)", () => {
+    expect(normalized).toContain(
+      'Akceptuję <a href="/polityka-prywatnosci">Politykę Prywatności</a>'
+    );
+    expect(source).not.toContain("Prywatnośći");
+  });
+
+  it("link polityki to zwykły anchor bez obsługi kliknięcia — nie zaznacza zgody ani nie wysyła formularza", () => {
+    const link = source.match(/<a[^>]*href="\/polityka-prywatnosci"[^>]*>/)?.[0] ?? "";
+    expect(link).toBeTruthy();
+    expect(link).not.toContain("onclick");
+    expect(link).not.toContain("form=");
+    expect(consentInput).not.toContain("form=");
+  });
+});

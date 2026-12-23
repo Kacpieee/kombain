@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CONSENT_FIELD,
+  CONSENT_VALUE,
   CONTACT_EMAIL_MAX,
   CONTACT_MESSAGE_MAX,
   CONTACT_NAME_MAX,
@@ -21,6 +23,7 @@ const VALID = {
   name: "  Jan Kowalski  ",
   email: " jan@example.com ",
   message: "  Dzień dobry, proszę o kontakt.  ",
+  [CONSENT_FIELD]: CONSENT_VALUE,
   [TURNSTILE_RESPONSE_FIELD]: "valid-turnstile-token",
 };
 
@@ -102,7 +105,10 @@ describe("walidacja", () => {
 
   it("puste pola → 400 z błędami pól i bez fetch; komunikat imienia mówi o „firmie”", async () => {
     const fetchMock = mockHappyPath();
-    const response = await handleContactPost(ENV, postRequest({ name: " ", email: "", message: "" }));
+    const response = await handleContactPost(
+      ENV,
+      postRequest({ name: " ", email: "", message: "", [CONSENT_FIELD]: CONSENT_VALUE })
+    );
     expect(response.status).toBe(400);
     const body = (await response.json()) as { ok: boolean; fields: Record<string, string> };
     expect(body.ok).toBe(false);
@@ -118,7 +124,10 @@ describe("walidacja", () => {
     const whitespaceBody = (await whitespace.json()) as { fields: Record<string, string> };
     expect(whitespaceBody.fields.message).toBe("Napisz wiadomość.");
 
-    const missing = await handleContactPost(ENV, postRequest({ name: "Jan", email: "jan@example.com" }));
+    const missing = await handleContactPost(
+      ENV,
+      postRequest({ name: "Jan", email: "jan@example.com", [CONSENT_FIELD]: CONSENT_VALUE })
+    );
     expect(missing.status).toBe(400);
     const missingBody = (await missing.json()) as { fields: Record<string, string> };
     expect(missingBody.fields.message).toBe("Napisz wiadomość.");
@@ -127,7 +136,10 @@ describe("walidacja", () => {
 
   it("brak pola email → 400 bez fetch", async () => {
     const fetchMock = mockHappyPath();
-    const response = await handleContactPost(ENV, postRequest({ name: "Jan", message: "Treść" }));
+    const response = await handleContactPost(
+      ENV,
+      postRequest({ name: "Jan", message: "Treść", [CONSENT_FIELD]: CONSENT_VALUE })
+    );
     expect(response.status).toBe(400);
     const body = (await response.json()) as { fields: Record<string, string> };
     expect(body.fields.email).toBe("Podaj adres e-mail.");
@@ -142,6 +154,7 @@ describe("walidacja", () => {
         name: "x".repeat(CONTACT_NAME_MAX + 1),
         email: `a@${"b".repeat(CONTACT_EMAIL_MAX)}.pl`,
         message: "y".repeat(CONTACT_MESSAGE_MAX + 1),
+        [CONSENT_FIELD]: CONSENT_VALUE,
       })
     );
     expect(tooLong.status).toBe(400);
@@ -165,6 +178,91 @@ describe("walidacja", () => {
       ok: true,
       value: { name: "Jan Kowalski", email: "jan@example.com", message: "Dzień dobry, proszę o kontakt." },
     });
+  });
+});
+
+describe("zgoda na Politykę Prywatności (bramka przed walidacją pól i Turnstile)", () => {
+  it("brak pola consent → 400 z błędem pola i ZERO fetch (bez Siteverify i bez zapisu)", async () => {
+    const fetchMock = mockHappyPath();
+    const noConsent = {
+      name: VALID.name,
+      email: VALID.email,
+      message: VALID.message,
+      [TURNSTILE_RESPONSE_FIELD]: "valid-turnstile-token",
+    };
+    const response = await handleContactPost(ENV, postRequest(noConsent));
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { ok: boolean; fields: Record<string, string> };
+    expect(body.ok).toBe(false);
+    expect(body.fields[CONSENT_FIELD]).toBe("Potwierdź akceptację Polityki Prywatności.");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("brak/niepoprawna zgoda przy wypełnionym honeypocie → 400 i ZERO fetch", async () => {
+    const fetchMock = mockHappyPath();
+    const missingConsent = await handleContactPost(
+      ENV,
+      postRequest({
+        name: VALID.name,
+        email: VALID.email,
+        message: VALID.message,
+        [TURNSTILE_RESPONSE_FIELD]: "valid-turnstile-token",
+        [HONEYPOT_FIELD]: "on",
+      })
+    );
+    const invalidConsent = await handleContactPost(
+      ENV,
+      postRequest({ ...VALID, [CONSENT_FIELD]: "off", [HONEYPOT_FIELD]: "on" })
+    );
+    expect(missingConsent.status).toBe(400);
+    expect(invalidConsent.status).toBe(400);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("false/off/puste/inne niepotwierdzone wartości → 400 bez żadnego fetch", async () => {
+    for (const value of [false, "off", "", "   ", "no", "on", "true", 0, null]) {
+      vi.unstubAllGlobals();
+      const fetchMock = mockHappyPath();
+      const response = await handleContactPost(ENV, postRequest({ ...VALID, [CONSENT_FIELD]: value }));
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { fields: Record<string, string> };
+      expect(body.fields[CONSENT_FIELD]).toBe("Potwierdź akceptację Polityki Prywatności.");
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  });
+
+  it("jawne potwierdzenie (wartość formularza) przechodzi do Turnstile i zapisu; payload Directus BEZ pola consent", async () => {
+    const fetchMock = mockHappyPath(200, '{"data":{"id":"1"}}');
+    const response = await handleContactPost(ENV, postRequest(VALID));
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [, init] = fetchMock.mock.calls[1] as [string, RequestInit];
+    const payload = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(payload).toEqual({
+      name: "Jan Kowalski",
+      email: "jan@example.com",
+      message: "Dzień dobry, proszę o kontakt.",
+    });
+    expect(CONSENT_FIELD in payload).toBe(false);
+  });
+
+  it("true w JSON także jest jawnym potwierdzeniem i przechodzi dalej", async () => {
+    const fetchMock = mockHappyPath();
+    const response = await handleContactPost(ENV, postRequest({ ...VALID, [CONSENT_FIELD]: true }));
+    expect(response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("poprawna zgoda nie zastępuje walidacji pozostałych pól: puste pola → 400 z błędami pól", async () => {
+    const fetchMock = mockHappyPath();
+    const response = await handleContactPost(
+      ENV,
+      postRequest({ name: " ", email: "", message: "", [CONSENT_FIELD]: CONSENT_VALUE })
+    );
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { fields: Record<string, string> };
+    expect(Object.keys(body.fields).sort()).toEqual(["email", "message", "name"]);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
@@ -215,7 +313,12 @@ describe("turnstile (Siteverify, fail closed)", () => {
 
   it("brak tokena → 400 bez żadnego fetch", async () => {
     const fetchMock = mockHappyPath();
-    const noToken = { name: VALID.name, email: VALID.email, message: VALID.message };
+    const noToken = {
+      name: VALID.name,
+      email: VALID.email,
+      message: VALID.message,
+      [CONSENT_FIELD]: CONSENT_VALUE,
+    };
     const response = await handleContactPost(ENV, postRequest(noToken));
     expect(response.status).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();

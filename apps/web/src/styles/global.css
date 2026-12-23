@@ -1319,6 +1319,23 @@ img {
   border-color: var(--color-brand-primary);
 }
 
+/* Checkbox zgody: wiersz input + etykieta (nie pełno-szerokościowe pole tekstowe) */
+.form-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+}
+
+.form-consent input {
+  inline-size: auto;
+  flex: none;
+  margin-block-start: 0.25rem;
+}
+
+.form-consent label {
+  font-weight: 400;
+}
+
 /* Honeypot: poza ekranem (nie display:none — boty omijają tak ukryte pola) */
 .form-honeypot {
   position: absolute;

@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] WEB: formularz `/kontakt` — obowiązkowy checkbox „Akceptuję Politykę Prywatności” z linkiem „Politykę Prywatności” do `/polityka-prywatnosci`; walidacja zgody w UI i API oraz testy regresji — `[FAST]`
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
