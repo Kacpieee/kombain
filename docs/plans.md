@@ -8,8 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] MAIL-1A `[CORE]` OPS (użytkownik, VPS/Directus): najpierw read-only preflight rzeczywistego obrazu Directusa, kontenera, `<COMPOSE_DIR>` i lokalizacji env; dopiero po potwierdzeniu runbooka backup, konfiguracja SMTP OVH `smtp.mail.ovh.net:465` z implicit TLS, restart wyłącznie Directusa i jeden testowy e-mail przez tymczasowy manual Flow. From/To `kontakt@kombain.pl`; Pages bez zmian; sekrety wyłącznie na VPS; bez zewnętrznego HTTP API, nowych DNS i zależności. Manual proof: backup czytelny, `/server/ping` = `pong`, odebrany test z poprawnym From/To, tymczasowy Flow dezaktywowany.
-- [ ] MAIL-1B `[CORE]` OPS (użytkownik, VPS/Directus; po MAIL-1A): jeden docelowy Event Hook **Action (Non-Blocking)** `items.create` na `contact_messages` → wbudowany **Send Email** z Markdown; wariant C zatwierdzony przez Architekta: **bez Reply-To**, adres nadawcy w treści, From/To `kontakt@kombain.pl`; Flow Tracking=None; Directus pozostaje źródłem prawdy, a SMTP jest best-effort bez retry/idempotencji. Błędy SMTP mają być logowane bez błędu zapisu dla użytkownika; test negatywny SMTP pozostaje UNVERIFIED i nie wykonywać go bez osobnej zgody. Live proof: jeden zapis → jeden rekord i jeden e-mail, poprawna treść/From/To, sanitized logi i rollback; Pages, custom worker, zewnętrzne HTTP API i nowe DNS bez zmian.
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
