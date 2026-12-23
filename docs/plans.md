@@ -8,6 +8,7 @@
 
 ## TERAZ (od góry, jeden na raz)
 
+- [ ] WEB: formularz `/kontakt` — Cloudflare Turnstile invisible z obowiązkową weryfikacją server-side; ukryty dla ludzi, nieobowiązkowy checkbox honeypot „nie jestem robotem” (zaznaczenie przez bota = spam); wymagane pola e-mail i wiadomość w UI oraz API; copy „Imię lub firma”, „Wolisz napisać bezpośrednio? …” i „Dziękujemy - wiadomość została wysłana.”; testy regresji i manual proof — `[CORE]`
 - [ ] OPS (użytkownik, VPS): wdrożenie aktualnej wersji na VPS przez `deploy/scripts/release-worker.sh` po zakończeniu lokalnych testów F4 (wcześniej: lokalne A/B na AgFunderze wykonane — 11 ważnych runów: 5 published / 6 draft)
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
