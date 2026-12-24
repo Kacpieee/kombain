@@ -611,6 +611,31 @@ describe("completion webhook i redakcja sekretów", () => {
     expect(out).not.toContain("redact[redacted]");
   });
 
+  it("domyślne redactText() i helpery z configu redagują HEALTHCHECKS_PING_URL", () => {
+    const prev = process.env.HEALTHCHECKS_PING_URL;
+    const hcUrl = "https://hc-ping.test/secret-check-uuid-123/";
+    process.env.HEALTHCHECKS_PING_URL = hcUrl;
+    try {
+      const stderrLine = redactText(
+        `fatal: ping failed for ${hcUrl} and ${hcUrl}fail encoded=${encodeURIComponent(hcUrl)}`
+      );
+      expect(stderrLine).not.toContain("secret-check-uuid-123");
+      expect(stderrLine).not.toContain(encodeURIComponent("secret-check-uuid-123"));
+      expect(stderrLine).toContain("[redacted]");
+    } finally {
+      if (prev === undefined) {
+        delete process.env.HEALTHCHECKS_PING_URL;
+      } else {
+        process.env.HEALTHCHECKS_PING_URL = prev;
+      }
+    }
+
+    const notifyDeps = notifyDepsFromConfig({ HEALTHCHECKS_PING_URL: hcUrl });
+    const webhookCfg = completionWebhookConfigFromConfig({ HEALTHCHECKS_PING_URL: hcUrl });
+    expect(redactText(`err ${hcUrl}fail`, notifyDeps.secrets)).not.toContain("secret-check-uuid-123");
+    expect(redactText(`err ${hcUrl}`, webhookCfg.secrets)).not.toContain("secret-check-uuid-123");
+  });
+
   it("odrzuca CR/LF w X-Idempotency-Key, X-Webhook-Secret i Authorization bez wywołania fetch", async () => {
     const fetchFn = vi.fn(async () => ({ ok: true, status: 200 }) as Response);
 

@@ -343,7 +343,24 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     return 0;
   }
 
-  const config = loadConfig(env);
+  const sendAlert = deps.notify ?? notify;
+  const sendTelegram = deps.sendTelegramMessage ?? sendTelegramMessage;
+  const sendWebhook = deps.sendCompletionWebhook ?? sendCompletionWebhook;
+  const sendHealthcheck = deps.pingHealthcheck ?? pingHealthcheck;
+
+  let config: ReturnType<typeof loadConfig>;
+  try {
+    config = loadConfig(env);
+  } catch (error) {
+    if (!args.dryRun) {
+      try {
+        await sendHealthcheck("fail", { url: env.HEALTHCHECKS_PING_URL ?? "" });
+      } catch {
+        // Nie maskuj błędu konfiguracji.
+      }
+    }
+    throw error;
+  }
   const { config: runConfig, options } = buildRunOptions(args, config);
   if (args.url && !args.dryRun) {
     stdout("UWAGA: --url bez --dry-run wykona normalny zapis (source_id = NULL). Rozważ --dry-run.");
@@ -357,10 +374,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
 
   const notifyDeps = notifyDepsFromConfig(runConfig);
   const webhookConfig = completionWebhookConfigFromConfig(runConfig);
-  const sendAlert = deps.notify ?? notify;
-  const sendTelegram = deps.sendTelegramMessage ?? sendTelegramMessage;
-  const sendWebhook = deps.sendCompletionWebhook ?? sendCompletionWebhook;
-  const sendHealthcheck = deps.pingHealthcheck ?? pingHealthcheck;
+  const healthcheckUrl = runConfig.HEALTHCHECKS_PING_URL ?? "";
 
   const deliverCompletion = async (payload: CompletionWebhookPayload): Promise<void> => {
     const webhookResult = await sendWebhook(webhookConfig, payload);
@@ -394,14 +408,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
             notify: (text: string) => sendAlert(text, notifyDeps),
             ...(usesWebhook ? { skipSummaryNotify: true } : {}),
             healthcheck: (state: "start" | "success" | "fail") =>
-              sendHealthcheck(state, { url: runConfig.HEALTHCHECKS_PING_URL }),
+              sendHealthcheck(state, { url: healthcheckUrl }),
           }),
     });
   } catch (error) {
+    const rawError = error instanceof Error ? error.message || error.name : String(error);
+    const safeError = redactText(rawError, notifyDeps.secrets ?? []);
     if (usesWebhook) {
       const durationSec = Math.max(0, Math.round((Date.now() - startedMs) / 1000));
-      const rawError = error instanceof Error ? error.message || error.name : String(error);
-      const safeError = redactText(rawError, notifyDeps.secrets ?? []);
       const prefix = args.dryRun ? "[DRY-RUN] " : "";
       const summaryText = redactText(
         `${prefix}Worker błąd krytyczny po ${durationSec}s (run_id=${runId}): ${safeError}`,
@@ -431,6 +445,19 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       };
       try {
         await deliverCompletion(errorPayload);
+      } catch {
+        // Nie maskuj błędu głównego runu.
+      }
+    } else if (!args.dryRun) {
+      try {
+        await sendTelegram(`❌ worker_fatal: ${safeError}`, notifyDeps);
+      } catch {
+        // Nie maskuj błędu głównego runu.
+      }
+    }
+    if (!args.dryRun) {
+      try {
+        await sendHealthcheck("fail", { url: healthcheckUrl });
       } catch {
         // Nie maskuj błędu głównego runu.
       }

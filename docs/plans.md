@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] CRON-SCHEDULE `[CORE]`: bezpieczna obsługa opcjonalnego, niesekretnego `deploy/schedule.env` (`SCHEDULE_ENABLED`, `MAX_PUBLISHED_PER_RUN` 1..2, `MAX_PUBLISHED_PER_DAY` 1..3, `NOTIFY_MODE` domyślnie `auto`) w `deploy/scripts/worker-cron.sh` z zachowaniem pingów `healthchecks.io`, wykluczeniem `deploy/schedule.env` w `release-worker.sh` i `.gitignore`, dokumentacją w `deploy/README.md` oraz testami regresji w Vitest (przygotowanie pod wrapper ZeroClaw `ops__kombain_schedule`).
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)

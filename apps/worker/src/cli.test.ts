@@ -5,6 +5,7 @@ import { CliUsageError, buildRunOptions, maskEnv, parseArgs, renderPreview, runC
 import type { RunReport } from "./orchestrator.js";
 import type { runOnce } from "./orchestrator.js";
 import type { createPool } from "@kombain/db";
+import { redactText } from "./services/notify.js";
 import type { CompletionWebhookConfig, CompletionWebhookPayload, CompletionWebhookResult } from "./services/notify.js";
 
 const REPORT: RunReport = {
@@ -429,7 +430,12 @@ describe("runCli", () => {
   it("domyślny telegram + --dry-run: zero webhooka i zero Telegrama", async () => {
     const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => REPORT);
     const makePool = () => ({ end: async () => {} }) as unknown as Pool;
-    const webhook = vi.fn(async () => ({ ok: true as const, status: 200 }));
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: true,
+        status: 200,
+      })
+    );
     const tg = vi.fn(async () => true);
 
     const code = await runCli(["run", "--dry-run"], {
@@ -529,7 +535,12 @@ describe("runCli", () => {
   it("--notify-mode both wysyła webhook i dokładnie 1 Telegram (zero podwójnej wysyłki)", async () => {
     const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => REPORT);
     const makePool = () => ({ end: async () => {} }) as unknown as Pool;
-    const webhook = vi.fn(async () => ({ ok: true as const, status: 200 }));
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: true,
+        status: 200,
+      })
+    );
     const tg = vi.fn(async () => true);
     const alert = vi.fn(async () => true);
 
@@ -559,7 +570,12 @@ describe("runCli", () => {
   it("--notify-mode auto: z URL = webhook, bez URL = telegram", async () => {
     const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => REPORT);
     const makePool = () => ({ end: async () => {} }) as unknown as Pool;
-    const webhook = vi.fn(async () => ({ ok: true as const, status: 200 }));
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: true,
+        status: 200,
+      })
+    );
     const tg = vi.fn(async () => true);
 
     await runCli(["run", "--notify-mode", "auto"], {
@@ -670,5 +686,203 @@ describe("runCli", () => {
     expect(webhook).toHaveBeenCalledTimes(1);
     expect(webhook.mock.calls[0]?.[1]?.status).toBe("ok");
     expect(tg).not.toHaveBeenCalled();
+  });
+
+  it("--trigger cron (bez --dry-run) przekazuje healthcheck do runOnce (start + success bez duplikatu)", async () => {
+    const hc = vi.fn(async () => true);
+    const run = vi.fn(async (...args: Parameters<typeof runOnce>): Promise<RunReport> => {
+      await args[2]?.healthcheck?.("start");
+      await args[2]?.healthcheck?.("success");
+      return REPORT;
+    });
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+
+    const code = await runCli(["run", "--trigger", "cron", "--notify-mode", "auto", "--json"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://x",
+        GEMINI_API_KEY: "k",
+        HEALTHCHECKS_PING_URL: "https://hc-ping.test/uuid-cron",
+      },
+      stdout: () => {},
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+      pingHealthcheck: hc,
+    });
+
+    expect(code).toBe(0);
+    expect(hc).toHaveBeenCalledTimes(2);
+    expect(hc).toHaveBeenNthCalledWith(1, "start", { url: "https://hc-ping.test/uuid-cron" });
+    expect(hc).toHaveBeenNthCalledWith(2, "success", { url: "https://hc-ping.test/uuid-cron" });
+  });
+
+  it("--trigger cron bez webhooka: fatalny błąd run(...) wysyła zredagowany Telegram i healthcheck /fail", async () => {
+    const end = vi.fn(async () => {});
+    const makePool = () => ({ end }) as unknown as Pool;
+    const hc = vi.fn(async () => true);
+    const tg = vi.fn(async (_text: string) => true);
+    const run = vi.fn(async (...args: Parameters<typeof runOnce>): Promise<RunReport> => {
+      await args[2]?.healthcheck?.("start");
+      throw new Error("DB crash with secret-key-123 and https://hc-ping.test/uuid-cron");
+    });
+
+    await expect(
+      runCli(["run", "--trigger", "cron", "--notify-mode", "auto"], {
+        env: {
+          DIRECT_DATABASE_URL: "postgres://x",
+          GEMINI_API_KEY: "secret-key-123",
+          TELEGRAM_BOT_TOKEN: "tg-bot-token",
+          TELEGRAM_CHAT_ID: "chat-1",
+          HEALTHCHECKS_PING_URL: "https://hc-ping.test/uuid-cron",
+        },
+        stdout: () => {},
+        runOnce: run as unknown as typeof runOnce,
+        createPool: makePool as unknown as typeof createPool,
+        sendTelegramMessage: tg,
+        pingHealthcheck: hc,
+      })
+    ).rejects.toThrow("DB crash");
+
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(hc).toHaveBeenCalledTimes(2);
+    expect(hc).toHaveBeenNthCalledWith(1, "start", { url: "https://hc-ping.test/uuid-cron" });
+    expect(hc).toHaveBeenNthCalledWith(2, "fail", { url: "https://hc-ping.test/uuid-cron" });
+    expect(tg).toHaveBeenCalledTimes(1);
+    expect(tg.mock.calls[0]?.[0]).toContain("❌ worker_fatal:");
+    expect(tg.mock.calls[0]?.[0]).not.toContain("secret-key-123");
+    expect(tg.mock.calls[0]?.[0]).not.toContain("https://hc-ping.test/uuid-cron");
+  });
+
+  it("--trigger cron z webhookiem: fatalny błąd run(...) wysyła webhook error + healthcheck /fail (bez duplikatu Telegrama)", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const hc = vi.fn(async () => true);
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: true,
+        status: 200,
+      })
+    );
+    const tg = vi.fn(async (_text: string) => true);
+    const run = vi.fn(async (): Promise<RunReport> => {
+      throw new Error("fatal pipeline error");
+    });
+
+    await expect(
+      runCli(["run", "--trigger", "cron", "--notify-mode", "auto"], {
+        env: {
+          DIRECT_DATABASE_URL: "postgres://x",
+          GEMINI_API_KEY: "k",
+          COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+          HEALTHCHECKS_PING_URL: "https://hc-ping.test/uuid-cron",
+        },
+        stdout: () => {},
+        runOnce: run as unknown as typeof runOnce,
+        createPool: makePool as unknown as typeof createPool,
+        sendCompletionWebhook: webhook,
+        sendTelegramMessage: tg,
+        pingHealthcheck: hc,
+      })
+    ).rejects.toThrow("fatal pipeline error");
+
+    expect(webhook).toHaveBeenCalledTimes(1);
+    expect(webhook.mock.calls[0]?.[1]?.status).toBe("error");
+    expect(tg).not.toHaveBeenCalled();
+    expect(hc).toHaveBeenCalledTimes(1);
+    expect(hc).toHaveBeenCalledWith("fail", { url: "https://hc-ping.test/uuid-cron" });
+  });
+
+  it("--dry-run --trigger cron: zero pingów healthcheck nawet przy wyjątku", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const hc = vi.fn(async () => true);
+    const tg = vi.fn(async (_text: string) => true);
+    const run = vi.fn(async (...args: Parameters<typeof runOnce>): Promise<RunReport> => {
+      expect(args[2]?.healthcheck).toBeUndefined();
+      throw new Error("dry-run crash");
+    });
+
+    await expect(
+      runCli(["run", "--dry-run", "--trigger", "cron", "--notify-mode", "telegram"], {
+        env: {
+          DIRECT_DATABASE_URL: "postgres://x",
+          GEMINI_API_KEY: "k",
+          TELEGRAM_BOT_TOKEN: "tg-bot-token",
+          TELEGRAM_CHAT_ID: "chat-1",
+          HEALTHCHECKS_PING_URL: "https://hc-ping.test/uuid-cron",
+        },
+        stdout: () => {},
+        runOnce: run as unknown as typeof runOnce,
+        createPool: makePool as unknown as typeof createPool,
+        sendTelegramMessage: tg,
+        pingHealthcheck: hc,
+      })
+    ).rejects.toThrow("dry-run crash");
+
+    expect(hc).not.toHaveBeenCalled();
+    expect(tg).not.toHaveBeenCalled();
+  });
+
+  it("błąd loadConfig podczas run bez --dry-run pinguje healthcheck /fail", async () => {
+    const hc = vi.fn(async () => true);
+
+    await expect(
+      runCli(["run", "--trigger", "cron"], {
+        env: { HEALTHCHECKS_PING_URL: "https://hc-ping.test/uuid-cfg" },
+        stdout: () => {},
+        pingHealthcheck: hc,
+      })
+    ).rejects.toThrow();
+
+    expect(hc).toHaveBeenCalledTimes(1);
+    expect(hc).toHaveBeenCalledWith("fail", { url: "https://hc-ping.test/uuid-cfg" });
+  });
+
+  it("błąd krytyczny z HEALTHCHECKS_PING_URL nie wycieka w ścieżce błędu / stderr (domyślne redactText)", async () => {
+    const prevHc = process.env.HEALTHCHECKS_PING_URL;
+    const hcUrl = "https://hc-ping.test/secret-cli-stderr-uuid";
+    process.env.HEALTHCHECKS_PING_URL = hcUrl;
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const hc = vi.fn(async () => true);
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: true,
+        status: 200,
+      })
+    );
+    const run = vi.fn(async (): Promise<RunReport> => {
+      throw new Error(`crash referencing ${hcUrl}/fail`);
+    });
+
+    try {
+      let caught: unknown;
+      try {
+        await runCli(["run", "--trigger", "cron", "--notify-mode", "webhook"], {
+          env: {
+            DIRECT_DATABASE_URL: "postgres://x",
+            GEMINI_API_KEY: "k",
+            COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+            HEALTHCHECKS_PING_URL: hcUrl,
+          },
+          stdout: () => {},
+          runOnce: run as unknown as typeof runOnce,
+          createPool: makePool as unknown as typeof createPool,
+          sendCompletionWebhook: webhook,
+          pingHealthcheck: hc,
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      const stderrLine = redactText(caught instanceof Error ? caught.message : String(caught));
+      expect(stderrLine).not.toContain("secret-cli-stderr-uuid");
+      expect(stderrLine).toContain("[redacted]");
+      expect(webhook.mock.calls[0]?.[1]?.error).not.toContain("secret-cli-stderr-uuid");
+      expect(webhook.mock.calls[0]?.[1]?.summary_text).not.toContain("secret-cli-stderr-uuid");
+    } finally {
+      if (prevHc === undefined) {
+        delete process.env.HEALTHCHECKS_PING_URL;
+      } else {
+        process.env.HEALTHCHECKS_PING_URL = prevHc;
+      }
+    }
   });
 });

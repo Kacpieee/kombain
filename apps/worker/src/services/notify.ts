@@ -33,6 +33,7 @@ export interface NotifyDeps {
 export interface NotifyConfig {
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_CHAT_ID?: string;
+  HEALTHCHECKS_PING_URL?: string;
   GEMINI_API_KEY?: string;
   SCRAPINGANT_API_KEY?: string;
   DEEPSEEK_API_KEY?: string;
@@ -102,12 +103,15 @@ export type CompletionWebhookResult =
   | { ok: false; status?: number; reason: string };
 
 function collectConfigSecrets(config: NotifyConfig): string[] {
+  const hcUrl = config.HEALTHCHECKS_PING_URL;
   return [
     config.GEMINI_API_KEY,
     config.SCRAPINGANT_API_KEY,
     config.DEEPSEEK_API_KEY,
     config.FAL_API_KEY,
     config.TELEGRAM_BOT_TOKEN,
+    hcUrl,
+    hcUrl ? hcUrl.replace(/\/+$/, "") : undefined,
     config.R2_ACCESS_KEY_ID,
     config.R2_SECRET_ACCESS_KEY,
     config.COMPLETION_WEBHOOK_SECRET,
@@ -311,12 +315,15 @@ export async function pingHealthcheck(state: "start" | "success" | "fail", deps:
 }
 
 function envSecrets(): string[] {
+  const hcUrl = process.env.HEALTHCHECKS_PING_URL;
   return [
     process.env.GEMINI_API_KEY,
     process.env.SCRAPINGANT_API_KEY,
     process.env.DEEPSEEK_API_KEY,
     process.env.FAL_API_KEY,
     process.env.TELEGRAM_BOT_TOKEN,
+    hcUrl,
+    hcUrl ? hcUrl.replace(/\/+$/, "") : undefined,
     process.env.R2_ACCESS_KEY_ID,
     process.env.R2_SECRET_ACCESS_KEY,
     process.env.COMPLETION_WEBHOOK_SECRET,

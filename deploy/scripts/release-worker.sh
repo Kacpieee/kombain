@@ -20,6 +20,7 @@ ssh "$VPS_USER@$VPS_HOST" "mkdir -p '$VPS_DIR'"
 echo "== transfer"
 tar czf - \
   --exclude='deploy/worker.env*' \
+  --exclude='deploy/schedule.env*' \
   --exclude='.env' \
   --exclude='.env.*' \
   package.json tsconfig.json .dockerignore packages apps/worker deploy \

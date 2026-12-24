@@ -307,7 +307,7 @@ tar czf - package.json tsconfig.json .dockerignore packages apps/worker deploy |
 
 ### 11.1a Jednokomendowy release (lokalnie)
 
-Skrypt robi transfer (bez `deploy/worker.env`), build obrazu, `check-env` i upload defaultów:
+Skrypt robi transfer (bez `deploy/worker.env` i `deploy/schedule.env`), build obrazu, `check-env` i upload defaultów:
 
 ```bash
 cd <repo>
@@ -380,7 +380,31 @@ crontab -e
 0 */6 * * * flock -n /tmp/kombain-worker.lock /home/ubuntu/kombain/deploy/scripts/worker-cron.sh >> /home/ubuntu/kombain-worker.log 2>&1
 ```
 
-`flock -n` = jeśli poprzedni run trwa, nowy jest pomijany. Wrapper `worker-cron.sh` dokłada `timeout 1800` i przy przekroczeniu wysyła Telegram + ping `/fail` do healthchecks. Podmień `/home/ubuntu` na katalog swojego użytkownika.
+`flock -n` = jeśli poprzedni run trwa, nowy jest pomijany. Wrapper `worker-cron.sh` uruchamia `bun src/cli.ts run --trigger cron --notify-mode <NOTIFY_MODE> --json`, dokłada `timeout 1800`, zachowuje pingi `healthchecks.io` (`/start`, sukces, `/fail`) i przy przekroczeniu 30 min wysyła Telegram + `/fail` (bez przekazywania sekretów w argv). Podmień `/home/ubuntu` na katalog swojego użytkownika.
+
+### 11.4a Opcjonalny harmonogram (`deploy/schedule.env`)
+
+`worker-cron.sh` obsługuje opcjonalny, **niesekretny** plik `deploy/schedule.env` na VPS (można wskazać inną ścieżkę przez `SCHEDULE_ENV_FILE`). Plik jest ignorowany przez `.gitignore` i wykluczony z paczki transferowej w `deploy/scripts/release-worker.sh`, dzięki czemu release nie nadpisuje ustawień na VPS.
+
+To warstwa przygotowana pod przyszły wąski wrapper ZeroClaw (`ops__kombain_schedule`) — całkowicie odseparowana od sekretów w `deploy/worker.env` (nigdy nie umieszczaj w `deploy/schedule.env` kluczy API, tokenów ani haseł).
+
+Format: wyłącznie proste linie `KEY=VALUE` (puste linie i komentarze `#` dozwolone). Parser nie używa `source`/`eval` i działa fail-closed (nieznany klucz, cudzysłowy/znaki powłoki lub wartość spoza zakresu → komunikat błędu na stderr i `exit 1` bez uruchamiania Dockera).
+
+Dozwolone klucze:
+- `SCHEDULE_ENABLED` — `true` | `false` (domyślnie `true`). Dla `false` wrapper wypisuje pojedynczą linię JSONL `{"event":"cron_skipped","reason":"schedule_disabled"}` i kończy `exit 0` bez uruchamiania Dockera i bez alertu błędu / `/fail`.
+- `MAX_PUBLISHED_PER_RUN` — liczba całkowita `1..2` (opcjonalna; brak klucza pozostawia wartość z `deploy/worker.env`).
+- `MAX_PUBLISHED_PER_DAY` — liczba całkowita `1..3` (opcjonalna; brak klucza pozostawia wartość z `deploy/worker.env`).
+- `NOTIFY_MODE` — `auto` | `webhook` | `telegram` | `both` (domyślnie `auto`: webhook ZeroClaw z automatycznym fallbackiem na Telegram, jeśli `COMPLETION_WEBHOOK_URL` jest ustawione w `deploy/worker.env`, a przy braku URL zwykły Telegram).
+
+Przykład na VPS:
+
+```dotenv
+# Opcjonalny harmonogram crona (bez sekretów)
+SCHEDULE_ENABLED=true
+MAX_PUBLISHED_PER_RUN=1
+MAX_PUBLISHED_PER_DAY=3
+NOTIFY_MODE=auto
+```
 
 ### 11.5 Podsumowanie runu
 

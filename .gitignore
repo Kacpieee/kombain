@@ -9,6 +9,7 @@ dist/
 docs/vps-inventory.md
 deploy/.env
 deploy/worker.env
+deploy/schedule.env
 deploy/*.local.yml
 kombain pliki/
 Harness-base/
