@@ -23,13 +23,6 @@
 - **Kierunek naprawy:** Dodać opcjonalny parametr `sourceId?: string` z predykatem SQL (`($N::uuid IS NULL OR c.source_id = $N::uuid)`) w `fetchNewCandidates`, `fetchTopScoredCandidates` i `fetchClusterCandidates` w `packages/db/candidates.ts` oraz przekazywać `deps.sourceId` z `apps/worker/src/orchestrator.ts`.
 - **Weryfikacja po naprawie:** Test PG w `packages/db/schema.pg.test.ts` (2 źródła, `limit=1`, wyższy `score` drugiego źródła + filtr `sourceId` zwraca kandydata pierwszego źródła) oraz test unit w `apps/worker/src/orchestrator.test.ts`.
 
-### DR-6. Zależność wdrożeniowa `fetchArticleBySlug` od uprawnienia `articles.external_refs` w Directus `Public API`
-- **Priorytet:** Średni | **Wykryto:** 2026-12-10 (`F4-T5` — Reviewer Runda 1/3)
-- **Lokalizacja:** `apps/web/src/lib/directus.ts:64`, `deploy/sql/migrate-f4-scaling.sql`
-- **Problem i wpływ:** `fetchArticleBySlug` odpytuje Directusa o pole `external_refs` (`ARTICLE_DETAIL_FIELDS`), podczas gdy listingi `/` i `/kategoria/[slug]` używają `ARTICLE_LIST_FIELDS` bez `external_refs`. Deploy `apps/web` na Cloudflare Pages przed migracją `deploy/sql/migrate-f4-scaling.sql` i nadaniem roli `Public API` uprawnienia odczytu `articles.external_refs` spowoduje `403` na `/artykul/[slug]`.
-- **Kierunek naprawy:** Zachować kolejność wdrożenia OPS: (1) migracja SQL na VPS, (2) uprawnienie `external_refs` dla `Public API` + clear cache Directusa, (3) deploy `apps/web` na Cloudflare Pages; po zakończeniu OPS usunąć ten wpis.
-- **Weryfikacja po naprawie:** `curl -I https://kombain.pl/artykul/<istniejący-slug>` zwraca `200 OK` + `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400`, bez błędów `Directus 403` w logach Cloudflare Functions.
-
 ### DR-8. Regex ekstrakcji liczb w `extractClaimEntities` dzieli liczby z wieloma separatorami tysięcy (`1.000.000`)
 - **Priorytet:** Niski | **Wykryto:** 2026-12-20 (Pakiet higieny VPS `DR-3`/`DR-5` — Reviewer Runda 1/3)
 - **Lokalizacja:** `apps/worker/src/services/search/query.ts:95`
