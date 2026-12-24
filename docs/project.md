@@ -69,3 +69,13 @@ Deterministyczny pipeline TypeScript (worker AgTech) oraz portal informacyjny `k
   - `apps/web`: podgląd desktop + mobile (320–1440 px), brak poziomego overflow, konsola bez błędów.
   - `apps/worker`: `scripts/worker-run.sh check-env` / `run --dry-run` (lub `scripts/check-sources.sh` dla źródeł).
 - **Dodatkowe pliki zakazane w git (`EXTRA_FORBIDDEN_PATTERNS`):** `deploy/worker.env`, `deploy/worker.env.*`, `deploy/*.local.yml`, `docs/vps-inventory.md`.
+
+## 7. Baza wiedzy o infrastrukturze VPS (`/srv/ops`)
+Na serwerze VPS (`ssh vps-ovh`) działa centralne repozytorium Git z dokumentacją i stanem infrastruktury w `/srv/ops` (`AGENTS.md`, `VPS_MAP.md` jako Single Source of Truth, `projects/kombain.md` max 15–20 linii, `scripts/snapshot.sh`, `state/{docker,ports,crons,caddy,systemd}.txt`).
+
+**Obowiązkowe zasady:**
+1. **Przed** zmianą portów, domen, `Caddyfile`, sieci Dockera, baz danych, usług systemd, cronów lub sposobu wdrożenia sprawdź `/srv/ops/VPS_MAP.md`, `/srv/ops/projects/kombain.md` oraz odpowiednie pliki w `/srv/ops/state/`.
+2. **Po** każdej takiej zmianie na VPS: zaktualizuj `/srv/ops/VPS_MAP.md` (przy zmianie mapowania domeny, portu, bazy, sieci, powiązania lub crona) oraz `/srv/ops/projects/kombain.md` (limit max 15–20 linii — tylko specyfika wdrożenia i rzeczy nieoczywiste), uruchom `/srv/ops/scripts/snapshot.sh` (sam zrobi `git add` i commit `auto-snapshot YYYY-MM-DD HH:MM` przy realnych zmianach) i potwierdź czyste `git -C /srv/ops status`.
+3. **Bezwzględny zakaz sekretów:** nigdy nie zapisuj ani nie commituj w `/srv/ops` haseł, tokenów, kluczy API ani zawartości plików `.env*` (podawaj najwyżej same nazwy zmiennych).
+4. **Nie zmieniaj** tożsamości Gita w `/srv/ops` (lokalnie ustawione `user.name` / `user.email`).
+5. **Brak uprawnień zapisu w `/srv/ops` lub do `snapshot.sh`:** zatrzymaj się i wypisz dokładną listę zmian do naniesienia w `/srv/ops/VPS_MAP.md` i `/srv/ops/projects/kombain.md`, zamiast je pomijać.
