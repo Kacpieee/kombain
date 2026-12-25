@@ -119,6 +119,12 @@ MEDIA_WORKFLOW_FIELDS = {
     ("articles", "image_source_url"),
 }
 
+# Kolumny dodawane przez deploy/sql/migrate-media-v2.sql (fail-closed z czytelnym komunikatem).
+MEDIA_V2_FIELDS = {
+    ("articles", "article_no"),
+    ("articles", "inline_media_meta"),
+}
+
 def group_meta(sort: int, label_pl: str) -> dict:
     return {
         "interface": "group-detail",
@@ -177,6 +183,25 @@ COLUMN_FIELD_UPDATES = [
                 "Wymagany i unikalny URL źródłowy (albo unikalny identyfikator dla wpisu "
                 "ręcznego, np. manual://slug). Nie zmieniaj na wpisach workera — służy do deduplikacji."
             ),
+        },
+    ),
+    (
+        "articles",
+        "article_no",
+        {
+            "group": "grp_publication",
+            "sort": 7,
+            "width": "half",
+            "readonly": True,
+            "interface": "input",
+            "note": (
+                "Stały numer artykułu (np. #14) nadawany automatycznie przez bazę danych; "
+                "używany do jednoznacznego wskazywania wpisu w CLI mediów."
+            ),
+            "translations": [
+                {"language": "pl-PL", "translation": "Numer artykułu (#)"},
+                {"language": "en-US", "translation": "Article No (#)"},
+            ],
         },
     ),
     # grp_content
@@ -252,6 +277,26 @@ COLUMN_FIELD_UPDATES = [
         },
     ),
     ("articles", "created_at", {"group": "grp_diagnostics", "sort": 2, "width": "half", "readonly": True}),
+    (
+        "articles",
+        "inline_media_meta",
+        {
+            "group": "grp_diagnostics",
+            "sort": 3,
+            "width": "full",
+            "readonly": True,
+            "interface": "input-code",
+            "options": {"language": "json"},
+            "note": (
+                "Wewnętrzny audit trail zdjęć prasowych śródtekstowych (inline) — "
+                "ukryty przed rolą Public API."
+            ),
+            "translations": [
+                {"language": "pl-PL", "translation": "Metadane zdjęć inline (audit)"},
+                {"language": "en-US", "translation": "Inline media metadata (audit)"},
+            ],
+        },
+    ),
     # sources (bez grup)
     ("sources", "link_selector", {"conditions": CONDITION_HIDE_WHEN_NOT_SCRAPER}),
     ("sources", "last_checked_at", {"readonly": True}),
@@ -889,6 +934,11 @@ def apply_column_fields() -> None:
             fail(
                 f"brak kolumny {col}.{fld} w Directusie (HTTP {code}) — uruchom najpierw "
                 "deploy/sql/migrate-media-workflow.sql i odśwież cache schematu Directusa"
+            )
+        if code in (403, 404) and (col, fld) in MEDIA_V2_FIELDS:
+            fail(
+                f"brak kolumny {col}.{fld} w Directusie (HTTP {code}) — uruchom najpierw "
+                "deploy/sql/migrate-media-v2.sql i odśwież cache schematu Directusa"
             )
         require_ok("GET", f"/fields/{col}/{fld}", code, body)
         data = body.get("data") if isinstance(body, dict) else None

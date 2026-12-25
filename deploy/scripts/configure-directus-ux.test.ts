@@ -155,6 +155,7 @@ function makeColumnField(
 function defaultFields(overrides: Record<string, Record<string, unknown>> = {}): MockField[] {
   const specs: Array<[string, string, string]> = [
     ["articles", "id", "uuid"],
+    ["articles", "article_no", "bigInteger"],
     ["articles", "status", "string"],
     ["articles", "needs_human_check", "boolean"],
     ["articles", "category_id", "uuid"],
@@ -167,6 +168,7 @@ function defaultFields(overrides: Record<string, Record<string, unknown>> = {}):
     ["articles", "media_status", "string"],
     ["articles", "image_attribution", "text"],
     ["articles", "image_source_url", "text"],
+    ["articles", "inline_media_meta", "json"],
     ["articles", "text_content", "text"],
     ["articles", "tldr", "json"],
     ["articles", "tech_summary", "json"],
@@ -1002,6 +1004,27 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
     expect(sourceUrlField?.meta?.width).toBe("half");
     expect(String(sourceUrlField?.meta?.note ?? "")).toContain("unikalny");
 
+    // 2b. MEDIA-4: articles.article_no (readonly w grp_publication) i articles.inline_media_meta (readonly w grp_diagnostics)
+    const articleNoField = activeServer.fields.get("articles.article_no");
+    expect(articleNoField?.meta?.group).toBe("grp_publication");
+    expect(articleNoField?.meta?.sort).toBe(7);
+    expect(articleNoField?.meta?.width).toBe("half");
+    expect(articleNoField?.meta?.readonly).toBe(true);
+    expect(String(articleNoField?.meta?.note ?? "")).toContain("Stały numer artykułu");
+    expect(articleNoField?.meta?.translations).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ language: "pl-PL", translation: "Numer artykułu (#)" }),
+      ])
+    );
+
+    const inlineMediaMetaField = activeServer.fields.get("articles.inline_media_meta");
+    expect(inlineMediaMetaField?.meta?.group).toBe("grp_diagnostics");
+    expect(inlineMediaMetaField?.meta?.sort).toBe(3);
+    expect(inlineMediaMetaField?.meta?.width).toBe("full");
+    expect(inlineMediaMetaField?.meta?.readonly).toBe(true);
+    expect(String(inlineMediaMetaField?.meta?.note ?? "")).toContain("audit trail");
+    expect(String(inlineMediaMetaField?.meta?.note ?? "")).toContain("Public API");
+
     // 3. Pola mediów (MEDIA-1) w grp_content + brak TinyMCE na articles.text_content
     const mediaStatusField = activeServer.fields.get("articles.media_status");
     expect(mediaStatusField?.meta?.group).toBe("grp_content");
@@ -1258,6 +1281,38 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
     expect(res.stderr).toContain("migrate-media-workflow.sql");
     expect(res.stderr).toContain("articles.media_status");
     assertNoSecretLeak(res);
+  });
+
+  it("fail-closed MEDIA-4: brak kolumn z migrate-media-v2.sql lub schema:null przerywa bez PATCH", async () => {
+    const withoutV2 = defaultFields().filter(
+      (f) => !(f.collection === "articles" && ["article_no", "inline_media_meta"].includes(f.field))
+    );
+    activeServer = await startMockDirectus({ initialFields: withoutV2 });
+
+    const missingRes = await runScript(["--dry-run"], { DIRECTUS_URL: activeServer.url });
+    expect(missingRes.code).not.toBe(0);
+    expect(missingRes.stderr).toContain("migrate-media-v2.sql");
+    expect(missingRes.stderr).toContain("articles.article_no");
+    assertNoSecretLeak(missingRes);
+
+    await activeServer.close();
+    activeServer = null;
+
+    // Fantomowe pole (schema: null) na articles.inline_media_meta → twarda blokada przed PATCH
+    const phantomFields = defaultFields().map((f) =>
+      f.collection === "articles" && f.field === "inline_media_meta" ? { ...f, schema: null } : f
+    );
+    activeServer = await startMockDirectus({ initialFields: phantomFields });
+    const phantomRes = await runScript([], { DIRECTUS_URL: activeServer.url });
+    expect(phantomRes.code).not.toBe(0);
+    expect(phantomRes.stderr).toContain("articles.inline_media_meta");
+    expect(phantomRes.stderr).toContain("schema");
+    expect(
+      activeServer.requests.some(
+        (r) => r.method === "PATCH" && r.pathname === "/fields/articles/inline_media_meta"
+      )
+    ).toBe(false);
+    assertNoSecretLeak(phantomRes);
   });
 });
 

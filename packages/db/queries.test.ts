@@ -14,10 +14,14 @@ import {
   insertArticle,
   insertRejected,
   linkArticleTags,
+  listArticlesForMedia,
   markSourceChecked,
   recordSourceError,
+  resolveArticleForMedia,
   syncTags,
   updateArticleMedia,
+  updateArticleMediaContent,
+  type InlineMediaMetaEntry,
   type Queryable,
 } from "./queries.js";
 
@@ -592,6 +596,175 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
         publish: true,
       })
     ).resolves.toBeNull();
+  });
+
+  it("listArticlesForMedia: parametryzuje status/search/limit (1..50), konwertuje article_no z string na number", async () => {
+    const { db, calls } = makeDb([
+      {
+        id: "11111111-1111-1111-1111-111111111111",
+        article_no: "42",
+        slug: "robot-polowy",
+        title: "Robot polowy 100%",
+        status: "published",
+        media_status: "ready",
+        needs_human_check: false,
+        image_url: "https://media.kombain.pl/articles/robot-polowy-abcd1234.webp",
+        image_attribution: "Fot. Producent",
+        text_content: "<p>Treść</p>",
+        category_name: "Inteligentne Maszyny i Drony",
+        category_slug: "inteligentne-maszyny-i-drony",
+        published_at: new Date("2026-12-25T10:00:00Z"),
+        created_at: new Date("2026-12-25T09:00:00Z"),
+      },
+    ]);
+
+    const rows = await listArticlesForMedia(db, {
+      status: "published",
+      limit: 999,
+      search: "100%_test",
+    });
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.article_no).toBe(42);
+    expect(typeof rows[0]?.article_no).toBe("number");
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("a.status IN ('published', 'draft')");
+    expect(sql).toContain("ORDER BY COALESCE(a.published_at, a.created_at) DESC, a.article_no DESC, a.id DESC");
+    expect(sql).toContain("LIMIT $3");
+    expect(calls[0]?.values).toEqual(["published", "%100\\%\\_test%", 50]);
+
+    const defMock = makeDb([]);
+    await listArticlesForMedia(defMock.db);
+    expect(defMock.calls[0]?.values).toEqual(["all", null, 20]);
+
+    const lowMock = makeDb([]);
+    await listArticlesForMedia(lowMock.db, { limit: -5 });
+    expect(lowMock.calls[0]?.values).toEqual(["all", null, 1]);
+  });
+
+  it("resolveArticleForMedia: obsługuje UUID, #article_no, prefiks (jednoznaczny i ambiguous), slug i invalid", async () => {
+    const sampleRow = {
+      id: "a1b2c3d4-1111-2222-3333-444455556666",
+      article_no: "14",
+      slug: "fendt-e107",
+      title: "Fendt e107",
+      source_url: "https://example.com/fendt",
+      status: "draft",
+      media_status: "pending_media",
+      needs_human_check: true,
+      image_url: null,
+      image_attribution: null,
+      image_source_url: null,
+      inline_media_meta: [],
+      text_content: "<p>Opis</p>",
+      tech_summary: null,
+      category_id: "c1",
+      category_name: "Inteligentne Maszyny i Drony",
+      category_slug: "inteligentne-maszyny-i-drony",
+      published_at: null,
+      created_at: new Date("2026-12-25T10:00:00Z"),
+    };
+
+    // 1. Invalid inputs (bez uderzania do DB)
+    for (const bad of ["", "   ", "#0", "#abc", "0", "two words"]) {
+      const m = makeDb([sampleRow]);
+      const res = await resolveArticleForMedia(m.db, bad);
+      expect(res).toEqual({ ok: false, reason: "invalid" });
+      expect(m.calls).toHaveLength(0);
+    }
+
+    // 2. Pełny UUID
+    const byUuid = makeDb([sampleRow]);
+    const resUuid = await resolveArticleForMedia(byUuid.db, "A1B2C3D4-1111-2222-3333-444455556666");
+    expect(resUuid.ok).toBe(true);
+    if (resUuid.ok) expect(resUuid.article.article_no).toBe(14);
+    expect(byUuid.calls[0]?.sql).toContain("WHERE a.id = $1::uuid LIMIT 1");
+
+    // 3. #14
+    const byHashNo = makeDb([sampleRow]);
+    const resHashNo = await resolveArticleForMedia(byHashNo.db, "#14");
+    expect(resHashNo.ok).toBe(true);
+    expect(byHashNo.calls[0]?.sql).toContain("WHERE a.article_no = $1::bigint LIMIT 1");
+    expect(byHashNo.calls[0]?.values).toEqual(["14"]);
+
+    // 4. Prefiks UUID niejednoznaczny (LIMIT 2)
+    const byAmbiguous = makeDb([
+      sampleRow,
+      { ...sampleRow, id: "a1b2c3d4-9999-2222-3333-444455556666", article_no: "15", slug: "fendt-2", title: "Fendt 2" },
+    ]);
+    const resAmb = await resolveArticleForMedia(byAmbiguous.db, "a1b2c3d4");
+    expect(resAmb).toEqual({
+      ok: false,
+      reason: "ambiguous",
+      matches: [
+        { id: sampleRow.id, article_no: 14, slug: "fendt-e107", title: "Fendt e107" },
+        { id: "a1b2c3d4-9999-2222-3333-444455556666", article_no: 15, slug: "fendt-2", title: "Fendt 2" },
+      ],
+    });
+    expect(byAmbiguous.calls[0]?.sql).toContain("WHERE a.id::text LIKE $1");
+    expect(byAmbiguous.calls[0]?.sql).toContain("LIMIT 2");
+
+    // 5. Slug
+    const bySlug = makeDb([sampleRow]);
+    const resSlug = await resolveArticleForMedia(bySlug.db, "fendt-e107");
+    expect(resSlug.ok).toBe(true);
+    expect(bySlug.calls[0]?.sql).toContain("WHERE a.slug = $1 LIMIT 1");
+  });
+
+  it("updateArticleMediaContent: niezależne flagi aktualizacji, status <> 'rejected' i COALESCE published_at", async () => {
+    const meta: InlineMediaMetaEntry[] = [
+      {
+        r2_key: "articles/x-inline-1-abcd1234.webp",
+        url: "https://media.kombain.pl/articles/x-inline-1-abcd1234.webp",
+        attribution: "Fot. Producent",
+        source_page_url: "https://press.example/x",
+        attached_at: "2026-12-25T10:00:00.000Z",
+      },
+    ];
+    const { db, calls } = makeDb([
+      {
+        id: "a1",
+        article_no: "7",
+        slug: "x",
+        status: "draft",
+        image_url: "https://media.kombain.pl/articles/x.webp",
+        image_attribution: null,
+        image_source_url: null,
+        media_status: "ai",
+        inline_media_meta: meta,
+        text_content: "<p>Nowy</p>",
+        needs_human_check: true,
+        published_at: null,
+      },
+    ]);
+
+    const res = await updateArticleMediaContent(db, {
+      articleId: "a1",
+      textContent: "<p>Nowy</p>",
+      inlineMediaMeta: meta,
+    });
+
+    expect(res?.article_no).toBe(7);
+    expect(res?.inline_media_meta).toEqual(meta);
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("WHERE id = $1 AND status <> 'rejected'");
+    expect(sql).toContain("COALESCE(published_at, NOW())");
+    expect(calls[0]?.values).toEqual([
+      "a1",
+      false,
+      null,
+      false,
+      null,
+      false,
+      null,
+      false,
+      null,
+      true,
+      "<p>Nowy</p>",
+      true,
+      JSON.stringify(meta),
+      false,
+    ]);
   });
 
   it("źródło queries.ts nie zawiera interpolacji SQL", () => {

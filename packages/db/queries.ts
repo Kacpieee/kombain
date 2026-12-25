@@ -100,6 +100,100 @@ export interface UpdatedArticleMediaRow {
   published_at: Date | null;
 }
 
+export interface InlineMediaMetaEntry {
+  r2_key: string;
+  url: string;
+  attribution: string;
+  source_page_url: string;
+  attached_at: string;
+}
+
+export interface ListArticlesForMediaOptions {
+  status?: "all" | "published" | "draft";
+  limit?: number;
+  search?: string;
+}
+
+export interface ArticleMediaListRow {
+  id: string;
+  article_no: number;
+  slug: string | null;
+  title: string;
+  status: Exclude<ArticleStatus, "rejected">;
+  media_status: MediaStatus | null;
+  needs_human_check: boolean;
+  image_url: string | null;
+  image_attribution: string | null;
+  text_content: string | null;
+  category_name: string | null;
+  category_slug: string | null;
+  published_at: Date | null;
+  created_at: Date;
+}
+
+export interface ArticleForMediaRow {
+  id: string;
+  article_no: number;
+  slug: string | null;
+  title: string;
+  source_url: string;
+  status: ArticleStatus;
+  media_status: MediaStatus | null;
+  needs_human_check: boolean;
+  image_url: string | null;
+  image_attribution: string | null;
+  image_source_url: string | null;
+  inline_media_meta: InlineMediaMetaEntry[];
+  text_content: string | null;
+  tech_summary: unknown;
+  category_id: string | null;
+  category_name: string | null;
+  category_slug: string | null;
+  published_at: Date | null;
+  created_at: Date;
+}
+
+export interface ArticleMediaMatchSummary {
+  id: string;
+  article_no: number;
+  slug: string | null;
+  title: string;
+}
+
+export type ResolveArticleForMediaResult =
+  | { ok: true; article: ArticleForMediaRow }
+  | {
+      ok: false;
+      reason: "invalid" | "not_found" | "ambiguous";
+      matches?: ArticleMediaMatchSummary[];
+    };
+
+export interface UpdateArticleMediaContentInput {
+  articleId: string;
+  imageUrl?: string | null;
+  imageAttribution?: string | null;
+  imageSourceUrl?: string | null;
+  mediaStatus?: MediaStatus | null;
+  textContent?: string | null;
+  inlineMediaMeta?: InlineMediaMetaEntry[];
+  publish?: boolean;
+}
+
+export interface UpdatedArticleMediaContentRow {
+  id: string;
+  article_no: number;
+  slug: string | null;
+  status: ArticleStatus;
+  image_url: string | null;
+  image_attribution: string | null;
+  image_source_url: string | null;
+  media_status: MediaStatus | null;
+  inline_media_meta: InlineMediaMetaEntry[];
+  text_content: string | null;
+  needs_human_check: boolean;
+  published_at: Date | null;
+}
+
 const json = (value: unknown): string | null => (value === undefined || value === null ? null : JSON.stringify(value));
 
 // 1. Aktywne źródła (ingestion.ts) — najdawniej sprawdzone najpierw, potem wg priorytetu.
@@ -422,6 +516,292 @@ export async function updateArticleMedia(
     input.mediaStatus,
   ]);
   return rows[0] ?? null;
+}
+
+function toArticleNo(raw: string | number): number {
+  const num = typeof raw === "number" ? raw : Number(raw);
+  return Number.isSafeInteger(num) ? num : 0;
+}
+
+function normalizeInlineMediaMeta(raw: unknown): InlineMediaMetaEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: InlineMediaMetaEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.r2_key === "string" &&
+      typeof rec.url === "string" &&
+      typeof rec.attribution === "string" &&
+      typeof rec.source_page_url === "string" &&
+      typeof rec.attached_at === "string"
+    ) {
+      entries.push({
+        r2_key: rec.r2_key,
+        url: rec.url,
+        attribution: rec.attribution,
+        source_page_url: rec.source_page_url,
+        attached_at: rec.attached_at,
+      });
+    }
+  }
+  return entries;
+}
+
+function escapeLikePattern(term: string): string {
+  return term.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+interface RawArticleMediaListRow extends Omit<ArticleMediaListRow, "article_no"> {
+  article_no: string | number;
+}
+
+interface RawArticleForMediaRow extends Omit<ArticleForMediaRow, "article_no" | "inline_media_meta"> {
+  article_no: string | number;
+  inline_media_meta: unknown;
+}
+
+interface RawUpdatedArticleMediaContentRow
+  extends Omit<UpdatedArticleMediaContentRow, "article_no" | "inline_media_meta"> {
+  article_no: string | number;
+  inline_media_meta: unknown;
+}
+
+function mapArticleForMediaRow(row: RawArticleForMediaRow): ArticleForMediaRow {
+  return {
+    ...row,
+    article_no: toArticleNo(row.article_no),
+    inline_media_meta: normalizeInlineMediaMeta(row.inline_media_meta),
+  };
+}
+
+/**
+ * Lista artykułów (published/draft, nigdy rejected) pod zarządzanie mediami CLI (MEDIA-4).
+ * Limit klamrowany do 1..50 (domyślnie 20), opcjonalne wyszukiwanie ILIKE po title lub slug.
+ */
+export async function listArticlesForMedia(
+  db: Queryable,
+  opts?: ListArticlesForMediaOptions
+): Promise<ArticleMediaListRow[]> {
+  const rawLimit = opts?.limit;
+  const safeLimit =
+    typeof rawLimit === "number" && Number.isFinite(rawLimit)
+      ? Math.min(MAX_PENDING_MEDIA_LIMIT, Math.max(1, Math.trunc(rawLimit)))
+      : DEFAULT_PENDING_MEDIA_LIMIT;
+
+  const statusFilter =
+    opts?.status === "published" || opts?.status === "draft" ? opts.status : "all";
+  const rawSearch = typeof opts?.search === "string" ? opts.search.trim() : "";
+  const searchPattern = rawSearch.length > 0 ? "%" + escapeLikePattern(rawSearch) + "%" : null;
+
+  const { rows } = await db.query<RawArticleMediaListRow>(
+    `SELECT a.id, a.article_no, a.slug, a.title, a.status, a.media_status,
+            a.needs_human_check, a.image_url, a.image_attribution, a.text_content,
+            c.name AS category_name, c.slug AS category_slug,
+            a.published_at, a.created_at
+     FROM articles a
+     LEFT JOIN categories c ON c.id = a.category_id
+     WHERE (
+       ($1::varchar = 'all' AND a.status IN ('published', 'draft'))
+       OR ($1::varchar IN ('published', 'draft') AND a.status = $1::varchar)
+     )
+       AND (
+         $2::text IS NULL
+         OR a.title ILIKE $2 ESCAPE '\\'
+         OR COALESCE(a.slug, '') ILIKE $2 ESCAPE '\\'
+       )
+     ORDER BY COALESCE(a.published_at, a.created_at) DESC, a.article_no DESC, a.id DESC
+     LIMIT $3`,
+    [statusFilter, searchPattern, safeLimit]
+  );
+
+  return rows.map((row) => ({
+    ...row,
+    article_no: toArticleNo(row.article_no),
+  }));
+}
+
+const FULL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HASH_ARTICLE_NO_RE = /^#([1-9][0-9]*)$/;
+const PLAIN_ARTICLE_NO_RE = /^([1-9][0-9]*)$/;
+const DASHED_UUID_PREFIX_RE =
+  /^[0-9a-f]{8}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,4}(?:-[0-9a-f]{0,12})?)?)?)?$/i;
+const COMPACT_HEX_PREFIX_RE = /^[0-9a-f]{8,31}$/i;
+
+function extractUuidPrefix(raw: string): string | null {
+  const lower = raw.toLowerCase();
+  if (lower.includes("-")) {
+    if (!DASHED_UUID_PREFIX_RE.test(lower)) return null;
+    const hexCount = lower.replace(/-/g, "").length;
+    if (hexCount < 8 || hexCount >= 32) return null;
+    return lower;
+  }
+  if (!COMPACT_HEX_PREFIX_RE.test(lower)) return null;
+  const parts: string[] = [];
+  const cuts = [8, 12, 16, 20, 32];
+  let prev = 0;
+  for (const cut of cuts) {
+    if (lower.length <= prev) break;
+    parts.push(lower.slice(prev, cut));
+    prev = cut;
+  }
+  return parts.join("-");
+}
+
+const ARTICLE_FOR_MEDIA_SELECT = `SELECT a.id, a.article_no, a.slug, a.title, a.source_url, a.status, a.media_status,
+            a.needs_human_check, a.image_url, a.image_attribution, a.image_source_url,
+            a.inline_media_meta, a.text_content, a.tech_summary, a.category_id,
+            c.name AS category_name, c.slug AS category_slug,
+            a.published_at, a.created_at
+     FROM articles a
+     LEFT JOIN categories c ON c.id = a.category_id`;
+
+/**
+ * Rozwiązuje referencję artykułu w 4 jednoznacznych formach:
+ * 1) pełny UUID, 2) numer artykułu (`#14` lub `14`), 3) prefiks UUID (≥8 znaków hex, LIMIT 2), 4) `slug`.
+ */
+export async function resolveArticleForMedia(
+  db: Queryable,
+  ref: string
+): Promise<ResolveArticleForMediaResult> {
+  const trimmed = typeof ref === "string" ? ref.trim() : "";
+  if (!trimmed || /\s/.test(trimmed)) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  // 1. Pełny UUID
+  if (FULL_UUID_RE.test(trimmed)) {
+    const { rows } = await db.query<RawArticleForMediaRow>(
+      ARTICLE_FOR_MEDIA_SELECT + " WHERE a.id = $1::uuid LIMIT 1",
+      [trimmed.toLowerCase()]
+    );
+    if (rows[0]) return { ok: true, article: mapArticleForMediaRow(rows[0]) };
+    return { ok: false, reason: "not_found" };
+  }
+
+  // 2a. Jawny numer z prefiksem `#` (np. `#14`) — brak fallbacku na slug.
+  if (trimmed.startsWith("#")) {
+    const match = HASH_ARTICLE_NO_RE.exec(trimmed);
+    if (!match) return { ok: false, reason: "invalid" };
+    const parsed = Number(match[1]);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      return { ok: false, reason: "invalid" };
+    }
+    const { rows } = await db.query<RawArticleForMediaRow>(
+      ARTICLE_FOR_MEDIA_SELECT + " WHERE a.article_no = $1::bigint LIMIT 1",
+      [match[1]]
+    );
+    if (rows[0]) return { ok: true, article: mapArticleForMediaRow(rows[0]) };
+    return { ok: false, reason: "not_found" };
+  }
+
+  // 2b. Sam numer artykułu bez `#` (np. `14`).
+  const plainNoMatch = PLAIN_ARTICLE_NO_RE.exec(trimmed);
+  if (plainNoMatch) {
+    const parsed = Number(plainNoMatch[1]);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      const { rows } = await db.query<RawArticleForMediaRow>(
+        ARTICLE_FOR_MEDIA_SELECT + " WHERE a.article_no = $1::bigint LIMIT 1",
+        [plainNoMatch[1]]
+      );
+      if (rows[0]) return { ok: true, article: mapArticleForMediaRow(rows[0]) };
+    }
+    if (trimmed.length < 8) {
+      return { ok: false, reason: "not_found" };
+    }
+  } else if (/^0+$/.test(trimmed) && trimmed.length < 8) {
+    return { ok: false, reason: "invalid" };
+  }
+
+  // 3. Prefiks UUID (≥8 znaków hex, LIMIT 2 → ambiguous gdy > 1).
+  const uuidPrefix = extractUuidPrefix(trimmed);
+  if (uuidPrefix) {
+    const { rows } = await db.query<RawArticleForMediaRow>(
+      ARTICLE_FOR_MEDIA_SELECT +
+        " WHERE a.id::text LIKE $1 ORDER BY a.article_no DESC, a.id DESC LIMIT 2",
+      [uuidPrefix + "%"]
+    );
+    if (rows.length === 1 && rows[0]) {
+      return { ok: true, article: mapArticleForMediaRow(rows[0]) };
+    }
+    if (rows.length > 1) {
+      return {
+        ok: false,
+        reason: "ambiguous",
+        matches: rows.map((row) => ({
+          id: row.id,
+          article_no: toArticleNo(row.article_no),
+          slug: row.slug,
+          title: row.title,
+        })),
+      };
+    }
+  }
+
+  // 4. Slug artykułu
+  const { rows } = await db.query<RawArticleForMediaRow>(
+    ARTICLE_FOR_MEDIA_SELECT + " WHERE a.slug = $1 LIMIT 1",
+    [trimmed]
+  );
+  if (rows[0]) return { ok: true, article: mapArticleForMediaRow(rows[0]) };
+  return { ok: false, reason: "not_found" };
+}
+
+/**
+ * Niezależna aktualizacja okładki i/lub treści (`text_content`, `inline_media_meta`)
+ * oraz opcjonalnie publikacja (`publish: true`).
+ * Twardy warunek `status <> 'rejected'` i zachowanie istniejącego `published_at`.
+ */
+export async function updateArticleMediaContent(
+  db: Queryable,
+  input: UpdateArticleMediaContentInput
+): Promise<UpdatedArticleMediaContentRow | null> {
+  const hasImageUrl = input.imageUrl !== undefined;
+  const hasImageAttribution = input.imageAttribution !== undefined;
+  const hasImageSourceUrl = input.imageSourceUrl !== undefined;
+  const hasMediaStatus = input.mediaStatus !== undefined;
+  const hasTextContent = input.textContent !== undefined;
+  const hasInlineMediaMeta = input.inlineMediaMeta !== undefined;
+  const shouldPublish = input.publish === true;
+
+  const { rows } = await db.query<RawUpdatedArticleMediaContentRow>(
+    `UPDATE articles
+     SET image_url = CASE WHEN $2::boolean THEN $3 ELSE image_url END,
+         image_attribution = CASE WHEN $4::boolean THEN $5 ELSE image_attribution END,
+         image_source_url = CASE WHEN $6::boolean THEN $7 ELSE image_source_url END,
+         media_status = CASE WHEN $8::boolean THEN $9::varchar ELSE media_status END,
+         text_content = CASE WHEN $10::boolean THEN $11 ELSE text_content END,
+         inline_media_meta = CASE WHEN $12::boolean THEN $13::jsonb ELSE inline_media_meta END,
+         status = CASE WHEN $14::boolean THEN 'published' ELSE status END,
+         published_at = CASE WHEN $14::boolean THEN COALESCE(published_at, NOW()) ELSE published_at END,
+         needs_human_check = CASE WHEN $14::boolean THEN false ELSE needs_human_check END
+     WHERE id = $1 AND status <> 'rejected'
+     RETURNING id, article_no, slug, status, image_url, image_attribution, image_source_url,
+               media_status, inline_media_meta, text_content, needs_human_check, published_at`,
+    [
+      input.articleId,
+      hasImageUrl,
+      hasImageUrl ? input.imageUrl : null,
+      hasImageAttribution,
+      hasImageAttribution ? input.imageAttribution : null,
+      hasImageSourceUrl,
+      hasImageSourceUrl ? input.imageSourceUrl : null,
+      hasMediaStatus,
+      hasMediaStatus ? input.mediaStatus : null,
+      hasTextContent,
+      hasTextContent ? input.textContent : null,
+      hasInlineMediaMeta,
+      hasInlineMediaMeta ? JSON.stringify(input.inlineMediaMeta) : null,
+      shouldPublish,
+    ]
+  );
+
+  if (!rows[0]) return null;
+  return {
+    ...rows[0],
+    article_no: toArticleNo(rows[0].article_no),
+    inline_media_meta: normalizeInlineMediaMeta(rows[0].inline_media_meta),
+  };
 }
 
 // 7. Upsert tagów po slug (lowercase + dedupe po slug)

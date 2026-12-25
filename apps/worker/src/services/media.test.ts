@@ -16,6 +16,7 @@ import {
   WEBP_QUALITY,
   buildArticleImageKey,
   buildContentHashedCoverKey,
+  buildContentHashedInlineKey,
   buildEditorialImagePrompt,
   buildInlineArticleImageKey,
   buildInlineImageAlt,
@@ -24,13 +25,16 @@ import {
   generateAiCoverOnly,
   generateFalImage,
   generateGeminiImage,
+  generateSingleInlineAiImage,
   injectInlineImages,
   planInlineImageSlots,
   processArticleImage,
   processArticleMedia,
   redactMediaError,
+  regenerateAllArticleAiMedia,
   renderWebp,
   uploadOptimizedCoverToR2,
+  uploadOptimizedInlineToR2,
   uploadToR2,
 } from "./media.js";
 import type { GeminiImageRequestParams } from "./media.js";
@@ -1447,5 +1451,240 @@ describe("generateAiCoverOnly (escape hatch)", () => {
         deps: { generateImage },
       })
     ).rejects.toThrow(/Brak konfiguracji R2/);
+  });
+});
+
+describe("MEDIA-4: buildContentHashedInlineKey, uploadOptimizedInlineToR2 i promptHint", () => {
+  it("buildContentHashedInlineKey tworzy articles/{safeSlug}-inline-{slot}-{hash8}.webp i daje różne klucze dla 2 różnych buforów", () => {
+    const bufA = Buffer.from("inline-webp-v1");
+    const bufB = Buffer.from("inline-webp-v2");
+
+    const keyA1 = buildContentHashedInlineKey("John Deere 9RX!", 1, bufA);
+    const keyA2 = buildContentHashedInlineKey("john-deere-9rx", 1, bufA);
+    const keyB = buildContentHashedInlineKey("john-deere-9rx", 1, bufB);
+    const keySlot2 = buildContentHashedInlineKey("john-deere-9rx", 2, bufA);
+
+    expect(keyA1).toMatch(/^articles\/john-deere-9rx-inline-1-[0-9a-f]{8}\.webp$/);
+    expect(keyA1).toBe(keyA2);
+    expect(keyB).not.toBe(keyA1);
+    expect(keySlot2).toMatch(/^articles\/john-deere-9rx-inline-2-[0-9a-f]{8}\.webp$/);
+
+    expect(() => buildContentHashedInlineKey("john-deere-9rx", 0, bufA)).toThrow(/slotIndex/);
+    expect(() => buildContentHashedInlineKey("john-deere-9rx", 1, Buffer.alloc(0))).toThrow(/Pusty bufor/);
+  });
+
+  it("uploadOptimizedInlineToR2 wysyła image/webp pod content-hash kluczem inline", async () => {
+    const body = await renderWebp(await png());
+    const upload = vi.fn(async (key: string, _buf: Buffer, contentType: string) => {
+      expect(contentType).toBe("image/webp");
+      return `https://media.kombain.pl/${key}`;
+    });
+
+    const uploaded = await uploadOptimizedInlineToR2(body, {
+      slug: "fendt-e107",
+      slotIndex: 2,
+      upload,
+    });
+
+    expect(uploaded.contentHash8).toMatch(/^[0-9a-f]{8}$/);
+    expect(uploaded.key).toBe(`articles/fendt-e107-inline-2-${uploaded.contentHash8}.webp`);
+    expect(uploaded.url).toBe(`https://media.kombain.pl/${uploaded.key}`);
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it("promptHint jest sanityzowane (<=200 znaków, bez HTML/newline/kontrolnych) i zachowuje IMAGE_CONSTRAINTS na końcu", async () => {
+    const rawHint =
+      "  <b>Zbliżenie</b> na ramię\nopryskiwacza\t\u0007 w świetle porannym " + "x".repeat(250);
+
+    const coverPrompt = buildEditorialImagePrompt({
+      title: "Opryskiwacz precyzyjny",
+      category: "Rolnictwo Precyzyjne",
+      promptHint: rawHint,
+    });
+    const inlinePrompt = buildInlineImagePrompt({
+      title: "Opryskiwacz precyzyjny",
+      category: "Rolnictwo Precyzyjne",
+      slotIndex: 1,
+      sectionHeading: "Dysze PWM",
+      promptHint: rawHint,
+    });
+
+    for (const prompt of [coverPrompt, inlinePrompt]) {
+      expect(prompt).not.toContain("\n");
+      expect(prompt).not.toContain("\t");
+      expect(prompt).not.toContain("<b>");
+      expect(prompt).toContain("Editorial direction: Zbliżenie na ramię opryskiwacza w świetle porannym");
+      expect(
+        prompt.endsWith(
+          "No text, no letters, no numbers, no logos, no brand names, no watermarks, no split-screen, no close-up human faces."
+        )
+      ).toBe(true);
+      const match = prompt.match(/Editorial direction: ([^.]+)\./);
+      expect(match?.[1]?.length ?? 0).toBeLessThanOrEqual(200);
+    }
+
+    const seenPrompts: string[] = [];
+    await generateAiCoverOnly({
+      slug: "opryskiwacz",
+      title: "Opryskiwacz precyzyjny",
+      category: "Rolnictwo Precyzyjne",
+      promptHint: "ujęcie z drona o wschodzie słońca",
+      image: { provider: "gemini" },
+      deps: {
+        generateImage: async (p) => {
+          seenPrompts.push(p);
+          return png();
+        },
+        upload: async (key) => `https://media.kombain.pl/${key}`,
+      },
+    });
+    expect(seenPrompts[0]).toContain("Editorial direction: ujęcie z drona o wschodzie słońca.");
+    expect(seenPrompts[0]?.endsWith("no close-up human faces.")).toBe(true);
+  });
+});
+
+describe("MEDIA-4: generateSingleInlineAiImage i regenerateAllArticleAiMedia", () => {
+  it("generateSingleInlineAiImage: generuje 1200×675 webp pod content-hash kluczem i fail-closed dla off", async () => {
+    const prompts: string[] = [];
+    const uploadedKeys: string[] = [];
+
+    const result = await generateSingleInlineAiImage({
+      slug: "drony-rtk",
+      title: "Drony RTK w sadzie",
+      category: "Inteligentne Maszyny i Drony",
+      slotIndex: 2,
+      sectionHeading: "Sensory LiDAR",
+      sectionExcerpt: "System skanuje korony drzew w czasie rzeczywistym.",
+      promptHint: "zbliżenie na głowicę LiDAR",
+      image: { provider: "gemini" },
+      deps: {
+        generateImage: async (prompt) => {
+          prompts.push(prompt);
+          return png();
+        },
+        upload: async (key, body, contentType) => {
+          uploadedKeys.push(key);
+          expect(contentType).toBe("image/webp");
+          const meta = await sharp(body).metadata();
+          expect(meta.format).toBe("webp");
+          expect(meta.width).toBe(1200);
+          expect(meta.height).toBe(675);
+          return `https://media.kombain.pl/${key}`;
+        },
+      },
+    });
+
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("Sensory LiDAR");
+    expect(prompts[0]).toContain("Editorial direction: zbliżenie na głowicę LiDAR.");
+    expect(result.width).toBe(1200);
+    expect(result.height).toBe(675);
+    expect(result.bytes).toBeGreaterThan(0);
+    expect(result.provider).toBe("gemini");
+    expect(result.contentHash8).toMatch(/^[0-9a-f]{8}$/);
+    expect(result.key).toBe(`articles/drony-rtk-inline-2-${result.contentHash8}.webp`);
+    expect(result.url).toBe(`https://media.kombain.pl/${result.key}`);
+    expect(result.alt).toContain("Sensory LiDAR");
+    expect(uploadedKeys).toEqual([result.key]);
+
+    // Fail-closed dla IMAGE_PROVIDER=off
+    await expect(
+      generateSingleInlineAiImage({
+        slug: "drony-rtk",
+        title: "T",
+        category: "Agroenergetyka",
+        slotIndex: 1,
+        image: { provider: "off" },
+      })
+    ).rejects.toThrow(/IMAGE_PROVIDER=off/);
+  });
+
+  it("regenerateAllArticleAiMedia: generuje okładkę + inline na content-hash kluczach z data-media-kind=ai i fail-closed dla off", async () => {
+    const longPara =
+      "Nowoczesne systemy agrofotowoltaiki pozwalają produkować energię elektryczną bez ograniczania plonów na polu. ".repeat(
+        12
+      );
+    const html = [
+      `<p>${longPara}</p>`,
+      '<figure class="article-inline-figure"><img src="https://media.kombain.pl/articles/old.webp" alt="Stare" /></figure>',
+      `<h2>Konstrukcja paneli</h2><p>${longPara}</p>`,
+      `<h2>Ekonomia inwestycji</h2><p>${longPara}</p>`,
+      '<p><strong>Źródło:</strong> <a href="https://example.com/src">https://example.com/src</a></p>',
+    ].join("");
+
+    let callIdx = 0;
+    const result = await regenerateAllArticleAiMedia({
+      slug: "agri-pv",
+      title: "Agrofotowoltaika w Polsce",
+      category: "Agroenergetyka",
+      textContent: html,
+      count: 3,
+      promptHint: "słoneczne popołudnie nad polami",
+      image: { provider: "gemini" },
+      deps: {
+        generateImage: async () => {
+          callIdx += 1;
+          return sharp({
+            create: {
+              width: 1600,
+              height: 900,
+              channels: 3,
+              background: { r: 20 * callIdx, g: 100, b: 50 },
+            },
+          })
+            .png()
+            .toBuffer();
+        },
+        upload: async (key) => `https://media.kombain.pl/${key}`,
+      },
+    });
+
+    expect(result.provider).toBe("gemini");
+    expect(result.cover.key).toMatch(/^articles\/agri-pv-[0-9a-f]{8}\.webp$/);
+    expect(result.inline).toHaveLength(2);
+    expect(result.inline[0]!.key).toMatch(/^articles\/agri-pv-inline-1-[0-9a-f]{8}\.webp$/);
+    expect(result.inline[1]!.key).toMatch(/^articles\/agri-pv-inline-2-[0-9a-f]{8}\.webp$/);
+    expect(result.textContent).not.toContain("old.webp");
+    expect(result.textContent.match(/data-media-kind="ai"/g)).toHaveLength(2);
+    expect(result.textContent).toContain("Źródło:");
+
+    // count=1 → tylko okładka, 0 inline, stare figury usunięte
+    const coverOnly = await regenerateAllArticleAiMedia({
+      slug: "agri-pv",
+      title: "Agrofotowoltaika",
+      category: "Agroenergetyka",
+      textContent: html,
+      count: 1,
+      image: { provider: "gemini" },
+      deps: {
+        generateImage: async () => png(),
+        upload: async (key) => `https://media.kombain.pl/${key}`,
+      },
+    });
+    expect(coverOnly.inline).toHaveLength(0);
+    expect(coverOnly.textContent).not.toContain("article-inline-figure");
+
+    // Fail-closed: IMAGE_PROVIDER=off oraz zły count
+    await expect(
+      regenerateAllArticleAiMedia({
+        slug: "agri-pv",
+        title: "T",
+        category: "Agroenergetyka",
+        textContent: html,
+        image: { provider: "off" },
+      })
+    ).rejects.toThrow(/IMAGE_PROVIDER=off/);
+
+    await expect(
+      regenerateAllArticleAiMedia({
+        slug: "agri-pv",
+        title: "T",
+        category: "Agroenergetyka",
+        textContent: html,
+        count: 4,
+        image: { provider: "gemini" },
+        deps: { generateImage: async () => png(), upload: async (k) => `https://media.kombain.pl/${k}` },
+      })
+    ).rejects.toThrow(/count/);
   });
 });

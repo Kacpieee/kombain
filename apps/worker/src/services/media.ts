@@ -36,6 +36,7 @@ const FAL_IMAGE_MAX_REDIRECTS = 2;
 
 const PROMPT_MAX_TITLE = 140;
 const PROMPT_MAX_FIELD = 100;
+const PROMPT_MAX_HINT = 200;
 
 /** Scena wizualna per kategoria — prompt musi być wizualnie spójny z działem serwisu. */
 const CATEGORY_IMAGE_SCENES: Record<Category, string> = {
@@ -153,11 +154,18 @@ export interface UploadedOptimizedCover {
   contentHash8: string;
 }
 
+export interface UploadedOptimizedInline {
+  key: string;
+  url: string;
+  contentHash8: string;
+}
+
 export interface GenerateAiCoverOnlyInput {
   slug: string;
   title: string;
   category: Category;
   techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
+  promptHint?: string | null;
   image?: ImageGenerationConfig;
   r2?: R2Config;
   deps?: MediaDeps;
@@ -168,6 +176,57 @@ export interface GeneratedAiCoverResult {
   url: string;
   contentHash8: string;
   bytes: number;
+  provider: Exclude<ImageProvider, "off">;
+}
+
+export interface GenerateSingleInlineAiImageInput {
+  slug: string;
+  title: string;
+  category: Category;
+  slotIndex: number;
+  sectionHeading?: string;
+  sectionExcerpt?: string;
+  techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
+  promptHint?: string | null;
+  image?: ImageGenerationConfig;
+  r2?: R2Config;
+  deps?: MediaDeps;
+}
+
+export interface GeneratedSingleInlineAiImageResult {
+  key: string;
+  url: string;
+  bytes: number;
+  width: number;
+  height: number;
+  contentHash8: string;
+  alt: string;
+  provider: Exclude<ImageProvider, "off">;
+}
+
+export interface RegenerateAllArticleAiMediaInput {
+  slug: string;
+  title: string;
+  category: Category;
+  textContent: string;
+  techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
+  count?: number;
+  promptHint?: string | null;
+  image?: ImageGenerationConfig;
+  r2?: R2Config;
+  deps?: MediaDeps;
+}
+
+export interface RegeneratedInlineAiItem extends GeneratedSingleInlineAiImageResult {
+  slotIndex: number;
+  insertAfterBlockIndex: number;
+  sectionHeading: string;
+}
+
+export interface RegeneratedAllArticleAiMediaResult {
+  cover: GeneratedAiCoverResult;
+  textContent: string;
+  inline: RegeneratedInlineAiItem[];
   provider: Exclude<ImageProvider, "off">;
 }
 
@@ -221,6 +280,22 @@ export function buildContentHashedCoverKey(slug: string, buffer: Buffer): string
   const safeSlug = sanitizeCoverSlug(slug);
   const contentHash8 = createHash("sha256").update(buffer).digest("hex").slice(0, 8);
   return `articles/${safeSlug}-${contentHash8}.webp`;
+}
+
+/**
+ * Klucz obiektu R2 zdjęcia śródtekstowego z content-hashem finalnego bufora WebP:
+ * `articles/{safeSlug}-inline-{slotIndex}-{contentHash8}.webp`.
+ */
+export function buildContentHashedInlineKey(slug: string, slotIndex: number, buffer: Buffer): string {
+  if (!Number.isInteger(slotIndex) || slotIndex < 1) {
+    throw new Error(`Nieprawidłowy slotIndex zdjęcia śródtekstowego: ${String(slotIndex)}`);
+  }
+  if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
+    throw new Error("Pusty bufor zdjęcia inline dla klucza R2");
+  }
+  const safeSlug = sanitizeCoverSlug(slug);
+  const contentHash8 = createHash("sha256").update(buffer).digest("hex").slice(0, 8);
+  return `articles/${safeSlug}-inline-${slotIndex}-${contentHash8}.webp`;
 }
 
 /**
@@ -376,12 +451,14 @@ export function buildInlineImagePrompt(input: {
   sectionHeading?: string;
   sectionExcerpt?: string;
   slotIndex: number;
+  promptHint?: string | null;
 }): string {
   const scene =
     (CATEGORY_IMAGE_SCENES as Record<string, string | undefined>)[input.category] ?? DEFAULT_IMAGE_SCENE;
   const title = cleanPromptText(input.title, PROMPT_MAX_TITLE);
   const heading = cleanPromptText(input.sectionHeading, PROMPT_MAX_SECTION_HEADING);
   const excerpt = cleanPromptText(input.sectionExcerpt, PROMPT_MAX_SECTION_EXCERPT);
+  const hint = cleanPromptText(input.promptHint ?? undefined, PROMPT_MAX_HINT);
   const details = [input.techSummary?.podmiot, input.techSummary?.technologia, input.techSummary?.cel_wdrozenia]
     .map((value) => cleanPromptText(value, PROMPT_MAX_FIELD))
     .filter((value) => value.length > 0)
@@ -402,6 +479,7 @@ export function buildInlineImagePrompt(input: {
     heading ? `Section focus: ${heading}.` : "",
     excerpt ? `Context: ${excerpt}.` : "",
     details ? `Key elements: ${details}.` : "",
+    hint ? `Editorial direction: ${hint}.` : "",
     IMAGE_CONSTRAINTS,
   ]
     .filter((line) => line.length > 0)
@@ -533,10 +611,12 @@ export function buildEditorialImagePrompt(input: {
   title: string;
   category: Category;
   techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
+  promptHint?: string | null;
 }): string {
   const scene =
     (CATEGORY_IMAGE_SCENES as Record<string, string | undefined>)[input.category] ?? DEFAULT_IMAGE_SCENE;
   const title = cleanPromptText(input.title, PROMPT_MAX_TITLE);
+  const hint = cleanPromptText(input.promptHint ?? undefined, PROMPT_MAX_HINT);
   const details = [input.techSummary?.podmiot, input.techSummary?.technologia, input.techSummary?.cel_wdrozenia]
     .map((value) => cleanPromptText(value, PROMPT_MAX_FIELD))
     .filter((value) => value.length > 0)
@@ -547,6 +627,7 @@ export function buildEditorialImagePrompt(input: {
     `Sector: ${scene}.`,
     `Topic: ${title || "modern agriculture technology"}.`,
     details ? `Key elements: ${details}.` : "",
+    hint ? `Editorial direction: ${hint}.` : "",
     IMAGE_CONSTRAINTS,
   ]
     .filter((line) => line.length > 0)
@@ -1224,6 +1305,24 @@ export async function uploadOptimizedCoverToR2(
 }
 
 /**
+ * Wgrywa zoptymalizowane zdjęcie śródtekstowe WebP na R2 pod content-hash kluczem
+ * (`articles/{safeSlug}-inline-{slotIndex}-{contentHash8}.webp`) z `Cache-Control: immutable`.
+ */
+export async function uploadOptimizedInlineToR2(
+  buffer: Buffer,
+  opts: { slug: string; slotIndex: number; r2?: R2Config; upload?: R2Uploader }
+): Promise<UploadedOptimizedInline> {
+  if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
+    throw new Error("Pusty bufor zdjęcia inline do wysłania na R2");
+  }
+  const contentHash8 = createHash("sha256").update(buffer).digest("hex").slice(0, 8);
+  const key = buildContentHashedInlineKey(opts.slug, opts.slotIndex, buffer);
+  const uploader = opts.upload ?? createR2Uploader(opts.r2);
+  const url = await uploader(key, buffer, "image/webp");
+  return { key, url, contentHash8 };
+}
+
+/**
  * Awaryjny escape hatch (`generate-ai-media`): generuje WYŁĄCZNIE okładkę przez skonfigurowany
  * `IMAGE_PROVIDER` (`gemini` lub `fal`), bez obrazów śródtekstowych i bez cichego fallbacku na `defaults/*.webp`.
  */
@@ -1243,6 +1342,7 @@ export async function generateAiCoverOnly(input: GenerateAiCoverOnlyInput): Prom
     title: input.title,
     category: input.category,
     techSummary: input.techSummary ?? null,
+    promptHint: input.promptHint ?? null,
   });
 
   const raw = await generateRawImage({
@@ -1268,6 +1368,183 @@ export async function generateAiCoverOnly(input: GenerateAiCoverOnlyInput): Prom
     url: uploaded.url,
     contentHash8: uploaded.contentHash8,
     bytes: webp.byteLength,
+    provider,
+  };
+}
+
+/**
+ * Fail-closed generacja pojedynczego zdjęcia śródtekstowego AI (np. regeneracja slotu `inline:<N>`):
+ * generuje 1 obraz → `renderWebp` 1200×675 q80 → `uploadOptimizedInlineToR2` (content-hash).
+ */
+export async function generateSingleInlineAiImage(
+  input: GenerateSingleInlineAiImageInput
+): Promise<GeneratedSingleInlineAiImageResult> {
+  if (!Number.isInteger(input.slotIndex) || input.slotIndex < 1) {
+    throw new Error(`Nieprawidłowy slotIndex zdjęcia śródtekstowego: ${String(input.slotIndex)}`);
+  }
+
+  const provider = input.image?.provider ?? DEFAULT_IMAGE_PROVIDER;
+  if (provider === "off") {
+    throw new Error("Generowanie zdjęcia inline AI jest wyłączone (IMAGE_PROVIDER=off)");
+  }
+
+  const preflightError = checkMediaPreflight(provider, input.image, input.r2, input.deps);
+  if (preflightError) {
+    throw new Error(preflightError);
+  }
+
+  const timeoutMs = input.image?.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS;
+  const prompt = buildInlineImagePrompt({
+    title: input.title,
+    category: input.category,
+    techSummary: input.techSummary ?? null,
+    sectionHeading: input.sectionHeading,
+    sectionExcerpt: input.sectionExcerpt,
+    slotIndex: input.slotIndex,
+    promptHint: input.promptHint ?? null,
+  });
+
+  const raw = await generateRawImage({
+    prompt,
+    provider,
+    timeoutMs,
+    image: input.image,
+    deps: input.deps,
+  });
+  if (!raw || raw.byteLength === 0) {
+    throw new Error("Generator obrazu zwrócił pusty bufor");
+  }
+
+  const webp = await renderWebp(raw);
+  const uploaded = await uploadOptimizedInlineToR2(webp, {
+    slug: input.slug,
+    slotIndex: input.slotIndex,
+    r2: input.r2,
+    upload: input.deps?.upload,
+  });
+
+  const alt = buildInlineImageAlt({
+    title: input.title,
+    sectionHeading: input.sectionHeading,
+    slotIndex: input.slotIndex,
+  });
+
+  return {
+    key: uploaded.key,
+    url: uploaded.url,
+    bytes: webp.byteLength,
+    width: IMAGE_WIDTH,
+    height: IMAGE_HEIGHT,
+    contentHash8: uploaded.contentHash8,
+    alt,
+    provider,
+  };
+}
+
+/**
+ * Fail-closed regeneracja pełnego zestawu grafik AI artykułu (okładka + 1..2 inline wg `planInlineImageSlots`
+ * i opcjonalnego `count` 1..3). Wszystkie pliki dostają klucze R2 z content-hashem, a figury w HTML
+ * otrzymują jawny atrybut `data-media-kind="ai"`.
+ */
+export async function regenerateAllArticleAiMedia(
+  input: RegenerateAllArticleAiMediaInput
+): Promise<RegeneratedAllArticleAiMediaResult> {
+  if (input.count !== undefined && (!Number.isInteger(input.count) || input.count < 1 || input.count > 3)) {
+    throw new Error(`Nieprawidłowa liczba obrazów (count): ${String(input.count)} (dozwolone 1..3)`);
+  }
+
+  const provider = input.image?.provider ?? DEFAULT_IMAGE_PROVIDER;
+  if (provider === "off") {
+    throw new Error("Regeneracja mediów AI jest wyłączona (IMAGE_PROVIDER=off)");
+  }
+
+  const preflightError = checkMediaPreflight(provider, input.image, input.r2, input.deps);
+  if (preflightError) {
+    throw new Error(preflightError);
+  }
+
+  const uploader = input.deps?.upload ?? createR2Uploader(input.r2);
+  const sharedDeps: MediaDeps = { ...input.deps, upload: uploader };
+
+  // Usuń dotychczasowe <figure class="article-inline-figure"> przed planowaniem slotów.
+  const $clean = cheerio.load(input.textContent || "", null, false);
+  $clean("figure.article-inline-figure").remove();
+  const cleanHtml = $clean.html();
+
+  const slots =
+    input.count === 1
+      ? []
+      : planInlineImageSlots(cleanHtml, {
+          minImages: input.count ?? input.image?.minImages ?? DEFAULT_ARTICLE_IMAGES_MIN,
+          maxImages: input.count ?? input.image?.maxImages ?? DEFAULT_ARTICLE_IMAGES_MAX,
+        });
+
+  const cover = await generateAiCoverOnly({
+    slug: input.slug,
+    title: input.title,
+    category: input.category,
+    techSummary: input.techSummary ?? null,
+    promptHint: input.promptHint ?? null,
+    image: input.image,
+    r2: input.r2,
+    deps: sharedDeps,
+  });
+
+  const usedAlts = new Set<string>();
+  const inlineItems: RegeneratedInlineAiItem[] = [];
+
+  for (const slot of slots) {
+    const generated = await generateSingleInlineAiImage({
+      slug: input.slug,
+      title: input.title,
+      category: input.category,
+      slotIndex: slot.slotIndex,
+      sectionHeading: slot.sectionHeading,
+      sectionExcerpt: slot.sectionExcerpt,
+      techSummary: input.techSummary ?? null,
+      promptHint: input.promptHint ?? null,
+      image: input.image,
+      r2: input.r2,
+      deps: sharedDeps,
+    });
+
+    let alt = generated.alt;
+    if (usedAlts.has(alt.toLowerCase())) {
+      const suffix = ` (${slot.slotIndex})`;
+      alt = `${alt.slice(0, Math.max(0, ALT_MAX_LENGTH - suffix.length)).trimEnd()}${suffix}`;
+    }
+    usedAlts.add(alt.toLowerCase());
+
+    inlineItems.push({
+      ...generated,
+      alt,
+      slotIndex: slot.slotIndex,
+      insertAfterBlockIndex: slot.insertAfterBlockIndex,
+      sectionHeading: slot.sectionHeading,
+    });
+  }
+
+  // Wstrzyknij nowe figury z data-media-kind="ai" (od końca, aby nie przesuwać indeksów).
+  const $out = cheerio.load(cleanHtml, null, false);
+  const blocks = $out.root().children(INLINE_BLOCK_SELECTOR).toArray();
+  const sortedForInject = [...inlineItems].sort((a, b) => b.insertAfterBlockIndex - a.insertAfterBlockIndex);
+
+  for (const item of sortedForInject) {
+    if (!isSafeInlineImageUrl(item.url)) {
+      throw new Error("Wygenerowany URL zdjęcia inline nie jest bezpiecznym adresem https://");
+    }
+    const targetBlock = blocks[item.insertAfterBlockIndex];
+    if (!targetBlock) continue;
+    const safeSrc = escapeHtmlAttr(item.url.trim());
+    const safeAlt = escapeHtmlAttr(cleanPromptText(item.alt, ALT_MAX_LENGTH));
+    const figureHtml = `<figure class="article-inline-figure" data-media-kind="ai"><img src="${safeSrc}" alt="${safeAlt}" width="${item.width}" height="${item.height}" loading="lazy" decoding="async" /></figure>`;
+    $out(targetBlock).after(figureHtml);
+  }
+
+  return {
+    cover,
+    textContent: $out.html(),
+    inline: inlineItems,
     provider,
   };
 }

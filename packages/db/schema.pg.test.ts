@@ -13,10 +13,14 @@ import {
   insertArticle,
   insertRejected,
   linkArticleTags,
+  listArticlesForMedia,
   markSourceChecked,
   recordSourceError,
+  resolveArticleForMedia,
   syncTags,
   updateArticleMedia,
+  updateArticleMediaContent,
+  type InlineMediaMetaEntry,
 } from "./queries.js";
 import {
   expireStaleCandidates,
@@ -1761,6 +1765,323 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
            VALUES ('draft', 'Błędny', 'bledny-mig', 'https://mig.example/bad', 'broken')`
         )
       ).rejects.toMatchObject({ code: "23514", constraint: "articles_media_status_check" });
+    } finally {
+      await db.query("RESET search_path");
+      await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    }
+  });
+
+  // ---- MEDIA-4: article_no, inline_media_meta, zapytania i migracja migrate-media-v2.sql ----
+
+  it("MEDIA-4: CHECK articles_inline_media_meta_check akceptuje tablice JSONB, odrzuca obiekty/skalary", async () => {
+    const id = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Inline meta test",
+      slug: "inline-meta-test",
+      sourceUrl: "https://a.pl/inline-meta-test",
+    }))!;
+
+    const { rows } = await db.query<{ article_no: string; inline_media_meta: unknown }>(
+      "SELECT article_no, inline_media_meta FROM articles WHERE id = $1",
+      [id]
+    );
+    expect(Number(rows[0]!.article_no)).toBeGreaterThanOrEqual(1);
+    expect(rows[0]!.inline_media_meta).toEqual([]);
+
+    await expect(
+      db.query("UPDATE articles SET inline_media_meta = $2::jsonb WHERE id = $1", [
+        id,
+        JSON.stringify({ not: "an-array" }),
+      ])
+    ).rejects.toMatchObject({ code: "23514", constraint: "articles_inline_media_meta_check" });
+  });
+
+  it("MEDIA-4: listArticlesForMedia pomija rejected, filtruje status/search, sortuje deterministycznie i zwraca article_no jako number", async () => {
+    const pubId = (await insertArticle(db, {
+      ...BASE,
+      status: "published",
+      categoryId,
+      title: "Ciągnik John Deere 9RX",
+      slug: "ciagnik-john-deere-9rx",
+      sourceUrl: "https://a.pl/list-pub",
+      mediaStatus: "ready",
+    }))!;
+    const draftId = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Opryskiwacz autonomiczny",
+      slug: "opryskiwacz-autonomiczny",
+      sourceUrl: "https://a.pl/list-draft",
+      mediaStatus: "pending_media",
+      needsHumanCheck: true,
+    }))!;
+    await insertRejected(db, {
+      title: "Ciągnik odrzucony",
+      sourceUrl: "https://a.pl/list-rejected",
+      reason: "is_relevant=false",
+      sourceId: null,
+    });
+
+    await db.query("UPDATE articles SET published_at = NOW() - INTERVAL '2 hours' WHERE id = $1", [pubId]);
+    await db.query("UPDATE articles SET created_at = NOW() - INTERVAL '1 hour' WHERE id = $1", [draftId]);
+
+    const all = await listArticlesForMedia(db as never);
+    expect(all.map((r) => r.id)).toEqual([draftId, pubId]);
+    expect(typeof all[0]!.article_no).toBe("number");
+    expect(all[0]!.category_slug).toBe("agroenergetyka");
+
+    const onlyPub = await listArticlesForMedia(db as never, { status: "published" });
+    expect(onlyPub.map((r) => r.id)).toEqual([pubId]);
+
+    const onlyDraft = await listArticlesForMedia(db as never, { status: "draft" });
+    expect(onlyDraft.map((r) => r.id)).toEqual([draftId]);
+
+    const searched = await listArticlesForMedia(db as never, { search: "deere" });
+    expect(searched.map((r) => r.id)).toEqual([pubId]);
+
+    const limited = await listArticlesForMedia(db as never, { limit: 1 });
+    expect(limited).toHaveLength(1);
+    expect(limited[0]!.id).toBe(draftId);
+  });
+
+  it("MEDIA-4: resolveArticleForMedia obsługuje UUID, #article_no, article_no, slug, prefiks i ambiguous", async () => {
+    const id1 = "deadbeef-1111-4111-8111-111111111111";
+    const id2 = "deadbeef-2222-4222-8222-222222222222";
+    const id3 = "cafebabe-3333-4333-8333-333333333333";
+
+    await db.query(
+      `INSERT INTO articles (id, category_id, status, title, slug, source_url)
+       VALUES
+         ($1, $4, 'published', 'Wpis pierwszy', 'wpis-pierwszy', 'https://a.pl/r1'),
+         ($2, $4, 'draft', 'Wpis drugi', 'wpis-drugi', 'https://a.pl/r2'),
+         ($3, $4, 'draft', 'Wpis trzeci', 'wpis-trzeci', 'https://a.pl/r3')`,
+      [id1, id2, id3, categoryId]
+    );
+
+    // 1. Pełny UUID
+    const byUuid = await resolveArticleForMedia(db as never, id1);
+    expect(byUuid.ok).toBe(true);
+    if (!byUuid.ok) return;
+    expect(byUuid.article.id).toBe(id1);
+    expect(typeof byUuid.article.article_no).toBe("number");
+    const firstNo = byUuid.article.article_no;
+
+    // 2. #article_no oraz plain article_no
+    const byHashNo = await resolveArticleForMedia(db as never, "#" + String(firstNo));
+    expect(byHashNo.ok && byHashNo.article.id).toBe(id1);
+
+    const byPlainNo = await resolveArticleForMedia(db as never, String(firstNo));
+    expect(byPlainNo.ok && byPlainNo.article.id).toBe(id1);
+
+    // 3. Slug
+    const bySlug = await resolveArticleForMedia(db as never, "wpis-trzeci");
+    expect(bySlug.ok && bySlug.article.id).toBe(id3);
+
+    // 4. Jednoznaczny prefiks UUID (>=8 znaków hex)
+    const byUniquePrefix = await resolveArticleForMedia(db as never, "cafebabe");
+    expect(byUniquePrefix.ok && byUniquePrefix.article.id).toBe(id3);
+
+    // 5. Niejednoznaczny prefiks UUID → ambiguous z listą kandydatów
+    const byAmbiguous = await resolveArticleForMedia(db as never, "deadbeef");
+    expect(byAmbiguous.ok).toBe(false);
+    if (!byAmbiguous.ok) {
+      expect(byAmbiguous.reason).toBe("ambiguous");
+      expect(byAmbiguous.matches).toHaveLength(2);
+      expect(byAmbiguous.matches?.map((m) => m.id).sort()).toEqual([id1, id2]);
+    }
+
+    // 6. Nieistniejący i niepoprawny
+    await expect(resolveArticleForMedia(db as never, "#999999")).resolves.toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    await expect(resolveArticleForMedia(db as never, "#abc")).resolves.toEqual({
+      ok: false,
+      reason: "invalid",
+    });
+  });
+
+  it("MEDIA-4: updateArticleMediaContent aktualizuje niezależnie okładkę/treść, chroni rejected i nie nadpisuje published_at", async () => {
+    const draftId = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Szkic media v2",
+      slug: "szkic-media-v2",
+      sourceUrl: "https://a.pl/umc-draft",
+      imageUrl: "https://media.kombain.pl/articles/old-cover.webp",
+      textHtml: "<p>Oryginalny tekst</p>",
+      needsHumanCheck: true,
+      mediaStatus: "pending_media",
+    }))!;
+
+    const rejectedId = (await insertRejected(db, {
+      title: "Odrzucony",
+      sourceUrl: "https://a.pl/umc-rejected",
+      reason: "is_relevant=false",
+      sourceId: null,
+    }))!;
+
+    // 1. Aktualizacja samej treści + inline_media_meta NIE rusza okładki ani statusu
+    const meta: InlineMediaMetaEntry[] = [
+      {
+        r2_key: "articles/szkic-media-v2-inline-1-abcd1234.webp",
+        url: "https://media.kombain.pl/articles/szkic-media-v2-inline-1-abcd1234.webp",
+        attribution: "Fot. Producent",
+        source_page_url: "https://press.example/v2",
+        attached_at: "2026-12-25T10:00:00.000Z",
+      },
+    ];
+    const onlyContent = await updateArticleMediaContent(db as never, {
+      articleId: draftId,
+      textContent: "<p>Zaktualizowany tekst</p>",
+      inlineMediaMeta: meta,
+    });
+    expect(onlyContent).toMatchObject({
+      id: draftId,
+      status: "draft",
+      image_url: "https://media.kombain.pl/articles/old-cover.webp",
+      media_status: "pending_media",
+      text_content: "<p>Zaktualizowany tekst</p>",
+      inline_media_meta: meta,
+      needs_human_check: true,
+      published_at: null,
+    });
+
+    // 2. Aktualizacja samej okładki + publish=true NIE rusza text_content ani inline_media_meta
+    const pub = await updateArticleMediaContent(db as never, {
+      articleId: draftId,
+      imageUrl: "https://media.kombain.pl/articles/new-cover-11223344.webp",
+      imageAttribution: "Fot. Producent / Press",
+      imageSourceUrl: "https://press.example/cover",
+      mediaStatus: "ready",
+      publish: true,
+    });
+    expect(pub).toMatchObject({
+      id: draftId,
+      status: "published",
+      image_url: "https://media.kombain.pl/articles/new-cover-11223344.webp",
+      text_content: "<p>Zaktualizowany tekst</p>",
+      inline_media_meta: meta,
+      needs_human_check: false,
+    });
+    expect(pub?.published_at).toBeInstanceOf(Date);
+
+    // 3. Ponowne publish=true zachowuje istniejące published_at
+    const fixedDate = new Date("2026-10-10T06:00:00.000Z");
+    await db.query("UPDATE articles SET published_at = $2 WHERE id = $1", [draftId, fixedDate]);
+    const repub = await updateArticleMediaContent(db as never, {
+      articleId: draftId,
+      mediaStatus: "ai",
+      publish: true,
+    });
+    expect(repub?.published_at?.toISOString()).toBe(fixedDate.toISOString());
+
+    // 4. Twarda ochrona rejected: zwraca null i nie dotyka wiersza
+    const onRejected = await updateArticleMediaContent(db as never, {
+      articleId: rejectedId,
+      imageUrl: "https://media.kombain.pl/articles/hijack.webp",
+      publish: true,
+    });
+    expect(onRejected).toBeNull();
+    const { rows: rejRows } = await db.query<{ status: string; image_url: string | null }>(
+      "SELECT status, image_url FROM articles WHERE id = $1",
+      [rejectedId]
+    );
+    expect(rejRows[0]).toEqual({ status: "rejected", image_url: null });
+  });
+
+  it("migrate-media-v2.sql: 2× z rzędu na schemacie pre-MEDIA-4 bez błędu, backfill article_no, indeks i CHECK inline_media_meta", async () => {
+    const migration = readFileSync(new URL("../../deploy/sql/migrate-media-v2.sql", import.meta.url), "utf8");
+    const schema = "mig_media_v2_test";
+
+    await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    await db.query("CREATE SCHEMA " + schema);
+    await db.query("SET search_path TO " + schema + ", public");
+
+    try {
+      await db.query(
+        `CREATE TABLE articles (
+           id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+           category_id UUID,
+           status VARCHAR(20) NOT NULL CHECK (status IN ('published', 'rejected', 'draft')),
+           title VARCHAR(255) NOT NULL,
+           slug VARCHAR(255) UNIQUE,
+           source_url TEXT NOT NULL UNIQUE,
+           image_url TEXT,
+           image_attribution TEXT,
+           image_source_url TEXT,
+           media_status VARCHAR(24),
+           text_content TEXT,
+           needs_human_check BOOLEAN NOT NULL DEFAULT false,
+           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+           published_at TIMESTAMPTZ
+         );`
+      );
+
+      await db.query(
+        `INSERT INTO articles (status, title, slug, source_url)
+         VALUES
+           ('published', 'Historyczny 1', 'hist-1', 'https://mig.example/v2-1'),
+           ('draft', 'Historyczny 2', 'hist-2', 'https://mig.example/v2-2')`
+      );
+
+      // 2× idempotentne uruchomienie
+      await db.query(migration);
+      await db.query(migration);
+
+      const { rows: columns } = await db.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = 'articles' ORDER BY column_name`,
+        [schema]
+      );
+      expect(columns.map((r) => r.column_name)).toEqual(
+        expect.arrayContaining(["article_no", "inline_media_meta"])
+      );
+
+      const { rows: indexes } = await db.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'articles'`,
+        [schema]
+      );
+      expect(indexes.map((r) => r.indexname)).toContain("idx_articles_article_no");
+
+      const { rows: constraints } = await db.query<{ conname: string }>(
+        `SELECT c.conname FROM pg_constraint c
+         JOIN pg_class t ON t.oid = c.conrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE n.nspname = $1 AND t.relname = 'articles' AND c.contype = 'c'`,
+        [schema]
+      );
+      expect(constraints.map((r) => r.conname)).toContain("articles_inline_media_meta_check");
+
+      // Historyczne wiersze dostały unikalne article_no i domyślne inline_media_meta = []
+      const { rows: hist } = await db.query<{ slug: string; article_no: string; inline_media_meta: unknown }>(
+        "SELECT slug, article_no, inline_media_meta FROM articles ORDER BY article_no ASC"
+      );
+      expect(hist).toHaveLength(2);
+      expect(Number(hist[0]!.article_no)).toBe(1);
+      expect(Number(hist[1]!.article_no)).toBe(2);
+      expect(hist[0]!.inline_media_meta).toEqual([]);
+      expect(hist[1]!.inline_media_meta).toEqual([]);
+
+      // Nowy wiersz dostaje kolejne article_no = 3
+      const { rows: inserted } = await db.query<{ article_no: string }>(
+        `INSERT INTO articles (status, title, slug, source_url)
+         VALUES ('draft', 'Nowy', 'nowy-v2', 'https://mig.example/v2-3')
+         RETURNING article_no`
+      );
+      expect(Number(inserted[0]!.article_no)).toBe(3);
+
+      // CHECK constraint na inline_media_meta działa po migracji
+      await expect(
+        db.query(
+          `INSERT INTO articles (status, title, slug, source_url, inline_media_meta)
+           VALUES ('draft', 'Błędne meta', 'bledne-meta', 'https://mig.example/v2-bad', '{"a":1}'::jsonb)`
+        )
+      ).rejects.toMatchObject({ code: "23514", constraint: "articles_inline_media_meta_check" });
     } finally {
       await db.query("RESET search_path");
       await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
