@@ -7,9 +7,19 @@ import {
   createPool,
   fetchArticleForMediaAttach,
   fetchPendingMediaArticles,
+  listArticlesForMedia,
+  resolveArticleForMedia,
   updateArticleMedia,
+  updateArticleMediaContent,
 } from "@kombain/db";
-import type { ArticleForMediaAttachRow } from "@kombain/db";
+import type {
+  ArticleForMediaAttachRow,
+  ArticleForMediaRow,
+  ArticleStatus,
+  InlineMediaMetaEntry,
+  MediaStatus,
+  ResolveArticleForMediaResult,
+} from "@kombain/db";
 import type { Pool } from "pg";
 import {
   CATEGORIES,
@@ -32,12 +42,29 @@ import {
   DEFAULT_GEMINI_IMAGE_MODEL,
   DEFAULT_IMAGE_PROVIDER,
   DEFAULT_IMAGE_TIMEOUT_MS,
+  buildInlineImageAlt,
   generateAiCoverOnly,
+  generateSingleInlineAiImage,
   redactMediaError,
+  regenerateAllArticleAiMedia,
   uploadOptimizedCoverToR2,
+  uploadOptimizedInlineToR2,
 } from "./services/media.js";
 import type { ImageGenerationConfig, ImageProvider, R2Config } from "./services/media.js";
-import { fetchExternalImageBuffer, optimizePressImageWebp } from "./services/press-image.js";
+import {
+  extractInlineSlotContext,
+  insertInlineFigure,
+  inspectArticleMediaHtml,
+  reconcileInlineMediaMeta,
+  removeInlineFigures,
+  replaceInlineFigure,
+} from "./services/inline-media.js";
+import type { InlineFigureSpec, InlineInsertPlacement, InlineRemoveSelector } from "./services/inline-media.js";
+import {
+  fetchExternalImageBuffer,
+  optimizePressImageWebp,
+  validatePressImageUrl,
+} from "./services/press-image.js";
 import {
   completionWebhookConfigFromConfig,
   formatRunSummary,
@@ -57,10 +84,36 @@ const PREVIEW_KINDS: PreviewKind[] = ["gate", "editor", "r1", "r2", "r3", "triag
 const RUN_TRIGGERS: RunTrigger[] = ["cron", "zeroclaw", "manual"];
 const NOTIFY_MODES: NotifyMode[] = ["telegram", "webhook", "both", "auto"];
 const IMAGE_PROVIDERS: ImageProvider[] = ["gemini", "fal", "off"];
+const LIST_ARTICLES_STATUSES = ["all", "published", "draft"] as const;
+type ListArticlesStatus = (typeof LIST_ARTICLES_STATUSES)[number];
 const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const INLINE_TARGET_RE = /^inline:([1-9][0-9]*)$/;
 const MAX_ATTRIBUTION_LENGTH = 200;
-const MEDIA_CLI_COMMANDS = new Set(["list-pending-media", "attach-media", "generate-ai-media"]);
+const MAX_ALT_LENGTH = 200;
+const MAX_PROMPT_HINT_LENGTH = 200;
+const MAX_SEARCH_LENGTH = 200;
+const MAX_ARTICLE_REF_LENGTH = 256;
+const MEDIA_CLI_COMMANDS = new Set([
+  "list-pending-media",
+  "list-articles",
+  "inspect-media",
+  "attach-media",
+  "attach-inline-media",
+  "remove-inline-media",
+  "generate-ai-media",
+  "regenerate-ai-media",
+]);
+
+export type AttachInlinePlacement =
+  | { mode: "replace"; slot: number }
+  | { mode: "after-section"; sectionIndex: number }
+  | { mode: "auto" };
+
+export type RegenerateAiTarget =
+  | { kind: "cover"; raw: "cover" }
+  | { kind: "all"; raw: "all" }
+  | { kind: "inline"; slot: number; raw: `inline:${number}` };
 
 export type CliArgs =
   | {
@@ -79,6 +132,18 @@ export type CliArgs =
   | { command: "check-env"; json: boolean }
   | { command: "list-pending-media"; limit: number; json: boolean }
   | {
+      command: "list-articles";
+      status: ListArticlesStatus;
+      limit: number;
+      search?: string;
+      json: boolean;
+    }
+  | {
+      command: "inspect-media";
+      articleRef: string;
+      json: boolean;
+    }
+  | {
       command: "attach-media";
       articleId: string;
       imageUrl: string;
@@ -86,12 +151,40 @@ export type CliArgs =
       sourcePageUrl: string;
       publish: boolean;
       force: boolean;
+      clearInlineAi?: boolean;
+      json: boolean;
+    }
+  | {
+      command: "attach-inline-media";
+      articleRef: string;
+      imageUrl: string;
+      attribution: string;
+      sourcePageUrl: string;
+      alt?: string;
+      placement: AttachInlinePlacement;
+      force: boolean;
+      json: boolean;
+    }
+  | {
+      command: "remove-inline-media";
+      articleRef: string;
+      selector: InlineRemoveSelector;
+      force: boolean;
       json: boolean;
     }
   | {
       command: "generate-ai-media";
       articleId: string;
       publish: boolean;
+      force: boolean;
+      json: boolean;
+    }
+  | {
+      command: "regenerate-ai-media";
+      articleRef: string;
+      target: RegenerateAiTarget;
+      promptHint?: string;
+      count?: number;
       force: boolean;
       json: boolean;
     }
@@ -210,6 +303,70 @@ export function parseArgs(argv: string[]): CliArgs {
     return { command: "list-pending-media", limit, json };
   }
 
+  if (command === "list-articles") {
+    let status: ListArticlesStatus = "all";
+    let limit = DEFAULT_PENDING_MEDIA_LIMIT;
+    let search: string | undefined;
+    let json = false;
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--status": {
+          const raw = value(rest[++i], "--status");
+          if (!LIST_ARTICLES_STATUSES.includes(raw as ListArticlesStatus)) {
+            throw new CliUsageError(`Nieznany --status: ${raw} (dozwolone: all|published|draft)`);
+          }
+          status = raw as ListArticlesStatus;
+          break;
+        }
+        case "--limit":
+          limit = intValue(rest[++i], "--limit", 1, MAX_PENDING_MEDIA_LIMIT);
+          break;
+        case "--search":
+          search = searchQueryValue(rest[++i], "--search");
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+    return {
+      command: "list-articles",
+      status,
+      limit,
+      ...(search !== undefined ? { search } : {}),
+      json,
+    };
+  }
+
+  if (command === "inspect-media") {
+    let articleRef: string | undefined;
+    let json = false;
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--article":
+        case "--article-id":
+          if (articleRef !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article lub --article-id");
+          }
+          articleRef = articleRefValue(rest[++i], flag);
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+    if (!articleRef) {
+      throw new CliUsageError("Wymagana flaga --article <ref> (lub alias --article-id <ref>)");
+    }
+    return { command: "inspect-media", articleRef, json };
+  }
+
   if (command === "attach-media") {
     let articleId: string | undefined;
     let imageUrl: string | undefined;
@@ -217,12 +374,22 @@ export function parseArgs(argv: string[]): CliArgs {
     let sourcePageUrl: string | undefined;
     let publish = false;
     let force = false;
+    let clearInlineAi = false;
     let json = false;
 
     for (let i = 0; i < rest.length; i++) {
       const flag = rest[i]!;
       switch (flag) {
+        case "--article":
+          if (articleId !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article lub --article-id");
+          }
+          articleId = articleRefValue(rest[++i], "--article");
+          break;
         case "--article-id":
+          if (articleId !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article lub --article-id");
+          }
           articleId = uuidValue(rest[++i], "--article-id");
           break;
         case "--image-url":
@@ -240,6 +407,9 @@ export function parseArgs(argv: string[]): CliArgs {
         case "--force":
           force = true;
           break;
+        case "--clear-inline-ai":
+          clearInlineAi = true;
+          break;
         case "--json":
           json = true;
           break;
@@ -248,7 +418,7 @@ export function parseArgs(argv: string[]): CliArgs {
       }
     }
 
-    if (!articleId) throw new CliUsageError("Wymagana flaga --article-id <uuid>");
+    if (!articleId) throw new CliUsageError("Wymagana flaga --article <ref> (lub --article-id <uuid>)");
     if (!imageUrl) throw new CliUsageError("Wymagana flaga --image-url <https-url>");
     if (!attribution) throw new CliUsageError('Wymagana flaga --attribution "<tekst>"');
     if (!sourcePageUrl) throw new CliUsageError("Wymagana flaga --source-page-url <https-url>");
@@ -260,6 +430,150 @@ export function parseArgs(argv: string[]): CliArgs {
       attribution,
       sourcePageUrl,
       publish,
+      force,
+      ...(clearInlineAi ? { clearInlineAi: true } : {}),
+      json,
+    };
+  }
+
+  if (command === "attach-inline-media") {
+    let articleRef: string | undefined;
+    let imageUrl: string | undefined;
+    let attribution: string | undefined;
+    let sourcePageUrl: string | undefined;
+    let alt: string | undefined;
+    let placement: AttachInlinePlacement | undefined;
+    let force = false;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--article":
+        case "--article-id":
+          if (articleRef !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article lub --article-id");
+          }
+          articleRef = articleRefValue(rest[++i], flag);
+          break;
+        case "--image-url":
+          imageUrl = httpsUrlValue(rest[++i], "--image-url");
+          break;
+        case "--attribution":
+          attribution = attributionValue(rest[++i], "--attribution");
+          break;
+        case "--source-page-url":
+          sourcePageUrl = httpsUrlValue(rest[++i], "--source-page-url");
+          break;
+        case "--alt":
+          alt = safePlainTextValue(rest[++i], "--alt", MAX_ALT_LENGTH);
+          break;
+        case "--replace":
+          if (placement !== undefined) {
+            throw new CliUsageError("Flagi --replace, --after-section i --position wzajemnie się wykluczają");
+          }
+          placement = { mode: "replace", slot: positiveIntValue(rest[++i], "--replace") };
+          break;
+        case "--after-section":
+          if (placement !== undefined) {
+            throw new CliUsageError("Flagi --replace, --after-section i --position wzajemnie się wykluczają");
+          }
+          placement = { mode: "after-section", sectionIndex: positiveIntValue(rest[++i], "--after-section") };
+          break;
+        case "--position": {
+          if (placement !== undefined) {
+            throw new CliUsageError("Flagi --replace, --after-section i --position wzajemnie się wykluczają");
+          }
+          const pos = value(rest[++i], "--position");
+          if (pos !== "auto") {
+            throw new CliUsageError(`Nieprawidłowe --position: ${pos} (dozwolone wyłącznie: auto)`);
+          }
+          placement = { mode: "auto" };
+          break;
+        }
+        case "--force":
+          force = true;
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    if (!articleRef) throw new CliUsageError("Wymagana flaga --article <ref> (lub alias --article-id <ref>)");
+    if (!imageUrl) throw new CliUsageError("Wymagana flaga --image-url <https-url>");
+    if (!attribution) throw new CliUsageError('Wymagana flaga --attribution "<tekst>"');
+    if (!sourcePageUrl) throw new CliUsageError("Wymagana flaga --source-page-url <https-url>");
+
+    return {
+      command: "attach-inline-media",
+      articleRef,
+      imageUrl,
+      attribution,
+      sourcePageUrl,
+      ...(alt !== undefined ? { alt } : {}),
+      placement: placement ?? { mode: "auto" },
+      force,
+      json,
+    };
+  }
+
+  if (command === "remove-inline-media") {
+    let articleRef: string | undefined;
+    let selector: InlineRemoveSelector | undefined;
+    let force = false;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--article":
+        case "--article-id":
+          if (articleRef !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article lub --article-id");
+          }
+          articleRef = articleRefValue(rest[++i], flag);
+          break;
+        case "--slot":
+          if (selector !== undefined) {
+            throw new CliUsageError("Podaj dokładnie jedną flagę spośród: --slot <N>, --all, --ai-only");
+          }
+          selector = { mode: "slot", slot: positiveIntValue(rest[++i], "--slot") };
+          break;
+        case "--all":
+          if (selector !== undefined) {
+            throw new CliUsageError("Podaj dokładnie jedną flagę spośród: --slot <N>, --all, --ai-only");
+          }
+          selector = { mode: "all" };
+          break;
+        case "--ai-only":
+          if (selector !== undefined) {
+            throw new CliUsageError("Podaj dokładnie jedną flagę spośród: --slot <N>, --all, --ai-only");
+          }
+          selector = { mode: "ai-only" };
+          break;
+        case "--force":
+          force = true;
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    if (!articleRef) throw new CliUsageError("Wymagana flaga --article <ref> (lub alias --article-id <ref>)");
+    if (!selector) {
+      throw new CliUsageError("Wymagana dokładnie jedna flaga: --slot <1..N>, --all lub --ai-only");
+    }
+
+    return {
+      command: "remove-inline-media",
+      articleRef,
+      selector,
       force,
       json,
     };
@@ -274,7 +588,16 @@ export function parseArgs(argv: string[]): CliArgs {
     for (let i = 0; i < rest.length; i++) {
       const flag = rest[i]!;
       switch (flag) {
+        case "--article":
+          if (articleId !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article lub --article-id");
+          }
+          articleId = articleRefValue(rest[++i], "--article");
+          break;
         case "--article-id":
+          if (articleId !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article lub --article-id");
+          }
           articleId = uuidValue(rest[++i], "--article-id");
           break;
         case "--publish":
@@ -291,12 +614,67 @@ export function parseArgs(argv: string[]): CliArgs {
       }
     }
 
-    if (!articleId) throw new CliUsageError("Wymagana flaga --article-id <uuid>");
+    if (!articleId) throw new CliUsageError("Wymagana flaga --article <ref> (lub --article-id <uuid>)");
 
     return {
       command: "generate-ai-media",
       articleId,
       publish,
+      force,
+      json,
+    };
+  }
+
+  if (command === "regenerate-ai-media") {
+    let articleRef: string | undefined;
+    let target: RegenerateAiTarget | undefined;
+    let promptHint: string | undefined;
+    let count: number | undefined;
+    let force = false;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--article":
+        case "--article-id":
+          if (articleRef !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article lub --article-id");
+          }
+          articleRef = articleRefValue(rest[++i], flag);
+          break;
+        case "--target":
+          target = parseRegenerateTarget(rest[++i]);
+          break;
+        case "--prompt-hint":
+          promptHint = promptHintValue(rest[++i], "--prompt-hint");
+          break;
+        case "--count":
+          count = intValue(rest[++i], "--count", 1, 3);
+          break;
+        case "--force":
+          force = true;
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    if (!articleRef) throw new CliUsageError("Wymagana flaga --article <ref> (lub alias --article-id <ref>)");
+    if (!target) throw new CliUsageError("Wymagana flaga --target <cover|inline:N|all>");
+    if (count !== undefined && target.kind !== "all") {
+      throw new CliUsageError("Flaga --count jest dozwolona wyłącznie dla --target all");
+    }
+
+    return {
+      command: "regenerate-ai-media",
+      articleRef,
+      target,
+      ...(promptHint !== undefined ? { promptHint } : {}),
+      ...(count !== undefined ? { count } : {}),
       force,
       json,
     };
@@ -416,12 +794,19 @@ export interface CliDeps {
   notify?: typeof notify;
   pingHealthcheck?: typeof pingHealthcheck;
   fetchPendingMediaArticles?: typeof fetchPendingMediaArticles;
+  listArticlesForMedia?: typeof listArticlesForMedia;
+  resolveArticleForMedia?: typeof resolveArticleForMedia;
   fetchArticleForMediaAttach?: typeof fetchArticleForMediaAttach;
   updateArticleMedia?: typeof updateArticleMedia;
+  updateArticleMediaContent?: typeof updateArticleMediaContent;
+  validatePressImageUrl?: typeof validatePressImageUrl;
   fetchExternalImageBuffer?: typeof fetchExternalImageBuffer;
   optimizePressImageWebp?: typeof optimizePressImageWebp;
   uploadOptimizedCoverToR2?: typeof uploadOptimizedCoverToR2;
+  uploadOptimizedInlineToR2?: typeof uploadOptimizedInlineToR2;
   generateAiCoverOnly?: typeof generateAiCoverOnly;
+  generateSingleInlineAiImage?: typeof generateSingleInlineAiImage;
+  regenerateAllArticleAiMedia?: typeof regenerateAllArticleAiMedia;
 }
 
 export function resolveEffectiveNotifyMode(
@@ -472,8 +857,13 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         "  preview-prompt --kind gate|editor|r1|r2|r3|triage [--category ...] [--title ...] [--text-file PATH]",
         "  check-env [--json]",
         "  list-pending-media [--limit 1..50] [--json]",
-        '  attach-media --article-id UUID --image-url HTTPS_URL --attribution "<tekst>" --source-page-url HTTPS_URL [--publish] [--force] [--json]',
-        "  generate-ai-media --article-id UUID [--publish] [--force] [--json]",
+        '  list-articles [--status all|published|draft] [--limit 1..50] [--search "<fraza>"] [--json]',
+        "  inspect-media --article <ref> [--json]",
+        '  attach-media --article <ref> --image-url HTTPS_URL --attribution "<tekst>" --source-page-url HTTPS_URL [--clear-inline-ai] [--publish] [--force] [--json]',
+        '  attach-inline-media --article <ref> --image-url HTTPS_URL --attribution "<tekst>" --source-page-url HTTPS_URL [--alt "<opis>"] [--replace <1..N> | --after-section <1..M> | --position auto] [--force] [--json]',
+        "  remove-inline-media --article <ref> (--slot <1..N> | --all | --ai-only) [--force] [--json]",
+        "  generate-ai-media --article <ref> [--publish] [--force] [--json]",
+        '  regenerate-ai-media --article <ref> --target <cover|inline:N|all> [--prompt-hint "<≤200 zn.>"] [--count <1..3>] [--force] [--json]',
       ].join("\n")
     );
     return 0;
@@ -503,12 +893,32 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     return runListPendingMedia(args, env, stdout, deps);
   }
 
+  if (args.command === "list-articles") {
+    return runListArticles(args, env, stdout, deps);
+  }
+
+  if (args.command === "inspect-media") {
+    return runInspectMedia(args, env, stdout, deps);
+  }
+
   if (args.command === "attach-media") {
     return runAttachMedia(args, env, stdout, deps);
   }
 
+  if (args.command === "attach-inline-media") {
+    return runAttachInlineMedia(args, env, stdout, deps);
+  }
+
+  if (args.command === "remove-inline-media") {
+    return runRemoveInlineMedia(args, env, stdout, deps);
+  }
+
   if (args.command === "generate-ai-media") {
     return runGenerateAiMedia(args, env, stdout, deps);
+  }
+
+  if (args.command === "regenerate-ai-media") {
+    return runRegenerateAiMedia(args, env, stdout, deps);
   }
 
   const sendAlert = deps.notify ?? notify;
@@ -764,6 +1174,158 @@ async function runListPendingMedia(
   }
 }
 
+async function runListArticles(
+  args: Extract<CliArgs, { command: "list-articles" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const listArticles = deps.listArticlesForMedia ?? listArticlesForMedia;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const rows = await listArticles(pool, {
+      status: args.status,
+      limit: args.limit,
+      search: args.search,
+    });
+    const items = rows.map((row) => {
+      const inspected = inspectArticleMediaHtml(row.text_content ?? "");
+      const inlineAiCount = inspected.figures.filter((f) => f.kind === "ai").length;
+      const inlinePressCount = inspected.figures.filter((f) => f.kind === "press").length;
+      const hasCover = Boolean(row.image_url && row.image_url.trim().length > 0);
+      return {
+        id: row.id,
+        article_no: row.article_no,
+        slug: row.slug,
+        title: row.title,
+        status: row.status,
+        media_status: row.media_status,
+        needs_human_check: row.needs_human_check,
+        has_cover: hasCover,
+        image_url: row.image_url,
+        image_attribution: row.image_attribution,
+        inline_count: inspected.figures.length,
+        inline_ai_count: inlineAiCount,
+        inline_press_count: inlinePressCount,
+        category_name: row.category_name,
+        published_at: row.published_at,
+        created_at: row.created_at,
+      };
+    });
+
+    if (args.json) {
+      stdout(JSON.stringify({ ok: true, command: "list-articles", count: items.length, items }));
+    } else if (items.length === 0) {
+      stdout("Brak artykułów spełniających kryteria.");
+    } else {
+      stdout(
+        items
+          .map(
+            (item) =>
+              `#${item.article_no} | ${item.status} | ${item.media_status ?? "-"} | cover=${item.has_cover ? "yes" : "no"} | inline=${item.inline_count}(ai:${item.inline_ai_count},press:${item.inline_press_count}) | ${item.slug ?? "-"} | ${item.title}`
+          )
+          .join("\n")
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function runInspectMedia(
+  args: Extract<CliArgs, { command: "inspect-media" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const resolveArticle = deps.resolveArticleForMedia ?? resolveArticleForMedia;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const resolved = await resolveArticle(pool, args.articleRef);
+    if (!resolved.ok) {
+      return emitMediaError(stdout, args.json, formatArticleResolveError(resolved), env, 2);
+    }
+
+    const row = resolved.article;
+    const inspected = inspectArticleMediaHtml(row.text_content ?? "");
+    const metaByUrl = new Map<string, string>();
+    for (const entry of row.inline_media_meta) {
+      metaByUrl.set(entry.url.trim(), entry.source_page_url);
+    }
+
+    const article = {
+      id: row.id,
+      article_no: row.article_no,
+      slug: row.slug,
+      title: row.title,
+      status: row.status,
+      media_status: row.media_status,
+      needs_human_check: row.needs_human_check,
+      category_name: row.category_name,
+      published_at: row.published_at,
+      created_at: row.created_at,
+    };
+
+    const cover = {
+      url: row.image_url,
+      kind: resolveCoverKind(row.image_url, row.image_attribution, row.media_status),
+      attribution: row.image_attribution,
+      source_page_url: row.image_source_url,
+    };
+
+    const inline = inspected.figures.map((fig) => ({
+      ...fig,
+      source_page_url: metaByUrl.get(fig.src.trim()) ?? null,
+    }));
+
+    const sections = inspected.sections;
+    const inlineMediaMeta = row.inline_media_meta;
+
+    if (args.json) {
+      stdout(
+        JSON.stringify({
+          ok: true,
+          command: "inspect-media",
+          article,
+          cover,
+          inline,
+          sections,
+          inline_media_meta: inlineMediaMeta,
+        })
+      );
+    } else {
+      const lines = [
+        `#${article.article_no} (${article.id}) | ${article.status} | media_status=${article.media_status ?? "-"} | ${article.title}`,
+        `Cover [${cover.kind}]: ${cover.url ?? "(brak)"}${cover.attribution ? ` | ${cover.attribution}` : ""}`,
+        `Inline (${inline.length}):`,
+        ...inline.map(
+          (fig) =>
+            `  [${fig.slot}] ${fig.kind} | ${fig.width ?? "?"}x${fig.height ?? "?"} | ${fig.nearestHeading || "-"} | ${fig.src}`
+        ),
+        `Sections (${sections.length}):`,
+        ...sections.map((sec) => `  [${sec.index}] ${sec.heading}`),
+      ];
+      stdout(lines.join("\n"));
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
 async function runAttachMedia(
   args: Extract<CliArgs, { command: "attach-media" }>,
   env: NodeJS.ProcessEnv,
@@ -771,8 +1333,6 @@ async function runAttachMedia(
   deps: CliDeps
 ): Promise<number> {
   const makePool = deps.createPool ?? createPool;
-  const fetchArticle = deps.fetchArticleForMediaAttach ?? fetchArticleForMediaAttach;
-  const updateMedia = deps.updateArticleMedia ?? updateArticleMedia;
   const fetchImage = deps.fetchExternalImageBuffer ?? fetchExternalImageBuffer;
   const optimizeImage = deps.optimizePressImageWebp ?? optimizePressImageWebp;
   const uploadCover = deps.uploadOptimizedCoverToR2 ?? uploadOptimizedCoverToR2;
@@ -781,8 +1341,13 @@ async function runAttachMedia(
   try {
     const dbUrl = requireDbUrl(env);
     pool = makePool(dbUrl);
-    const article = await fetchArticle(pool, args.articleId);
-    const stateError = validateArticleForMediaAttach(article, {
+    const resolved = await resolveArticleWithCompat(pool, args.articleId, deps);
+    if (!resolved.ok) {
+      return emitMediaError(stdout, args.json, formatArticleResolveError(resolved), env, 2);
+    }
+
+    const article = resolved.article;
+    const stateError = validateArticleForMediaMutation(article, {
       publish: args.publish,
       force: args.force,
     });
@@ -792,30 +1357,53 @@ async function runAttachMedia(
 
     const rawBuffer = await fetchImage(args.imageUrl);
     const optimized = await optimizeImage(rawBuffer);
-    const coverSlug = article!.slug?.trim() || article!.id;
+    const coverSlug = article.slug?.trim() || article.id;
     const uploaded = await uploadCover(optimized.buffer, {
       slug: coverSlug,
       r2: r2ConfigFromEnv(env),
     });
 
-    const updated = await updateMedia(pool, {
-      articleId: args.articleId,
-      imageUrl: uploaded.url,
-      imageAttribution: args.attribution,
-      imageSourceUrl: args.sourcePageUrl,
-      mediaStatus: "ready",
-      publish: args.publish,
-    });
+    let clearedInlineAiCount = 0;
+    let nextTextContent: string | undefined;
+    let nextInlineMediaMeta: InlineMediaMetaEntry[] | undefined;
+
+    if (args.clearInlineAi) {
+      const removed = removeInlineFigures(article.text_content ?? "", { mode: "ai-only" });
+      clearedInlineAiCount = removed.removedCount;
+      if (removed.removedCount > 0) {
+        nextTextContent = removed.html;
+        nextInlineMediaMeta = reconcileInlineMediaMeta(article.inline_media_meta, removed.html);
+      }
+    }
+
+    const updated = await persistCoverMediaWithCompat(
+      pool,
+      {
+        articleId: article.id,
+        imageUrl: uploaded.url,
+        imageAttribution: args.attribution,
+        imageSourceUrl: args.sourcePageUrl,
+        mediaStatus: "ready",
+        ...(nextTextContent !== undefined ? { textContent: nextTextContent } : {}),
+        ...(nextInlineMediaMeta !== undefined ? { inlineMediaMeta: nextInlineMediaMeta } : {}),
+        publish: args.publish,
+      },
+      Boolean(args.clearInlineAi),
+      deps
+    );
     if (!updated) {
       throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
     }
+
+    const articleSummary = toArticleMediaSummary(updated, article.article_no);
 
     if (args.json) {
       stdout(
         JSON.stringify({
           ok: true,
           command: "attach-media",
-          article: updated,
+          article: articleSummary,
+          clearedInlineAiCount,
           image: {
             key: uploaded.key,
             url: uploaded.url,
@@ -829,7 +1417,274 @@ async function runAttachMedia(
       );
     } else {
       stdout(
-        `OK attach-media id=${updated.id} status=${updated.status} media_status=${updated.media_status ?? "-"} needs_human_check=${updated.needs_human_check} url=${uploaded.url} (${optimized.width}x${optimized.height}, ${optimized.bytes} B, q${optimized.quality})`
+        `OK attach-media #${articleSummary.article_no} id=${articleSummary.id} status=${articleSummary.status} media_status=${articleSummary.media_status ?? "-"} needs_human_check=${articleSummary.needs_human_check} cleared_inline_ai=${clearedInlineAiCount} url=${uploaded.url} (${optimized.width}x${optimized.height}, ${optimized.bytes} B, q${optimized.quality})`
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function runAttachInlineMedia(
+  args: Extract<CliArgs, { command: "attach-inline-media" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const resolveArticle = deps.resolveArticleForMedia ?? resolveArticleForMedia;
+  const updateContent = deps.updateArticleMediaContent ?? updateArticleMediaContent;
+  const fetchImage = deps.fetchExternalImageBuffer ?? fetchExternalImageBuffer;
+  const optimizeImage = deps.optimizePressImageWebp ?? optimizePressImageWebp;
+  const uploadInline = deps.uploadOptimizedInlineToR2 ?? uploadOptimizedInlineToR2;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const resolved = await resolveArticle(pool, args.articleRef);
+    if (!resolved.ok) {
+      return emitMediaError(stdout, args.json, formatArticleResolveError(resolved), env, 2);
+    }
+
+    const article = resolved.article;
+    const stateError = validateArticleForMediaMutation(article, {
+      publish: false,
+      force: args.force,
+    });
+    if (stateError) {
+      return emitMediaError(stdout, args.json, stateError, env, 2);
+    }
+
+    // Fail-fast walidacja slotu/sekcji/miejsca wstawienia PRZED pobraniem z sieci i uploadem na R2.
+    const currentHtml = article.text_content ?? "";
+    const inspected = inspectArticleMediaHtml(currentHtml);
+    let plannedSlotIndex: number;
+    let targetSectionHeading = "";
+
+    if (args.placement.mode === "replace") {
+      if (args.placement.slot > inspected.figures.length) {
+        return emitMediaError(
+          stdout,
+          args.json,
+          `Slot inline #${args.placement.slot} nie istnieje (artykuł zawiera ${inspected.figures.length} zdjęć inline)`,
+          env,
+          2
+        );
+      }
+      plannedSlotIndex = args.placement.slot;
+      targetSectionHeading = inspected.figures[args.placement.slot - 1]!.nearestHeading;
+    } else {
+      if (args.placement.mode === "after-section" && args.placement.sectionIndex > inspected.sections.length) {
+        return emitMediaError(
+          stdout,
+          args.json,
+          `Sekcja #${args.placement.sectionIndex} nie istnieje (artykuł zawiera ${inspected.sections.length} nagłówków h2)`,
+          env,
+          2
+        );
+      }
+
+      const previewPlacement: InlineInsertPlacement = args.placement;
+      const previewUrl = "https://preview.invalid/slot-check.webp";
+      let previewHtml: string;
+      try {
+        previewHtml = insertInlineFigure(currentHtml, previewPlacement, {
+          src: previewUrl,
+          alt: "slot-check",
+          width: 1200,
+          height: 675,
+          kind: "press",
+        });
+      } catch (error) {
+        return emitMediaError(stdout, args.json, error, env, 2);
+      }
+
+      const previewFigure = inspectArticleMediaHtml(previewHtml).figures.find(
+        (fig) => fig.src === previewUrl
+      );
+      plannedSlotIndex = previewFigure?.slot ?? inspected.figures.length + 1;
+      targetSectionHeading =
+        (args.placement.mode === "after-section"
+          ? inspected.sections[args.placement.sectionIndex - 1]?.heading
+          : undefined) ||
+        previewFigure?.nearestHeading ||
+        "";
+    }
+
+    if (deps.validatePressImageUrl) {
+      await deps.validatePressImageUrl(args.imageUrl);
+    }
+    const rawBuffer = await fetchImage(args.imageUrl);
+    const optimized = await optimizeImage(rawBuffer);
+    const inlineSlug = article.slug?.trim() || article.id;
+    const uploaded = await uploadInline(optimized.buffer, {
+      slug: inlineSlug,
+      slotIndex: plannedSlotIndex,
+      r2: r2ConfigFromEnv(env),
+    });
+
+    const resolvedAlt =
+      args.alt ??
+      buildInlineImageAlt({
+        title: article.title,
+        sectionHeading: targetSectionHeading,
+        slotIndex: plannedSlotIndex,
+      });
+
+    const figureSpec: InlineFigureSpec = {
+      src: uploaded.url,
+      alt: resolvedAlt,
+      width: optimized.width,
+      height: optimized.height,
+      kind: "press",
+      caption: args.attribution,
+    };
+
+    const nextHtml =
+      args.placement.mode === "replace"
+        ? replaceInlineFigure(currentHtml, args.placement.slot, figureSpec)
+        : insertInlineFigure(currentHtml, args.placement, figureSpec);
+
+    const finalFigures = inspectArticleMediaHtml(nextHtml).figures;
+    const finalSlot =
+      args.placement.mode === "replace"
+        ? args.placement.slot
+        : (finalFigures.find((fig) => fig.src.trim() === uploaded.url.trim())?.slot ?? plannedSlotIndex);
+
+    const newMetaEntry: InlineMediaMetaEntry = {
+      r2_key: uploaded.key,
+      url: uploaded.url,
+      attribution: args.attribution,
+      source_page_url: args.sourcePageUrl,
+      attached_at: new Date().toISOString(),
+    };
+    const mergedMeta = [
+      ...article.inline_media_meta.filter((entry) => entry.url.trim() !== uploaded.url.trim()),
+      newMetaEntry,
+    ];
+    const reconciledMeta = reconcileInlineMediaMeta(mergedMeta, nextHtml);
+
+    const updated = await updateContent(pool, {
+      articleId: article.id,
+      textContent: nextHtml,
+      inlineMediaMeta: reconciledMeta,
+    });
+    if (!updated) {
+      throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
+    }
+
+    const articleSummary = toArticleMediaSummary(updated, article.article_no);
+
+    if (args.json) {
+      stdout(
+        JSON.stringify({
+          ok: true,
+          command: "attach-inline-media",
+          article: articleSummary,
+          mode: args.placement.mode,
+          slot: finalSlot,
+          image: {
+            key: uploaded.key,
+            url: uploaded.url,
+            width: optimized.width,
+            height: optimized.height,
+            bytes: optimized.bytes,
+            quality: optimized.quality,
+            contentHash8: uploaded.contentHash8,
+          },
+          inlineCount: finalFigures.length,
+        })
+      );
+    } else {
+      stdout(
+        `OK attach-inline-media #${articleSummary.article_no} mode=${args.placement.mode} slot=${finalSlot} inlineCount=${finalFigures.length} url=${uploaded.url} (${optimized.width}x${optimized.height}, ${optimized.bytes} B, q${optimized.quality})`
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function runRemoveInlineMedia(
+  args: Extract<CliArgs, { command: "remove-inline-media" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const resolveArticle = deps.resolveArticleForMedia ?? resolveArticleForMedia;
+  const updateContent = deps.updateArticleMediaContent ?? updateArticleMediaContent;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const resolved = await resolveArticle(pool, args.articleRef);
+    if (!resolved.ok) {
+      return emitMediaError(stdout, args.json, formatArticleResolveError(resolved), env, 2);
+    }
+
+    const article = resolved.article;
+    const stateError = validateArticleForMediaMutation(article, {
+      publish: false,
+      force: args.force,
+    });
+    if (stateError) {
+      return emitMediaError(stdout, args.json, stateError, env, 2);
+    }
+
+    const currentHtml = article.text_content ?? "";
+    if (args.selector.mode === "slot") {
+      const inspected = inspectArticleMediaHtml(currentHtml);
+      if (args.selector.slot > inspected.figures.length) {
+        return emitMediaError(
+          stdout,
+          args.json,
+          `Slot inline #${args.selector.slot} nie istnieje (artykuł zawiera ${inspected.figures.length} zdjęć inline)`,
+          env,
+          2
+        );
+      }
+    }
+
+    const removed = removeInlineFigures(currentHtml, args.selector);
+    const reconciledMeta = reconcileInlineMediaMeta(article.inline_media_meta, removed.html);
+    const remainingInlineCount = inspectArticleMediaHtml(removed.html).figures.length;
+
+    let articleSummary = toArticleMediaSummary(article, article.article_no);
+    if (removed.removedCount > 0) {
+      const updated = await updateContent(pool, {
+        articleId: article.id,
+        textContent: removed.html,
+        inlineMediaMeta: reconciledMeta,
+      });
+      if (!updated) {
+        throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
+      }
+      articleSummary = toArticleMediaSummary(updated, article.article_no);
+    }
+
+    if (args.json) {
+      stdout(
+        JSON.stringify({
+          ok: true,
+          command: "remove-inline-media",
+          article: articleSummary,
+          mode: args.selector.mode,
+          removedCount: removed.removedCount,
+          remainingInlineCount,
+        })
+      );
+    } else {
+      stdout(
+        `OK remove-inline-media #${articleSummary.article_no} mode=${args.selector.mode} removed=${removed.removedCount} remaining=${remainingInlineCount}`
       );
     }
     return 0;
@@ -847,16 +1702,19 @@ async function runGenerateAiMedia(
   deps: CliDeps
 ): Promise<number> {
   const makePool = deps.createPool ?? createPool;
-  const fetchArticle = deps.fetchArticleForMediaAttach ?? fetchArticleForMediaAttach;
-  const updateMedia = deps.updateArticleMedia ?? updateArticleMedia;
   const generateAiCover = deps.generateAiCoverOnly ?? generateAiCoverOnly;
   let pool: Pool | null = null;
 
   try {
     const dbUrl = requireDbUrl(env);
     pool = makePool(dbUrl);
-    const article = await fetchArticle(pool, args.articleId);
-    const stateError = validateArticleForMediaAttach(article, {
+    const resolved = await resolveArticleWithCompat(pool, args.articleId, deps);
+    if (!resolved.ok) {
+      return emitMediaError(stdout, args.json, formatArticleResolveError(resolved), env, 2);
+    }
+
+    const article = resolved.article;
+    const stateError = validateArticleForMediaMutation(article, {
       publish: args.publish,
       force: args.force,
     });
@@ -864,34 +1722,41 @@ async function runGenerateAiMedia(
       return emitMediaError(stdout, args.json, stateError, env, 2);
     }
 
-    const coverSlug = article!.slug?.trim() || article!.id;
+    const coverSlug = article.slug?.trim() || article.id;
     const generated = await generateAiCover({
       slug: coverSlug,
-      title: article!.title,
-      category: resolveArticleCategory(article!.category_name),
-      techSummary: extractTechSummary(article!.tech_summary),
+      title: article.title,
+      category: resolveArticleCategory(article.category_name),
+      techSummary: extractTechSummary(article.tech_summary),
       image: imageConfigFromEnv(env),
       r2: r2ConfigFromEnv(env),
     });
 
-    const updated = await updateMedia(pool, {
-      articleId: args.articleId,
-      imageUrl: generated.url,
-      imageAttribution: null,
-      imageSourceUrl: null,
-      mediaStatus: "ai",
-      publish: args.publish,
-    });
+    const updated = await persistCoverMediaWithCompat(
+      pool,
+      {
+        articleId: article.id,
+        imageUrl: generated.url,
+        imageAttribution: null,
+        imageSourceUrl: null,
+        mediaStatus: "ai",
+        publish: args.publish,
+      },
+      false,
+      deps
+    );
     if (!updated) {
       throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
     }
+
+    const articleSummary = toArticleMediaSummary(updated, article.article_no);
 
     if (args.json) {
       stdout(
         JSON.stringify({
           ok: true,
           command: "generate-ai-media",
-          article: updated,
+          article: articleSummary,
           image: {
             key: generated.key,
             url: generated.url,
@@ -903,7 +1768,7 @@ async function runGenerateAiMedia(
       );
     } else {
       stdout(
-        `OK generate-ai-media id=${updated.id} status=${updated.status} media_status=${updated.media_status ?? "-"} needs_human_check=${updated.needs_human_check} provider=${generated.provider} url=${generated.url} (${generated.bytes} B)`
+        `OK generate-ai-media #${articleSummary.article_no} id=${articleSummary.id} status=${articleSummary.status} media_status=${articleSummary.media_status ?? "-"} needs_human_check=${articleSummary.needs_human_check} provider=${generated.provider} url=${generated.url} (${generated.bytes} B)`
       );
     }
     return 0;
@@ -914,13 +1779,338 @@ async function runGenerateAiMedia(
   }
 }
 
-function validateArticleForMediaAttach(
-  article: ArticleForMediaAttachRow | null,
+async function runRegenerateAiMedia(
+  args: Extract<CliArgs, { command: "regenerate-ai-media" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const resolveArticle = deps.resolveArticleForMedia ?? resolveArticleForMedia;
+  const updateContent = deps.updateArticleMediaContent ?? updateArticleMediaContent;
+  const generateAiCover = deps.generateAiCoverOnly ?? generateAiCoverOnly;
+  const generateSingleInline = deps.generateSingleInlineAiImage ?? generateSingleInlineAiImage;
+  const regenerateAll = deps.regenerateAllArticleAiMedia ?? regenerateAllArticleAiMedia;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const resolved = await resolveArticle(pool, args.articleRef);
+    if (!resolved.ok) {
+      return emitMediaError(stdout, args.json, formatArticleResolveError(resolved), env, 2);
+    }
+
+    const article = resolved.article;
+    const stateError = validateArticleForMediaMutation(article, {
+      publish: false,
+      force: args.force,
+    });
+    if (stateError) {
+      return emitMediaError(stdout, args.json, stateError, env, 2);
+    }
+
+    const currentHtml = article.text_content ?? "";
+    if (args.target.kind === "inline") {
+      const inspected = inspectArticleMediaHtml(currentHtml);
+      if (args.target.slot > inspected.figures.length) {
+        return emitMediaError(
+          stdout,
+          args.json,
+          `Slot inline #${args.target.slot} nie istnieje (artykuł zawiera ${inspected.figures.length} zdjęć inline)`,
+          env,
+          2
+        );
+      }
+    }
+
+    const slug = article.slug?.trim() || article.id;
+    const category = resolveArticleCategory(article.category_name);
+    const techSummary = extractTechSummary(article.tech_summary);
+    const image = imageConfigFromEnv(env);
+    const r2 = r2ConfigFromEnv(env);
+
+    if (args.target.kind === "cover") {
+      const generated = await generateAiCover({
+        slug,
+        title: article.title,
+        category,
+        techSummary,
+        promptHint: args.promptHint ?? null,
+        image,
+        r2,
+      });
+
+      const updated = await updateContent(pool, {
+        articleId: article.id,
+        imageUrl: generated.url,
+        imageAttribution: null,
+        imageSourceUrl: null,
+        mediaStatus: "ai",
+      });
+      if (!updated) {
+        throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
+      }
+
+      const articleSummary = toArticleMediaSummary(updated, article.article_no);
+      const coverPayload = {
+        key: generated.key,
+        url: generated.url,
+        bytes: generated.bytes,
+        contentHash8: generated.contentHash8,
+      };
+
+      if (args.json) {
+        stdout(
+          JSON.stringify({
+            ok: true,
+            command: "regenerate-ai-media",
+            target: args.target.raw,
+            article: articleSummary,
+            provider: generated.provider,
+            cover: coverPayload,
+          })
+        );
+      } else {
+        stdout(
+          `OK regenerate-ai-media #${articleSummary.article_no} target=cover provider=${generated.provider} url=${generated.url} (${generated.bytes} B)`
+        );
+      }
+      return 0;
+    }
+
+    if (args.target.kind === "inline") {
+      const ctx = extractInlineSlotContext(currentHtml, args.target.slot);
+      const generated = await generateSingleInline({
+        slug,
+        title: article.title,
+        category,
+        slotIndex: args.target.slot,
+        sectionHeading: ctx.sectionHeading,
+        sectionExcerpt: ctx.sectionExcerpt,
+        techSummary,
+        promptHint: args.promptHint ?? null,
+        image,
+        r2,
+      });
+
+      const nextHtml = replaceInlineFigure(currentHtml, args.target.slot, {
+        src: generated.url,
+        alt: generated.alt,
+        width: generated.width,
+        height: generated.height,
+        kind: "ai",
+        caption: null,
+      });
+      const reconciledMeta = reconcileInlineMediaMeta(article.inline_media_meta, nextHtml);
+
+      const updated = await updateContent(pool, {
+        articleId: article.id,
+        textContent: nextHtml,
+        inlineMediaMeta: reconciledMeta,
+      });
+      if (!updated) {
+        throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
+      }
+
+      const articleSummary = toArticleMediaSummary(updated, article.article_no);
+      const inlinePayload = [
+        {
+          slot: args.target.slot,
+          key: generated.key,
+          url: generated.url,
+          width: generated.width,
+          height: generated.height,
+          bytes: generated.bytes,
+          contentHash8: generated.contentHash8,
+          alt: generated.alt,
+        },
+      ];
+
+      if (args.json) {
+        stdout(
+          JSON.stringify({
+            ok: true,
+            command: "regenerate-ai-media",
+            target: args.target.raw,
+            article: articleSummary,
+            provider: generated.provider,
+            inline: inlinePayload,
+          })
+        );
+      } else {
+        stdout(
+          `OK regenerate-ai-media #${articleSummary.article_no} target=${args.target.raw} provider=${generated.provider} url=${generated.url} (${generated.bytes} B)`
+        );
+      }
+      return 0;
+    }
+
+    // target.kind === "all"
+    const regenerated = await regenerateAll({
+      slug,
+      title: article.title,
+      category,
+      textContent: currentHtml,
+      techSummary,
+      count: args.count,
+      promptHint: args.promptHint ?? null,
+      image,
+      r2,
+    });
+
+    const updated = await updateContent(pool, {
+      articleId: article.id,
+      imageUrl: regenerated.cover.url,
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: "ai",
+      textContent: regenerated.textContent,
+      inlineMediaMeta: [],
+    });
+    if (!updated) {
+      throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
+    }
+
+    const articleSummary = toArticleMediaSummary(updated, article.article_no);
+    const coverPayload = {
+      key: regenerated.cover.key,
+      url: regenerated.cover.url,
+      bytes: regenerated.cover.bytes,
+      contentHash8: regenerated.cover.contentHash8,
+    };
+    const inlinePayload = regenerated.inline.map((item) => ({
+      slot: item.slotIndex,
+      key: item.key,
+      url: item.url,
+      width: item.width,
+      height: item.height,
+      bytes: item.bytes,
+      contentHash8: item.contentHash8,
+      alt: item.alt,
+    }));
+
+    if (args.json) {
+      stdout(
+        JSON.stringify({
+          ok: true,
+          command: "regenerate-ai-media",
+          target: args.target.raw,
+          article: articleSummary,
+          provider: regenerated.provider,
+          cover: coverPayload,
+          inline: inlinePayload,
+        })
+      );
+    } else {
+      stdout(
+        `OK regenerate-ai-media #${articleSummary.article_no} target=all provider=${regenerated.provider} cover=${regenerated.cover.url} inline=${inlinePayload.length}`
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function resolveArticleWithCompat(
+  pool: Pool,
+  ref: string,
+  deps: CliDeps
+): Promise<ResolveArticleForMediaResult> {
+  if (deps.resolveArticleForMedia) {
+    return deps.resolveArticleForMedia(pool, ref);
+  }
+  if (deps.fetchArticleForMediaAttach) {
+    const legacy = await deps.fetchArticleForMediaAttach(pool, ref);
+    if (!legacy) return { ok: false, reason: "not_found" };
+    return {
+      ok: true,
+      article: adaptLegacyArticleForMedia(legacy),
+    };
+  }
+  return resolveArticleForMedia(pool, ref);
+}
+
+function adaptLegacyArticleForMedia(row: ArticleForMediaAttachRow): ArticleForMediaRow {
+  return {
+    id: row.id,
+    article_no: 0,
+    slug: row.slug,
+    title: row.title,
+    source_url: row.source_url,
+    status: row.status,
+    media_status: row.media_status,
+    needs_human_check: row.needs_human_check,
+    image_url: null,
+    image_attribution: null,
+    image_source_url: null,
+    inline_media_meta: [],
+    text_content: null,
+    tech_summary: row.tech_summary,
+    category_id: row.category_id,
+    category_name: row.category_name,
+    category_slug: null,
+    published_at: null,
+    created_at: new Date(0),
+  };
+}
+
+async function persistCoverMediaWithCompat(
+  pool: Pool,
+  input: {
+    articleId: string;
+    imageUrl: string | null;
+    imageAttribution: string | null;
+    imageSourceUrl: string | null;
+    mediaStatus: MediaStatus | null;
+    textContent?: string | null;
+    inlineMediaMeta?: InlineMediaMetaEntry[];
+    publish?: boolean;
+  },
+  requireContentUpdate: boolean,
+  deps: CliDeps
+) {
+  if (requireContentUpdate || deps.updateArticleMediaContent) {
+    const updateContent = deps.updateArticleMediaContent ?? updateArticleMediaContent;
+    return updateContent(pool, input);
+  }
+  if (deps.updateArticleMedia) {
+    return deps.updateArticleMedia(pool, {
+      articleId: input.articleId,
+      imageUrl: input.imageUrl,
+      imageAttribution: input.imageAttribution,
+      imageSourceUrl: input.imageSourceUrl,
+      mediaStatus: input.mediaStatus,
+      publish: input.publish,
+    });
+  }
+  return updateArticleMediaContent(pool, input);
+}
+
+function formatArticleResolveError(
+  result: Extract<ResolveArticleForMediaResult, { ok: false }>
+): string {
+  if (result.reason === "ambiguous") {
+    const matches = (result.matches ?? [])
+      .map((m) => `#${m.article_no} (${m.id.slice(0, 8)}…, ${m.slug ?? "-"}: ${m.title})`)
+      .join("; ");
+    return matches
+      ? `Niejednoznaczna referencja artykułu — pasuje wiele wpisów: ${matches}`
+      : "Niejednoznaczna referencja artykułu — podaj pełny UUID, numer #article_no lub dokładny slug";
+  }
+  if (result.reason === "invalid") {
+    return "Nieprawidłowa referencja artykułu (podaj UUID, #numer, prefiks UUID ≥8 hex lub slug)";
+  }
+  return "Nie znaleziono artykułu dla podanej referencji";
+}
+
+function validateArticleForMediaMutation(
+  article: Pick<ArticleForMediaRow, "status" | "slug" | "category_id">,
   opts: { publish: boolean; force: boolean }
 ): string | null {
-  if (!article) {
-    return "Nie znaleziono artykułu o podanym --article-id";
-  }
   if (article.status === "rejected") {
     return "Odmowa: nie wolno modyfikować odrzuconego artykułu (status=rejected)";
   }
@@ -936,6 +2126,49 @@ function validateArticleForMediaAttach(
     }
   }
   return null;
+}
+
+function resolveCoverKind(
+  imageUrl: string | null,
+  imageAttribution: string | null,
+  mediaStatus: MediaStatus | null
+): "press" | "ai" | "default" | "missing" {
+  const url = imageUrl?.trim() ?? "";
+  if (!url) return "missing";
+  if (url.includes("/defaults/") || mediaStatus === "default") return "default";
+  if ((imageAttribution && imageAttribution.trim().length > 0) || mediaStatus === "ready") {
+    return "press";
+  }
+  return "ai";
+}
+
+function toArticleMediaSummary(
+  row: {
+    id: string;
+    article_no?: number;
+    slug: string | null;
+    status: ArticleStatus;
+    image_url: string | null;
+    image_attribution: string | null;
+    image_source_url: string | null;
+    media_status: MediaStatus | null;
+    needs_human_check: boolean;
+    published_at: Date | null;
+  },
+  fallbackArticleNo: number
+) {
+  return {
+    id: row.id,
+    article_no: row.article_no ?? fallbackArticleNo,
+    slug: row.slug,
+    status: row.status,
+    image_url: row.image_url,
+    image_attribution: row.image_attribution,
+    image_source_url: row.image_source_url,
+    media_status: row.media_status,
+    needs_human_check: row.needs_human_check,
+    published_at: row.published_at,
+  };
 }
 
 function requireDbUrl(env: NodeJS.ProcessEnv): string {
@@ -967,6 +2200,25 @@ function imageConfigFromEnv(env: NodeJS.ProcessEnv): ImageGenerationConfig {
     }
     timeoutMs = parsed;
   }
+  let minImages: number | undefined;
+  if (env.ARTICLE_IMAGES_MIN && env.ARTICLE_IMAGES_MIN.trim() !== "") {
+    const parsed = Number(env.ARTICLE_IMAGES_MIN.trim());
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3) {
+      throw new Error(`Nieprawidłowy ARTICLE_IMAGES_MIN: ${env.ARTICLE_IMAGES_MIN}`);
+    }
+    minImages = parsed;
+  }
+  let maxImages: number | undefined;
+  if (env.ARTICLE_IMAGES_MAX && env.ARTICLE_IMAGES_MAX.trim() !== "") {
+    const parsed = Number(env.ARTICLE_IMAGES_MAX.trim());
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3) {
+      throw new Error(`Nieprawidłowy ARTICLE_IMAGES_MAX: ${env.ARTICLE_IMAGES_MAX}`);
+    }
+    maxImages = parsed;
+  }
+  if (minImages !== undefined && maxImages !== undefined && minImages > maxImages) {
+    throw new Error("ARTICLE_IMAGES_MIN nie może przekraczać ARTICLE_IMAGES_MAX");
+  }
   return {
     provider: rawProvider as ImageProvider,
     geminiModel: env.IMAGE_MODEL?.trim() || DEFAULT_GEMINI_IMAGE_MODEL,
@@ -974,6 +2226,8 @@ function imageConfigFromEnv(env: NodeJS.ProcessEnv): ImageGenerationConfig {
     falModel: env.FAL_IMAGE_MODEL?.trim() || DEFAULT_FAL_IMAGE_MODEL,
     falApiKey: env.FAL_API_KEY ?? "",
     timeoutMs,
+    ...(minImages !== undefined ? { minImages } : {}),
+    ...(maxImages !== undefined ? { maxImages } : {}),
   };
 }
 
@@ -1008,10 +2262,12 @@ function collectCliSecrets(env: NodeJS.ProcessEnv): string[] {
     env.HEALTHCHECKS_PING_URL,
     env.COMPLETION_WEBHOOK_SECRET,
     env.COMPLETION_WEBHOOK_BEARER_TOKEN,
+    env.CF_CACHE_PURGE_TOKEN,
   ];
-  if (env.DIRECT_DATABASE_URL) {
+  for (const dbUrl of [env.DIRECT_DATABASE_URL, env.DATABASE_URL]) {
+    if (!dbUrl) continue;
     try {
-      const parsed = new URL(env.DIRECT_DATABASE_URL);
+      const parsed = new URL(dbUrl);
       if (parsed.password) secrets.push(decodeURIComponent(parsed.password), parsed.password);
     } catch {
       // Nieparsowalny URL zostanie zredagowany wzorcem Basic Auth.
@@ -1051,6 +2307,94 @@ function uuidValue(raw: string | undefined, flag: string): string {
   return v;
 }
 
+function articleRefValue(raw: string | undefined, flag: string): string {
+  const v = value(raw, flag).trim();
+  if (v.length === 0) {
+    throw new CliUsageError(`${flag} nie może być pusty`);
+  }
+  if (v.length > MAX_ARTICLE_REF_LENGTH) {
+    throw new CliUsageError(`${flag} może mieć maksymalnie ${MAX_ARTICLE_REF_LENGTH} znaków`);
+  }
+  if (/[\s\u0000-\u001f\u007f]/.test(v)) {
+    throw new CliUsageError(`${flag} nie może zawierać białych znaków ani znaków kontrolnych`);
+  }
+  return v;
+}
+
+function positiveIntValue(raw: string | undefined, flag: string): number {
+  const v = value(raw, flag).trim();
+  if (!/^[1-9][0-9]*$/.test(v)) {
+    throw new CliUsageError(`${flag} musi być dodatnią liczbą całkowitą (>= 1)`);
+  }
+  const parsed = Number(v);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new CliUsageError(`${flag} musi być dodatnią liczbą całkowitą (>= 1)`);
+  }
+  return parsed;
+}
+
+function safePlainTextValue(raw: string | undefined, flag: string, maxLength: number): string {
+  const rawVal = value(raw, flag);
+  if (/[\u0000-\u001f\u007f]/.test(rawVal)) {
+    throw new CliUsageError(`${flag} nie może zawierać znaków kontrolnych`);
+  }
+  const v = rawVal.trim();
+  if (v.length === 0) {
+    throw new CliUsageError(`${flag} nie może być pusty`);
+  }
+  if (v.length > maxLength) {
+    throw new CliUsageError(`${flag} może mieć maksymalnie ${maxLength} znaków`);
+  }
+  if (/[<>]/.test(v)) {
+    throw new CliUsageError(`${flag} nie może zawierać znaków HTML (< ani >)`);
+  }
+  return v;
+}
+
+function promptHintValue(raw: string | undefined, flag: string): string {
+  const rawVal = value(raw, flag);
+  if (/[\u0000-\u001f\u007f]/.test(rawVal)) {
+    throw new CliUsageError(`${flag} nie może zawierać znaków kontrolnych`);
+  }
+  const v = rawVal.replace(/\s+/g, " ").trim();
+  if (v.length === 0) {
+    throw new CliUsageError(`${flag} nie może być pusty`);
+  }
+  if (v.length > MAX_PROMPT_HINT_LENGTH) {
+    throw new CliUsageError(`${flag} może mieć maksymalnie ${MAX_PROMPT_HINT_LENGTH} znaków`);
+  }
+  return v;
+}
+
+function searchQueryValue(raw: string | undefined, flag: string): string {
+  const rawVal = value(raw, flag);
+  if (/[\u0000-\u001f\u007f]/.test(rawVal)) {
+    throw new CliUsageError(`${flag} nie może zawierać znaków kontrolnych`);
+  }
+  const v = rawVal.trim();
+  if (v.length === 0) {
+    throw new CliUsageError(`${flag} nie może być pusty`);
+  }
+  if (v.length > MAX_SEARCH_LENGTH) {
+    throw new CliUsageError(`${flag} może mieć maksymalnie ${MAX_SEARCH_LENGTH} znaków`);
+  }
+  return v;
+}
+
+function parseRegenerateTarget(raw: string | undefined): RegenerateAiTarget {
+  const v = value(raw, "--target").trim();
+  if (v === "cover") return { kind: "cover", raw: "cover" };
+  if (v === "all") return { kind: "all", raw: "all" };
+  const match = INLINE_TARGET_RE.exec(v);
+  if (match) {
+    const slot = Number(match[1]);
+    if (Number.isSafeInteger(slot) && slot >= 1) {
+      return { kind: "inline", slot, raw: `inline:${slot}` };
+    }
+  }
+  throw new CliUsageError(`Nieprawidłowy --target: ${v} (dozwolone: cover, all lub inline:<N>)`);
+}
+
 function httpsUrlValue(raw: string | undefined, flag: string): string {
   const v = value(raw, flag).trim();
   let parsed: URL;
@@ -1072,20 +2416,7 @@ function httpsUrlValue(raw: string | undefined, flag: string): string {
 }
 
 function attributionValue(raw: string | undefined, flag: string): string {
-  const v = value(raw, flag).trim();
-  if (v.length === 0) {
-    throw new CliUsageError(`${flag} nie może być pusty`);
-  }
-  if (v.length > MAX_ATTRIBUTION_LENGTH) {
-    throw new CliUsageError(`${flag} może mieć maksymalnie ${MAX_ATTRIBUTION_LENGTH} znaków`);
-  }
-  if (/[<>]/.test(v)) {
-    throw new CliUsageError(`${flag} nie może zawierać znaków HTML (< ani >)`);
-  }
-  if (/[\u0000-\u001f\u007f]/.test(v)) {
-    throw new CliUsageError(`${flag} nie może zawierać znaków kontrolnych`);
-  }
-  return v;
+  return safePlainTextValue(raw, flag, MAX_ATTRIBUTION_LENGTH);
 }
 
 function intValue(raw: string | undefined, flag: string, min: number, max: number): number {

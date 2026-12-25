@@ -6,7 +6,11 @@ import type { RunReport } from "./orchestrator.js";
 import type { runOnce } from "./orchestrator.js";
 import type {
   ArticleForMediaAttachRow,
+  ArticleForMediaRow,
+  ArticleMediaListRow,
   PendingMediaArticleRow,
+  UpdateArticleMediaContentInput,
+  UpdatedArticleMediaContentRow,
   UpdatedArticleMediaRow,
   createPool,
 } from "@kombain/db";
@@ -1521,5 +1525,1203 @@ describe("CLI media — runCli (list-pending-media, attach-media, generate-ai-me
     expect(parsed.ok).toBe(false);
     expect(parsed.code).toBe(1);
     expect(parsed.error).toContain("IMAGE_PROVIDER=off");
+  });
+});
+
+const SAMPLE_HTML_WITH_FIGURES = [
+  "<h2>Konstrukcja napędu</h2>",
+  "<p>Nowy układ napędowy zapewnia większy moment obrotowy w ciężkiej uprawie.</p>",
+  '<figure class="article-inline-figure" data-media-kind="ai"><img src="https://media.kombain.pl/articles/john-deere-9rx-inline-1-aaaaaaaa.webp" alt="Napęd AI" width="1200" height="675" loading="lazy" decoding="async" /></figure>',
+  "<h2>Systemy autonomiczne</h2>",
+  "<p>Kamery stereo i odbiornik RTK pozwalają prowadzić maszynę z dokładnością do 2 cm.</p>",
+  '<figure class="article-inline-figure" data-media-kind="press"><img src="https://media.kombain.pl/articles/john-deere-9rx-inline-2-bbbbbbbb.webp" alt="Kabina 9RX" width="1200" height="675" loading="lazy" decoding="async" /><figcaption>Fot. John Deere (materiały prasowe)</figcaption></figure>',
+  "<p>Źródło: <a href=\"https://example.com/news/9rx\">example.com</a></p>",
+].join("");
+
+function makeFullMediaArticle(overrides: Partial<ArticleForMediaRow> = {}): ArticleForMediaRow {
+  return {
+    id: SAMPLE_UUID,
+    article_no: 14,
+    slug: "john-deere-9rx",
+    title: "John Deere 9RX 830 na testach polowych",
+    source_url: "https://example.com/news/9rx",
+    status: "draft",
+    media_status: "pending_media",
+    needs_human_check: true,
+    image_url: "https://media.kombain.pl/articles/john-deere-9rx-oldcover.webp",
+    image_attribution: null,
+    image_source_url: null,
+    inline_media_meta: [
+      {
+        r2_key: "articles/john-deere-9rx-inline-2-bbbbbbbb.webp",
+        url: "https://media.kombain.pl/articles/john-deere-9rx-inline-2-bbbbbbbb.webp",
+        attribution: "Fot. John Deere (materiały prasowe)",
+        source_page_url: "https://press.deere.com/newsroom/9rx-kabina",
+        attached_at: "2026-12-25T10:00:00.000Z",
+      },
+    ],
+    text_content: SAMPLE_HTML_WITH_FIGURES,
+    tech_summary: { podmiot: "John Deere", technologia: "ciągnik 9RX 830", cel_wdrozenia: "uprawa wielkoobszarowa" },
+    category_id: SAMPLE_CATEGORY_ID,
+    category_name: "Inteligentne Maszyny i Drony",
+    category_slug: "inteligentne-maszyny-i-drony",
+    published_at: null,
+    created_at: new Date("2026-12-25T09:00:00.000Z"),
+    ...overrides,
+  };
+}
+
+function makeUpdatedContentRow(
+  article: ArticleForMediaRow,
+  overrides: Partial<UpdatedArticleMediaContentRow> = {}
+): UpdatedArticleMediaContentRow {
+  return {
+    id: article.id,
+    article_no: article.article_no,
+    slug: article.slug,
+    status: article.status,
+    image_url: article.image_url,
+    image_attribution: article.image_attribution,
+    image_source_url: article.image_source_url,
+    media_status: article.media_status,
+    inline_media_meta: article.inline_media_meta,
+    text_content: article.text_content,
+    needs_human_check: article.needs_human_check,
+    published_at: article.published_at,
+    ...overrides,
+  };
+}
+
+describe("CLI media v2 (MEDIA-5) — parseArgs", () => {
+  it("parsuje list-articles i odrzuca błędne flagi", () => {
+    expect(parseArgs(["list-articles"])).toEqual({
+      command: "list-articles",
+      status: "all",
+      limit: 20,
+      json: false,
+    });
+    expect(
+      parseArgs(["list-articles", "--status", "published", "--limit", "50", "--search", "  Deere  ", "--json"])
+    ).toEqual({
+      command: "list-articles",
+      status: "published",
+      limit: 50,
+      search: "Deere",
+      json: true,
+    });
+    expect(() => parseArgs(["list-articles", "--status", "rejected"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["list-articles", "--limit", "0"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["list-articles", "--limit", "51"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["list-articles", "--search", "   "])).toThrow(CliUsageError);
+    expect(() => parseArgs(["list-articles", "--search", "abc\ndef"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["list-articles", "--unknown"])).toThrow(CliUsageError);
+  });
+
+  it("parsuje inspect-media z --article i aliasem --article-id", () => {
+    expect(parseArgs(["inspect-media", "--article", "#14", "--json"])).toEqual({
+      command: "inspect-media",
+      articleRef: "#14",
+      json: true,
+    });
+    expect(parseArgs(["inspect-media", "--article-id", "john-deere-9rx"])).toEqual({
+      command: "inspect-media",
+      articleRef: "john-deere-9rx",
+      json: false,
+    });
+    expect(() => parseArgs(["inspect-media"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["inspect-media", "--article", "#14", "--article-id", SAMPLE_UUID])).toThrow(CliUsageError);
+    expect(() => parseArgs(["inspect-media", "--article", "has space"])).toThrow(CliUsageError);
+  });
+
+  it("parsuje rozszerzone attach-media (--article, --clear-inline-ai) oraz generate-ai-media (--article)", () => {
+    expect(
+      parseArgs([
+        "attach-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.deere.com/9rx.jpg",
+        "--attribution",
+        "Fot. John Deere",
+        "--source-page-url",
+        "https://press.deere.com/newsroom",
+        "--clear-inline-ai",
+        "--json",
+      ])
+    ).toEqual({
+      command: "attach-media",
+      articleId: "#14",
+      imageUrl: "https://press.deere.com/9rx.jpg",
+      attribution: "Fot. John Deere",
+      sourcePageUrl: "https://press.deere.com/newsroom",
+      publish: false,
+      force: false,
+      clearInlineAi: true,
+      json: true,
+    });
+    expect(() =>
+      parseArgs([
+        "attach-media",
+        "--article",
+        "#14",
+        "--article-id",
+        SAMPLE_UUID,
+        "--image-url",
+        "https://press.deere.com/9rx.jpg",
+        "--attribution",
+        "Fot. John Deere",
+        "--source-page-url",
+        "https://press.deere.com/newsroom",
+      ])
+    ).toThrow(CliUsageError);
+
+    expect(parseArgs(["generate-ai-media", "--article", "#14", "--json"])).toEqual({
+      command: "generate-ai-media",
+      articleId: "#14",
+      publish: false,
+      force: false,
+      json: true,
+    });
+    expect(() => parseArgs(["generate-ai-media", "--article", "#14", "--article-id", SAMPLE_UUID])).toThrow(
+      CliUsageError
+    );
+  });
+
+  it("parsuje i waliduje attach-inline-media (wzajemnie wykluczające się pozycje, URL, attribution, alt)", () => {
+    const base = [
+      "attach-inline-media",
+      "--article",
+      "#14",
+      "--image-url",
+      "https://press.deere.com/kabina.jpg",
+      "--attribution",
+      "Fot. John Deere",
+      "--source-page-url",
+      "https://press.deere.com/newsroom/9rx",
+    ];
+    expect(parseArgs(base)).toEqual({
+      command: "attach-inline-media",
+      articleRef: "#14",
+      imageUrl: "https://press.deere.com/kabina.jpg",
+      attribution: "Fot. John Deere",
+      sourcePageUrl: "https://press.deere.com/newsroom/9rx",
+      placement: { mode: "auto" },
+      force: false,
+      json: false,
+    });
+    expect(parseArgs([...base, "--replace", "2", "--alt", "Widok kabiny 9RX", "--force", "--json"])).toEqual({
+      command: "attach-inline-media",
+      articleRef: "#14",
+      imageUrl: "https://press.deere.com/kabina.jpg",
+      attribution: "Fot. John Deere",
+      sourcePageUrl: "https://press.deere.com/newsroom/9rx",
+      alt: "Widok kabiny 9RX",
+      placement: { mode: "replace", slot: 2 },
+      force: true,
+      json: true,
+    });
+    expect(parseArgs([...base, "--after-section", "1"])).toMatchObject({
+      placement: { mode: "after-section", sectionIndex: 1 },
+    });
+    expect(parseArgs([...base, "--position", "auto"])).toMatchObject({
+      placement: { mode: "auto" },
+    });
+
+    // Wzajemnie wykluczające się flagi pozycji
+    expect(() => parseArgs([...base, "--replace", "1", "--after-section", "1"])).toThrow(CliUsageError);
+    expect(() => parseArgs([...base, "--replace", "1", "--position", "auto"])).toThrow(CliUsageError);
+    expect(() => parseArgs([...base, "--after-section", "1", "--position", "auto"])).toThrow(CliUsageError);
+    expect(() => parseArgs([...base, "--replace", "0"])).toThrow(CliUsageError);
+    expect(() => parseArgs([...base, "--after-section", "-1"])).toThrow(CliUsageError);
+    expect(() => parseArgs([...base, "--position", "top"])).toThrow(CliUsageError);
+    expect(() => parseArgs([...base, "--alt", "<b>alt</b>"])).toThrow(CliUsageError);
+    expect(() => parseArgs([...base, "--alt", "a".repeat(201)])).toThrow(CliUsageError);
+    expect(() =>
+      parseArgs([
+        "attach-inline-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://user:pass@press.deere.com/a.jpg",
+        "--attribution",
+        "Fot. JD",
+        "--source-page-url",
+        "https://press.deere.com/news",
+      ])
+    ).toThrow(CliUsageError);
+  });
+
+  it("parsuje i waliduje remove-inline-media (dokładnie jeden tryb)", () => {
+    expect(parseArgs(["remove-inline-media", "--article", "#14", "--slot", "1", "--force", "--json"])).toEqual({
+      command: "remove-inline-media",
+      articleRef: "#14",
+      selector: { mode: "slot", slot: 1 },
+      force: true,
+      json: true,
+    });
+    expect(parseArgs(["remove-inline-media", "--article-id", SAMPLE_UUID, "--all"])).toMatchObject({
+      articleRef: SAMPLE_UUID,
+      selector: { mode: "all" },
+    });
+    expect(parseArgs(["remove-inline-media", "--article", "14", "--ai-only"])).toMatchObject({
+      selector: { mode: "ai-only" },
+    });
+
+    expect(() => parseArgs(["remove-inline-media", "--article", "#14"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["remove-inline-media", "--article", "#14", "--slot", "1", "--all"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["remove-inline-media", "--article", "#14", "--all", "--ai-only"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["remove-inline-media", "--article", "#14", "--slot", "0"])).toThrow(CliUsageError);
+  });
+
+  it("parsuje i waliduje regenerate-ai-media (--target, --count tylko dla all, --prompt-hint <= 200, bez --publish)", () => {
+    expect(parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--json"])).toEqual({
+      command: "regenerate-ai-media",
+      articleRef: "#14",
+      target: { kind: "cover", raw: "cover" },
+      force: false,
+      json: true,
+    });
+    expect(
+      parseArgs([
+        "regenerate-ai-media",
+        "--article",
+        "#14",
+        "--target",
+        "inline:2",
+        "--prompt-hint",
+        "  Zbliżenie na   czujnik LiDAR  ",
+        "--force",
+      ])
+    ).toEqual({
+      command: "regenerate-ai-media",
+      articleRef: "#14",
+      target: { kind: "inline", slot: 2, raw: "inline:2" },
+      promptHint: "Zbliżenie na czujnik LiDAR",
+      force: true,
+      json: false,
+    });
+    expect(
+      parseArgs(["regenerate-ai-media", "--article-id", "#14", "--target", "all", "--count", "3", "--json"])
+    ).toEqual({
+      command: "regenerate-ai-media",
+      articleRef: "#14",
+      target: { kind: "all", raw: "all" },
+      count: 3,
+      force: false,
+      json: true,
+    });
+
+    expect(() => parseArgs(["regenerate-ai-media", "--article", "#14"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "inline:0"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "inline:01"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "body"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--count", "2"])).toThrow(
+      CliUsageError
+    );
+    expect(() => parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "inline:1", "--count", "1"])).toThrow(
+      CliUsageError
+    );
+    expect(() => parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "all", "--count", "4"])).toThrow(
+      CliUsageError
+    );
+    expect(() =>
+      parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--prompt-hint", "   "])
+    ).toThrow(CliUsageError);
+    expect(() =>
+      parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--prompt-hint", "a".repeat(201)])
+    ).toThrow(CliUsageError);
+    expect(() =>
+      parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--prompt-hint", "a\nb"])
+    ).toThrow(CliUsageError);
+    expect(() => parseArgs(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--publish"])).toThrow(
+      CliUsageError
+    );
+  });
+});
+
+describe("CLI media v2 (MEDIA-5) — runCli", () => {
+  it("help zawiera wszystkie nowe komendy mediowe", async () => {
+    const out: string[] = [];
+    const code = await runCli(["help"], { stdout: (line) => out.push(line) });
+    expect(code).toBe(0);
+    const help = out.join("\n");
+    for (const cmd of [
+      "list-articles",
+      "inspect-media",
+      "attach-media",
+      "--clear-inline-ai",
+      "attach-inline-media",
+      "remove-inline-media",
+      "generate-ai-media",
+      "regenerate-ai-media",
+    ]) {
+      expect(help).toContain(cmd);
+    }
+  });
+
+  it("list-articles --json zwraca zwięzłe pola z licznikami inline i ZERO text_content", async () => {
+    const end = vi.fn(async () => {});
+    const makePool = vi.fn(() => ({ end }) as unknown as Pool);
+    const rows: ArticleMediaListRow[] = [
+      {
+        id: SAMPLE_UUID,
+        article_no: 14,
+        slug: "john-deere-9rx",
+        title: "John Deere 9RX 830",
+        status: "published",
+        media_status: "ready",
+        needs_human_check: false,
+        image_url: "https://media.kombain.pl/articles/john-deere-9rx-12345678.webp",
+        image_attribution: "Fot. John Deere",
+        text_content: SAMPLE_HTML_WITH_FIGURES,
+        category_name: "Inteligentne Maszyny i Drony",
+        category_slug: "inteligentne-maszyny-i-drony",
+        published_at: new Date("2026-12-25T11:00:00.000Z"),
+        created_at: new Date("2026-12-25T09:00:00.000Z"),
+      },
+    ];
+    const listMock = vi.fn(async () => rows);
+    const out: string[] = [];
+
+    const code = await runCli(["list-articles", "--status", "published", "--limit", "10", "--search", "Deere", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => out.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      listArticlesForMedia: listMock,
+    });
+
+    expect(code).toBe(0);
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(listMock).toHaveBeenCalledWith(expect.anything(), {
+      status: "published",
+      limit: 10,
+      search: "Deere",
+    });
+    const parsed = JSON.parse(out.join("\n")) as {
+      ok: boolean;
+      command: string;
+      count: number;
+      items: Array<Record<string, unknown>>;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.command).toBe("list-articles");
+    expect(parsed.count).toBe(1);
+    expect(parsed.items[0]).toMatchObject({
+      id: SAMPLE_UUID,
+      article_no: 14,
+      slug: "john-deere-9rx",
+      title: "John Deere 9RX 830",
+      status: "published",
+      media_status: "ready",
+      needs_human_check: false,
+      has_cover: true,
+      inline_count: 2,
+      inline_ai_count: 1,
+      inline_press_count: 1,
+      category_name: "Inteligentne Maszyny i Drony",
+    });
+    expect(parsed.items[0]).not.toHaveProperty("text_content");
+  });
+
+  it("inspect-media zwraca manifest z cover.kind (press/ai/default/missing), inline wzbogaconym o source_page_url oraz sections", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+
+    // 1. cover.kind = press + inline wzbogacony o source_page_url
+    const outPress: string[] = [];
+    const codePress = await runCli(["inspect-media", "--article", "#14", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outPress.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({
+        ok: true as const,
+        article: makeFullMediaArticle({
+          media_status: "ready",
+          image_attribution: "Fot. John Deere",
+          image_source_url: "https://press.deere.com/newsroom/9rx",
+        }),
+      })),
+    });
+
+    expect(codePress).toBe(0);
+    const manifest = JSON.parse(outPress.join("\n")) as {
+      ok: boolean;
+      command: string;
+      article: Record<string, unknown>;
+      cover: { url: string | null; kind: string; attribution: string | null; source_page_url: string | null };
+      inline: Array<{ slot: number; kind: string; source_page_url: string | null }>;
+      sections: Array<{ index: number; heading: string; blockIndex: number }>;
+      inline_media_meta: unknown[];
+    };
+    expect(manifest.ok).toBe(true);
+    expect(manifest.command).toBe("inspect-media");
+    expect(manifest.article.article_no).toBe(14);
+    expect(manifest.article).not.toHaveProperty("text_content");
+    expect(manifest.cover).toEqual({
+      url: "https://media.kombain.pl/articles/john-deere-9rx-oldcover.webp",
+      kind: "press",
+      attribution: "Fot. John Deere",
+      source_page_url: "https://press.deere.com/newsroom/9rx",
+    });
+    expect(manifest.inline).toHaveLength(2);
+    expect(manifest.inline[0]).toMatchObject({ slot: 1, kind: "ai", source_page_url: null });
+    expect(manifest.inline[1]).toMatchObject({
+      slot: 2,
+      kind: "press",
+      source_page_url: "https://press.deere.com/newsroom/9rx-kabina",
+    });
+    expect(manifest.sections).toEqual([
+      { index: 1, heading: "Konstrukcja napędu", blockIndex: 0 },
+      { index: 2, heading: "Systemy autonomiczne", blockIndex: 2 },
+    ]);
+    expect(manifest.inline_media_meta).toHaveLength(1);
+
+    // 2. Pozostałe warianty cover.kind: missing, default, ai
+    const variants: Array<{
+      name: string;
+      patch: Partial<ArticleForMediaRow>;
+      expectedKind: string;
+    }> = [
+      { name: "missing", patch: { image_url: null, media_status: "pending_media" }, expectedKind: "missing" },
+      {
+        name: "default via url",
+        patch: { image_url: "https://media.kombain.pl/defaults/agroenergetyka.webp", media_status: "ai" },
+        expectedKind: "default",
+      },
+      {
+        name: "default via status",
+        patch: { image_url: "https://media.kombain.pl/articles/x.webp", media_status: "default" },
+        expectedKind: "default",
+      },
+      {
+        name: "ai",
+        patch: { image_url: "https://media.kombain.pl/articles/x.webp", media_status: "ai", image_attribution: null },
+        expectedKind: "ai",
+      },
+    ];
+    for (const v of variants) {
+      const out: string[] = [];
+      const code = await runCli(["inspect-media", "--article-id", "#14", "--json"], {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => out.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({
+          ok: true as const,
+          article: makeFullMediaArticle(v.patch),
+        })),
+      });
+      expect(code, v.name).toBe(0);
+      const parsed = JSON.parse(out.join("\n")) as { cover: { kind: string } };
+      expect(parsed.cover.kind, v.name).toBe(v.expectedKind);
+    }
+  });
+
+  it("niejednoznaczny prefiks UUID zwraca exit 2 i wypisuje skróty dopasowanych artykułów", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const out: string[] = [];
+    const code = await runCli(["inspect-media", "--article", "11111111", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => out.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({
+        ok: false as const,
+        reason: "ambiguous" as const,
+        matches: [
+          { id: "11111111-aaaa-4333-8444-555555555551", article_no: 14, slug: "art-14", title: "Artykuł czternasty" },
+          { id: "11111111-bbbb-4333-8444-555555555552", article_no: 15, slug: "art-15", title: "Artykuł piętnasty" },
+        ],
+      })),
+    });
+
+    expect(code).toBe(2);
+    const parsed = JSON.parse(out.join("\n")) as { ok: boolean; code: number; error: string };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.code).toBe(2);
+    expect(parsed.error).toContain("#14");
+    expect(parsed.error).toContain("#15");
+    expect(parsed.error).toContain("art-14");
+    expect(parsed.error).toContain("art-15");
+  });
+
+  it("attach-media --article #14 --clear-inline-ai atomowo usuwa tylko grafiki AI i zachowuje prasowe", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const article = makeFullMediaArticle();
+    const updateContent = vi.fn(async (_db: unknown, input: { textContent?: string | null; inlineMediaMeta?: unknown[] }) =>
+      makeUpdatedContentRow(article, {
+        image_url: "https://media.kombain.pl/articles/john-deere-9rx-deadbeef.webp",
+        image_attribution: "Fot. John Deere (materiały prasowe)",
+        image_source_url: "https://press.deere.com/newsroom/9rx",
+        media_status: "ready",
+        text_content: input.textContent ?? article.text_content,
+      })
+    );
+    const out: string[] = [];
+
+    const code = await runCli(
+      [
+        "attach-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.deere.com/media/9rx.jpg",
+        "--attribution",
+        "Fot. John Deere (materiały prasowe)",
+        "--source-page-url",
+        "https://press.deere.com/newsroom/9rx",
+        "--clear-inline-ai",
+        "--json",
+      ],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => out.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article })),
+        fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw")),
+        optimizePressImageWebp: vi.fn(async () => ({
+          buffer: Buffer.from("webp"),
+          width: 1200,
+          height: 675,
+          bytes: 85_000,
+          quality: 80,
+          contentHash8: "deadbeef",
+        })),
+        uploadOptimizedCoverToR2: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-deadbeef.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-deadbeef.webp",
+          contentHash8: "deadbeef",
+        })),
+        updateArticleMediaContent: updateContent,
+      }
+    );
+
+    expect(code).toBe(0);
+    expect(updateContent).toHaveBeenCalledTimes(1);
+    const updateInput = updateContent.mock.calls[0]![1] as {
+      articleId: string;
+      textContent?: string;
+      inlineMediaMeta?: Array<{ url: string }>;
+    };
+    expect(updateInput.articleId).toBe(SAMPLE_UUID);
+    expect(updateInput.textContent).not.toContain("john-deere-9rx-inline-1-aaaaaaaa.webp");
+    expect(updateInput.textContent).toContain("john-deere-9rx-inline-2-bbbbbbbb.webp");
+    expect(updateInput.inlineMediaMeta).toHaveLength(1);
+    expect(updateInput.inlineMediaMeta?.[0]?.url).toContain("bbbbbbbb.webp");
+
+    const parsed = JSON.parse(out.join("\n")) as {
+      ok: boolean;
+      article: { article_no: number };
+      clearedInlineAiCount: number;
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.article.article_no).toBe(14);
+    expect(parsed.clearedInlineAiCount).toBe(1);
+  });
+
+  it("attach-inline-media --after-section 2 wstawia figurę press bez wycieku source_page_url w HTML i dopisuje audit trail", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const publishedAt = new Date("2026-12-20T08:30:00.000Z");
+    const article = makeFullMediaArticle({ status: "published", published_at: publishedAt });
+    const updateContent = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(article)
+    );
+    const uploadInline = vi.fn(async () => ({
+      key: "articles/john-deere-9rx-inline-2-cafebabe.webp",
+      url: "https://media.kombain.pl/articles/john-deere-9rx-inline-2-cafebabe.webp",
+      contentHash8: "cafebabe",
+    }));
+    const out: string[] = [];
+
+    const code = await runCli(
+      [
+        "attach-inline-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.deere.com/media/rtk-antenna.jpg",
+        "--attribution",
+        "Fot. John Deere (press kit)",
+        "--source-page-url",
+        "https://press.deere.com/secret-pressroom/rtk-kit",
+        "--after-section",
+        "2",
+        "--force",
+        "--json",
+      ],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => out.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article })),
+        fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw-jpg")),
+        optimizePressImageWebp: vi.fn(async () => ({
+          buffer: Buffer.from("webp-inline"),
+          width: 1200,
+          height: 675,
+          bytes: 91_000,
+          quality: 80,
+          contentHash8: "cafebabe",
+        })),
+        uploadOptimizedInlineToR2: uploadInline,
+        updateArticleMediaContent: updateContent,
+      }
+    );
+
+    expect(code).toBe(0);
+    expect(uploadInline).toHaveBeenCalledTimes(1);
+    expect(updateContent).toHaveBeenCalledTimes(1);
+    const saved = updateContent.mock.calls[0]![1] as {
+      articleId: string;
+      textContent: string;
+      inlineMediaMeta: Array<{ r2_key: string; url: string; attribution: string; source_page_url: string }>;
+      publish?: boolean;
+    };
+    expect(saved.articleId).toBe(SAMPLE_UUID);
+    expect(saved.publish).toBeUndefined();
+    expect(saved.textContent).toContain('data-media-kind="press"');
+    expect(saved.textContent).toContain("cafebabe.webp");
+    expect(saved.textContent).toContain("<figcaption>Fot. John Deere (press kit)</figcaption>");
+    // ZERO source_page_url w HTML
+    expect(saved.textContent).not.toContain("secret-pressroom");
+    expect(saved.textContent).not.toContain("https://press.deere.com/secret-pressroom/rtk-kit");
+    // Audit trail zawiera source_page_url
+    expect(saved.inlineMediaMeta).toHaveLength(2);
+    expect(saved.inlineMediaMeta).toContainEqual(
+      expect.objectContaining({
+        r2_key: "articles/john-deere-9rx-inline-2-cafebabe.webp",
+        url: "https://media.kombain.pl/articles/john-deere-9rx-inline-2-cafebabe.webp",
+        attribution: "Fot. John Deere (press kit)",
+        source_page_url: "https://press.deere.com/secret-pressroom/rtk-kit",
+      })
+    );
+
+    const parsed = JSON.parse(out.join("\n")) as {
+      ok: boolean;
+      command: string;
+      article: { status: string; published_at: string };
+      mode: string;
+      slot: number;
+      inlineCount: number;
+      image: { contentHash8: string };
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.command).toBe("attach-inline-media");
+    expect(parsed.mode).toBe("after-section");
+    expect(parsed.inlineCount).toBe(3);
+    expect(parsed.article.status).toBe("published");
+    expect(parsed.article.published_at).toBe(publishedAt.toISOString());
+    expect(parsed.image.contentHash8).toBe("cafebabe");
+  });
+
+  it("attach-inline-media --replace 2 podmienia slot i usuwa stary wpis z inline_media_meta", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const article = makeFullMediaArticle();
+    const updateContent = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(article)
+    );
+    const out: string[] = [];
+
+    const code = await runCli(
+      [
+        "attach-inline-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.deere.com/media/nowa-kabina.jpg",
+        "--attribution",
+        "Fot. John Deere 2026",
+        "--source-page-url",
+        "https://press.deere.com/newsroom/2026",
+        "--replace",
+        "2",
+        "--json",
+      ],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => out.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article })),
+        fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw")),
+        optimizePressImageWebp: vi.fn(async () => ({
+          buffer: Buffer.from("webp"),
+          width: 1200,
+          height: 675,
+          bytes: 80_000,
+          quality: 80,
+          contentHash8: "99998888",
+        })),
+        uploadOptimizedInlineToR2: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-inline-2-99998888.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-inline-2-99998888.webp",
+          contentHash8: "99998888",
+        })),
+        updateArticleMediaContent: updateContent,
+      }
+    );
+
+    expect(code).toBe(0);
+    const saved = updateContent.mock.calls[0]![1] as {
+      textContent: string;
+      inlineMediaMeta: Array<{ url: string }>;
+    };
+    expect(saved.textContent).not.toContain("bbbbbbbb.webp");
+    expect(saved.textContent).toContain("99998888.webp");
+    expect(saved.textContent).not.toContain("https://press.deere.com/newsroom/2026");
+    expect(saved.inlineMediaMeta).toHaveLength(1);
+    expect(saved.inlineMediaMeta[0]?.url).toContain("99998888.webp");
+    const parsed = JSON.parse(out.join("\n")) as { mode: string; slot: number; inlineCount: number };
+    expect(parsed.mode).toBe("replace");
+    expect(parsed.slot).toBe(2);
+    expect(parsed.inlineCount).toBe(2);
+  });
+
+  it("attach-inline-media fail-fast przed siecią i R2 (exit 2) przy: rejected, published bez --force, błędnym slocie --replace i sekcji --after-section", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const base = [
+      "attach-inline-media",
+      "--article",
+      "#14",
+      "--image-url",
+      "https://press.deere.com/a.jpg",
+      "--attribution",
+      "Fot. John Deere",
+      "--source-page-url",
+      "https://press.deere.com/news",
+      "--json",
+    ];
+
+    const cases: Array<{ name: string; extra: string[]; article: ArticleForMediaRow }> = [
+      { name: "rejected nawet z --force", extra: ["--force"], article: makeFullMediaArticle({ status: "rejected" }) },
+      { name: "published bez --force", extra: [], article: makeFullMediaArticle({ status: "published" }) },
+      { name: "błędny slot --replace 9", extra: ["--replace", "9"], article: makeFullMediaArticle() },
+      { name: "błędna sekcja --after-section 9", extra: ["--after-section", "9"], article: makeFullMediaArticle() },
+    ];
+
+    for (const c of cases) {
+      const fetchImg = vi.fn();
+      const uploadInline = vi.fn();
+      const updateContent = vi.fn();
+      const out: string[] = [];
+      const code = await runCli([...base, ...c.extra], {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => out.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: c.article })),
+        fetchExternalImageBuffer: fetchImg,
+        uploadOptimizedInlineToR2: uploadInline,
+        updateArticleMediaContent: updateContent,
+      });
+
+      expect(code, c.name).toBe(2);
+      expect(fetchImg, c.name).not.toHaveBeenCalled();
+      expect(uploadInline, c.name).not.toHaveBeenCalled();
+      expect(updateContent, c.name).not.toHaveBeenCalled();
+      const parsed = JSON.parse(out.join("\n")) as { ok: boolean; code: number };
+      expect(parsed.ok, c.name).toBe(false);
+      expect(parsed.code, c.name).toBe(2);
+    }
+  });
+
+  it("attach-inline-media redaguje sekrety przy błędzie R2/sieci (exit 1, zero zapisu DB)", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const updateContent = vi.fn();
+    const out: string[] = [];
+
+    const code = await runCli(
+      [
+        "attach-inline-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.deere.com/a.jpg",
+        "--attribution",
+        "Fot. John Deere",
+        "--source-page-url",
+        "https://press.deere.com/news",
+        "--json",
+      ],
+      {
+        env: {
+          DIRECT_DATABASE_URL: "postgres://user:pg-secret-999@db/kombain",
+          R2_SECRET_ACCESS_KEY: "r2-secret-999",
+        },
+        stdout: (line) => out.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: makeFullMediaArticle() })),
+        fetchExternalImageBuffer: vi.fn(async () => {
+          throw new Error("R2/network fail with r2-secret-999 and pg-secret-999");
+        }),
+        updateArticleMediaContent: updateContent,
+      }
+    );
+
+    expect(code).toBe(1);
+    expect(updateContent).not.toHaveBeenCalled();
+    const raw = out.join("\n");
+    expect(raw).not.toContain("r2-secret-999");
+    expect(raw).not.toContain("pg-secret-999");
+    const parsed = JSON.parse(raw) as { ok: boolean; code: number };
+    expect(parsed.ok).toBe(false);
+    expect(parsed.code).toBe(1);
+  });
+
+  it("remove-inline-media: --slot, --ai-only, no-op bez zapisu DB oraz blokady rejected/published/slot-out-of-range", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const publishedAt = new Date("2026-12-21T10:00:00.000Z");
+
+    // 1. --slot 2 na published z --force usuwa figurę press i czyści inline_media_meta, zachowując published_at
+    const pubArticle = makeFullMediaArticle({ status: "published", published_at: publishedAt });
+    const updSlot = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(pubArticle)
+    );
+    const outSlot: string[] = [];
+    const codeSlot = await runCli(["remove-inline-media", "--article", "#14", "--slot", "2", "--force", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outSlot.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: pubArticle })),
+      updateArticleMediaContent: updSlot,
+    });
+    expect(codeSlot).toBe(0);
+    expect(updSlot).toHaveBeenCalledTimes(1);
+    const slotSaved = updSlot.mock.calls[0]![1] as { textContent: string; inlineMediaMeta: unknown[] };
+    expect(slotSaved.textContent).not.toContain("bbbbbbbb.webp");
+    expect(slotSaved.textContent).toContain("aaaaaaaa.webp");
+    expect(slotSaved.inlineMediaMeta).toEqual([]);
+    const parsedSlot = JSON.parse(outSlot.join("\n")) as {
+      ok: boolean;
+      mode: string;
+      removedCount: number;
+      remainingInlineCount: number;
+      article: { status: string; published_at: string };
+    };
+    expect(parsedSlot).toMatchObject({ ok: true, mode: "slot", removedCount: 1, remainingInlineCount: 1 });
+    expect(parsedSlot.article.status).toBe("published");
+    expect(parsedSlot.article.published_at).toBe(publishedAt.toISOString());
+
+    // 2. --ai-only usuwa wyłącznie figury AI i zostawia prasowe oraz ich inline_media_meta
+    const aiMixArticle = makeFullMediaArticle();
+    const updAiOnly = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(aiMixArticle)
+    );
+    const outAiOnly: string[] = [];
+    const codeAiOnly = await runCli(["remove-inline-media", "--article", "#14", "--ai-only", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outAiOnly.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: aiMixArticle })),
+      updateArticleMediaContent: updAiOnly,
+    });
+    expect(codeAiOnly).toBe(0);
+    expect(updAiOnly).toHaveBeenCalledTimes(1);
+    const aiOnlySaved = updAiOnly.mock.calls[0]![1];
+    expect(aiOnlySaved.textContent).not.toContain("aaaaaaaa.webp");
+    expect(aiOnlySaved.textContent).toContain("bbbbbbbb.webp");
+    expect(aiOnlySaved.inlineMediaMeta).toHaveLength(1);
+    expect(JSON.parse(outAiOnly.join("\n"))).toMatchObject({
+      ok: true,
+      mode: "ai-only",
+      removedCount: 1,
+      remainingInlineCount: 1,
+    });
+
+    // 3. --all przy 0 figur: exit 0 i BRAK zapisu DB
+    const noFiguresArticle = makeFullMediaArticle({ text_content: "<h2>Sekcja</h2><p>Tekst bez obrazów.</p>", inline_media_meta: [] });
+    const updNoop = vi.fn();
+    const outNoop: string[] = [];
+    const codeNoop = await runCli(["remove-inline-media", "--article", "#14", "--all", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outNoop.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: noFiguresArticle })),
+      updateArticleMediaContent: updNoop,
+    });
+    expect(codeNoop).toBe(0);
+    expect(updNoop).not.toHaveBeenCalled();
+    expect(JSON.parse(outNoop.join("\n"))).toMatchObject({ ok: true, removedCount: 0, remainingInlineCount: 0 });
+
+    // 3. Blokady exit 2: rejected z --force, published bez --force, --slot poza zakresem
+    for (const scenario of [
+      { args: ["remove-inline-media", "--article", "#14", "--all", "--force", "--json"], art: makeFullMediaArticle({ status: "rejected" }) },
+      { args: ["remove-inline-media", "--article", "#14", "--all", "--json"], art: makeFullMediaArticle({ status: "published" }) },
+      { args: ["remove-inline-media", "--article", "#14", "--slot", "5", "--json"], art: makeFullMediaArticle() },
+    ]) {
+      const upd = vi.fn();
+      const code = await runCli(scenario.args, {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: () => {},
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: scenario.art })),
+        updateArticleMediaContent: upd,
+      });
+      expect(code).toBe(2);
+      expect(upd).not.toHaveBeenCalled();
+    }
+  });
+
+  it("regenerate-ai-media: --target cover, --target inline:2 i --target all działają selektywnie bez naruszania pozostałych mediów", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const publishedAt = new Date("2026-12-22T07:00:00.000Z");
+
+    // 1. --target cover: nie rusza text_content, zeruje attribution/source_url, przekazuje promptHint
+    const artCover = makeFullMediaArticle({ status: "published", published_at: publishedAt });
+    const genCover = vi.fn(async () => ({
+      key: "articles/john-deere-9rx-11223344.webp",
+      url: "https://media.kombain.pl/articles/john-deere-9rx-11223344.webp",
+      contentHash8: "11223344",
+      bytes: 70_000,
+      provider: "gemini" as const,
+    }));
+    const updCover = vi.fn(async () =>
+      makeUpdatedContentRow(artCover, {
+        image_url: "https://media.kombain.pl/articles/john-deere-9rx-11223344.webp",
+        image_attribution: null,
+        image_source_url: null,
+        media_status: "ai",
+      })
+    );
+    const outCover: string[] = [];
+    const codeCover = await runCli(
+      ["regenerate-ai-media", "--article", "#14", "--target", "cover", "--prompt-hint", "Złota godzina na polu", "--force", "--json"],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain", IMAGE_PROVIDER: "gemini", GEMINI_API_KEY: "k" },
+        stdout: (line) => outCover.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: artCover })),
+        generateAiCoverOnly: genCover,
+        updateArticleMediaContent: updCover,
+      }
+    );
+    expect(codeCover).toBe(0);
+    expect(genCover).toHaveBeenCalledWith(expect.objectContaining({ promptHint: "Złota godzina na polu" }));
+    expect(updCover).toHaveBeenCalledWith(expect.anything(), {
+      articleId: SAMPLE_UUID,
+      imageUrl: "https://media.kombain.pl/articles/john-deere-9rx-11223344.webp",
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: "ai",
+    });
+    const parsedCover = JSON.parse(outCover.join("\n")) as {
+      ok: boolean;
+      target: string;
+      provider: string;
+      cover: { contentHash8: string };
+      article: { status: string; published_at: string };
+    };
+    expect(parsedCover).toMatchObject({ ok: true, target: "cover", provider: "gemini" });
+    expect(parsedCover.cover.contentHash8).toBe("11223344");
+    expect(parsedCover.article.status).toBe("published");
+    expect(parsedCover.article.published_at).toBe(publishedAt.toISOString());
+
+    // 2. --target inline:2: nie rusza okładki, podmienia figurę na AI bez figcaption, uzgadnia inline_media_meta
+    const artInline = makeFullMediaArticle();
+    const genInline = vi.fn(async () => ({
+      key: "articles/john-deere-9rx-inline-2-55667788.webp",
+      url: "https://media.kombain.pl/articles/john-deere-9rx-inline-2-55667788.webp",
+      bytes: 68_000,
+      width: 1200,
+      height: 675,
+      contentHash8: "55667788",
+      alt: "Systemy autonomiczne — John Deere 9RX 830",
+      provider: "gemini" as const,
+    }));
+    const updInline = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(artInline)
+    );
+    const outInline: string[] = [];
+    const codeInline = await runCli(
+      ["regenerate-ai-media", "--article", "#14", "--target", "inline:2", "--prompt-hint", "Kamery stereo na dachu", "--json"],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain", IMAGE_PROVIDER: "gemini", GEMINI_API_KEY: "k" },
+        stdout: (line) => outInline.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: artInline })),
+        generateSingleInlineAiImage: genInline,
+        updateArticleMediaContent: updInline,
+      }
+    );
+    expect(codeInline).toBe(0);
+    expect(genInline).toHaveBeenCalledWith(
+      expect.objectContaining({
+        slotIndex: 2,
+        sectionHeading: "Systemy autonomiczne",
+        promptHint: "Kamery stereo na dachu",
+      })
+    );
+    const savedInline = updInline.mock.calls[0]![1] as {
+      imageUrl?: string;
+      textContent: string;
+      inlineMediaMeta: unknown[];
+    };
+    expect(savedInline.imageUrl).toBeUndefined();
+    expect(savedInline.textContent).toContain("55667788.webp");
+    expect(savedInline.textContent).not.toContain("bbbbbbbb.webp");
+    expect(savedInline.textContent).not.toContain("<figcaption>");
+    expect(savedInline.inlineMediaMeta).toEqual([]);
+    expect(JSON.parse(outInline.join("\n"))).toMatchObject({
+      ok: true,
+      target: "inline:2",
+      provider: "gemini",
+      inline: [expect.objectContaining({ slot: 2, contentHash8: "55667788" })],
+    });
+
+    // 3. --target all --count 2: zapisuje okładkę, HTML i czyści inline_media_meta: []
+    const artAll = makeFullMediaArticle();
+    const regenAll = vi.fn(async () => ({
+      cover: {
+        key: "articles/john-deere-9rx-aaaa1111.webp",
+        url: "https://media.kombain.pl/articles/john-deere-9rx-aaaa1111.webp",
+        contentHash8: "aaaa1111",
+        bytes: 71_000,
+        provider: "fal" as const,
+      },
+      textContent: '<h2>Konstrukcja napędu</h2><p>Tekst</p><figure class="article-inline-figure" data-media-kind="ai"><img src="https://media.kombain.pl/articles/john-deere-9rx-inline-1-bbbb2222.webp" alt="A" width="1200" height="675" /></figure>',
+      inline: [
+        {
+          slotIndex: 1,
+          insertAfterBlockIndex: 1,
+          sectionHeading: "Konstrukcja napędu",
+          key: "articles/john-deere-9rx-inline-1-bbbb2222.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-inline-1-bbbb2222.webp",
+          bytes: 66_000,
+          width: 1200,
+          height: 675,
+          contentHash8: "bbbb2222",
+          alt: "A",
+          provider: "fal" as const,
+        },
+      ],
+      provider: "fal" as const,
+    }));
+    const updAll = vi.fn(async () =>
+      makeUpdatedContentRow(artAll, {
+        image_url: "https://media.kombain.pl/articles/john-deere-9rx-aaaa1111.webp",
+        image_attribution: null,
+        image_source_url: null,
+        media_status: "ai",
+        inline_media_meta: [],
+      })
+    );
+    const outAll: string[] = [];
+    const codeAll = await runCli(
+      ["regenerate-ai-media", "--article", "#14", "--target", "all", "--count", "2", "--json"],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain", IMAGE_PROVIDER: "fal", FAL_API_KEY: "fal-k" },
+        stdout: (line) => outAll.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: artAll })),
+        regenerateAllArticleAiMedia: regenAll,
+        updateArticleMediaContent: updAll,
+      }
+    );
+    expect(codeAll).toBe(0);
+    expect(regenAll).toHaveBeenCalledWith(expect.objectContaining({ count: 2 }));
+    expect(updAll).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        articleId: SAMPLE_UUID,
+        imageUrl: "https://media.kombain.pl/articles/john-deere-9rx-aaaa1111.webp",
+        imageAttribution: null,
+        imageSourceUrl: null,
+        mediaStatus: "ai",
+        inlineMediaMeta: [],
+      })
+    );
+    expect(JSON.parse(outAll.join("\n"))).toMatchObject({
+      ok: true,
+      target: "all",
+      provider: "fal",
+      cover: expect.objectContaining({ contentHash8: "aaaa1111" }),
+      inline: [expect.objectContaining({ slot: 1, contentHash8: "bbbb2222" })],
+    });
+  });
+
+  it("regenerate-ai-media: fail-fast przed AI dla błędnego inline:N / rejected / published bez --force (exit 2) oraz redakcja sekretów przy błędzie AI (exit 1)", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+
+    // Fail-fast exit 2
+    for (const c of [
+      { args: ["regenerate-ai-media", "--article", "#14", "--target", "inline:9", "--json"], art: makeFullMediaArticle() },
+      { args: ["regenerate-ai-media", "--article", "#14", "--target", "cover", "--force", "--json"], art: makeFullMediaArticle({ status: "rejected" }) },
+      { args: ["regenerate-ai-media", "--article", "#14", "--target", "all", "--json"], art: makeFullMediaArticle({ status: "published" }) },
+    ]) {
+      const genCover = vi.fn();
+      const genInline = vi.fn();
+      const regenAll = vi.fn();
+      const upd = vi.fn();
+      const code = await runCli(c.args, {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: () => {},
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: c.art })),
+        generateAiCoverOnly: genCover,
+        generateSingleInlineAiImage: genInline,
+        regenerateAllArticleAiMedia: regenAll,
+        updateArticleMediaContent: upd,
+      });
+      expect(code).toBe(2);
+      expect(genCover).not.toHaveBeenCalled();
+      expect(genInline).not.toHaveBeenCalled();
+      expect(regenAll).not.toHaveBeenCalled();
+      expect(upd).not.toHaveBeenCalled();
+    }
+
+    // Redakcja sekretu w błędzie AI (exit 1)
+    const outErr: string[] = [];
+    const updErr = vi.fn();
+    const errCode = await runCli(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--json"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://user:db-top-secret@db/kombain",
+        GEMINI_API_KEY: "AIza-super-secret-key",
+      },
+      stdout: (line) => outErr.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: makeFullMediaArticle() })),
+      generateAiCoverOnly: vi.fn(async () => {
+        throw new Error("Gemini 500 with AIza-super-secret-key and db-top-secret");
+      }),
+      updateArticleMediaContent: updErr,
+    });
+    expect(errCode).toBe(1);
+    expect(updErr).not.toHaveBeenCalled();
+    const rawErr = outErr.join("\n");
+    expect(rawErr).not.toContain("AIza-super-secret-key");
+    expect(rawErr).not.toContain("db-top-secret");
+    expect(JSON.parse(rawErr)).toMatchObject({ ok: false, code: 1 });
+  });
+
+  it("generate-ai-media --article #14 działa przez resolveArticleForMedia i zwraca article_no", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const article = makeFullMediaArticle();
+    const upd = vi.fn(async () =>
+      makeUpdatedContentRow(article, {
+        image_url: "https://media.kombain.pl/articles/john-deere-9rx-faceb00c.webp",
+        image_attribution: null,
+        image_source_url: null,
+        media_status: "ai",
+      })
+    );
+    const out: string[] = [];
+
+    const code = await runCli(["generate-ai-media", "--article", "#14", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => out.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article })),
+      generateAiCoverOnly: vi.fn(async () => ({
+        key: "articles/john-deere-9rx-faceb00c.webp",
+        url: "https://media.kombain.pl/articles/john-deere-9rx-faceb00c.webp",
+        contentHash8: "faceb00c",
+        bytes: 69_000,
+        provider: "gemini" as const,
+      })),
+      updateArticleMediaContent: upd,
+    });
+
+    expect(code).toBe(0);
+    expect(upd).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ articleId: SAMPLE_UUID }));
+    expect(JSON.parse(out.join("\n"))).toMatchObject({
+      ok: true,
+      command: "generate-ai-media",
+      article: expect.objectContaining({ id: SAMPLE_UUID, article_no: 14, media_status: "ai" }),
+    });
   });
 });

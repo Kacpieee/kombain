@@ -468,33 +468,80 @@ Semantyka:
 - `preview-prompt --kind gate|editor|r1|r2|r3` — te same buildery co produkcja; nic nie jest wysyłane do Gemini.
 - `check-env` — tylko `set(len=…)`/`not set`, host DB bez hasła.
 
-### 12.1 Kolejka zdjęć prasowych (`pending_media`)
+### 12.1 Zarządzanie mediami artykułów (zdjęcia prasowe i regeneracja AI)
 
-Artykuły o konkretnych maszynach/pojazdach/dronach/robotach (`needs_real_photo=true`) trafiają do bazy jako `draft` z `media_status='pending_media'` i `needs_human_check=true` (worker nie generuje dla nich grafik AI). Obsługa kolejki odbywa się deterministycznymi komendami CLI (domyślnie **Wariant A — human-in-the-loop**, czyli rekord zostaje w `draft` do zatwierdzenia przez człowieka; opcjonalne `--publish` publikuje od razu):
+Artykuły o konkretnych maszynach/pojazdach/dronach/robotach (`needs_real_photo=true`) trafiają do bazy jako `draft` z `media_status='pending_media'` i `needs_human_check=true` (worker nie generuje dla nich grafik AI). Pełne zarządzanie okładkami i zdjęciami śródtekstowymi (`inline`) odbywa się deterministycznymi komendami CLI (domyślnie **Wariant A — human-in-the-loop**, czyli `draft` zostaje szkicem do zatwierdzenia przez człowieka; opcjonalne `--publish` dostępne jest wyłącznie w `attach-media` i `generate-ai-media`).
+
+Wszystkie komendy mediowe przyjmują `--article <ref>` (UUID, stały numer `#14` / `14`, jednoznaczny prefiks UUID ≥8 hex lub `slug`) oraz wstecznie kompatybilny alias `--article-id`:
 
 ```bash
 # 1. Lista szkiców czekających na zdjęcie (domyślnie --limit 20, max 50)
 docker compose -f deploy/worker.compose.yml run --rm worker \
   bun src/cli.ts list-pending-media --limit 20 --json
 
-# 2. Dopięcie oficjalnego zdjęcia prasowego (pobranie w RAM z ochroną SSRF/25 MB → WebP ≤1200 px bez EXIF → R2 content-hash → DB)
+# 2. Lista artykułów (published/draft) z metadanymi okładki i licznikami inline (bez surowego HTML)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts list-articles --status all --limit 20 --search "John Deere" --json
+
+# 3. Manifest mediów artykułu (okładka, sloty inline 1..N, sekcje <h2>, inline_media_meta)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts inspect-media --article "#14" --json
+
+# 4. Dopięcie oficjalnej okładki prasowej (RAM-only SSRF/25 MB → WebP ≤1200 px bez EXIF → R2 content-hash → DB)
+#    Opcjonalne --clear-inline-ai atomowo usuwa stare grafiki AI z treści artykułu.
 docker compose -f deploy/worker.compose.yml run --rm worker \
   bun src/cli.ts attach-media \
-    --article-id "<UUID>" \
+    --article "#14" \
     --image-url "https://press.producent.com/media/maszyna.jpg" \
     --attribution "Fot. Producent (materiały prasowe)" \
     --source-page-url "https://press.producent.com/newsroom/premiera" \
+    --clear-inline-ai \
     --json
 
-# 3. Awaryjny escape hatch (gdy brak oficjalnego zdjęcia prasowego): wyłącznie okładka AI (bez inline), media_status='ai'
+# 5. Dopięcie lub podmiana zdjęcia śródtekstowego (tryby: --replace <1..N> | --after-section <1..M> | --position auto)
+#    Podpis trafia do <figcaption>, natomiast --source-page-url wyłącznie do audytowego inline_media_meta (nigdy do HTML).
 docker compose -f deploy/worker.compose.yml run --rm worker \
-  bun src/cli.ts generate-ai-media --article-id "<UUID>" --json
+  bun src/cli.ts attach-inline-media \
+    --article "#14" \
+    --image-url "https://press.producent.com/media/kabina.jpg" \
+    --attribution "Fot. Producent (materiały prasowe)" \
+    --source-page-url "https://press.producent.com/newsroom/premiera" \
+    --after-section 2 \
+    --force \
+    --json
+
+# 6. Usunięcie zdjęć śródtekstowych (--slot <1..N> | --all | --ai-only) z uzgodnieniem inline_media_meta
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts remove-inline-media --article "#14" --slot 1 --force --json
+
+# 7. Awaryjny escape hatch (gdy brak oficjalnego zdjęcia prasowego): wyłącznie okładka AI (bez inline), media_status='ai'
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts generate-ai-media --article "#14" --json
+
+# 8. Selektywna regeneracja grafik AI (--target cover | inline:<N> | all; --count 1..3 wyłącznie dla all)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts regenerate-ai-media \
+    --article "#14" \
+    --target "inline:1" \
+    --prompt-hint "Zbliżenie na autonomiczny opryskiwacz pracujący w rzędach kukurydzy" \
+    --force \
+    --json
 ```
 
-Zasady bezpieczeństwa i kody wyjścia (`0` OK, `2` błąd argumentów/walidacji/stanu, `1` błąd sieci/sharp/R2/DB):
-- `attach-media` i `generate-ai-media` domyślnie zostawiają `status='draft'` i `needs_human_check=true`; opcjonalne `--publish` wymaga niepustego `slug` i `category_id` (ustawia `status='published'`, `published_at = COALESCE(published_at, NOW())`, `needs_human_check=false`).
-- Rekord `status='rejected'` jest zawsze blokowany (nawet z `--force`). Podmiana okładki na już opublikowanym artykule (`status='published'`) wymaga jawnej flagi `--force` (upload pod nowym kluczem `articles/{slug}-{contentHash8}.webp` gwarantuje cache-busting przy `Cache-Control: immutable`).
-- `generate-ai-media` działa fail-closed dla `IMAGE_PROVIDER=off` lub braku klucza/R2 (nie robi cichego fallbacku na `defaults/*.webp`) i zeruje `image_attribution` / `image_source_url` do `NULL`.
+Zasady bezpieczeństwa i kody wyjścia (`0` OK, `2` błąd argumentów/walidacji/stanu/niejednoznacznego `ref`, `1` błąd sieci/AI/sharp/R2/DB):
+- `attach-media` i `generate-ai-media` domyślnie zostawiają `status='draft'` i `needs_human_check=true`; opcjonalne `--publish` wymaga niepustego `slug` i `category_id` (ustawia `status='published'`, `published_at = COALESCE(published_at, NOW())`, `needs_human_check=false`). Komendy `attach-inline-media`, `remove-inline-media` i `regenerate-ai-media` nie obsługują `--publish` (zawsze zachowują bieżący status).
+- Rekord `status='rejected'` jest **zawsze** blokowany (nawet z `--force` → `exit 2`).
+- Każda modyfikacja mediów na już opublikowanym artykule (`status='published'`) wymaga jawnej flagi `--force` (bez `--force` → `exit 2`). Operacja z `--force` zachowuje `status='published'` i nie nadpisuje `published_at`, a upload na R2 pod nowym kluczem z content-hashem (`articles/{slug}-{contentHash8}.webp` / `-inline-{n}-{contentHash8}.webp`) gwarantuje cache-busting przy `Cache-Control: immutable`.
+- Fail-fast przed siecią i AI: błędy referencji artykułu (`not_found` / `ambiguous` / `invalid`), stanu artykułu oraz nieistniejącego slotu `--replace`/`--slot`/`inline:<N>` lub sekcji `--after-section` zwracają `exit 2` zanim zostanie pobrany obraz lub wywołany provider AI/R2.
+- `generate-ai-media` oraz `regenerate-ai-media` działają fail-closed dla `IMAGE_PROVIDER=off` lub braku klucza/R2 (bez cichego fallbacku na `defaults/*.webp`). Podmiana okładki na AI zeruje `image_attribution` i `image_source_url` do `NULL`.
+
+**Migracja bazy (`article_no` + `inline_media_meta`):** przed uruchomieniem nowych komend na istniejącej bazie wykonaj (po backupie) idempotentną migrację `deploy/sql/migrate-media-v2.sql` i odśwież konfigurację Directusa:
+
+```bash
+docker exec -i n8n-docker-postgres-1 psql -U kombain_user -d kombain -v ON_ERROR_STOP=1 < deploy/sql/migrate-media-v2.sql
+```
+
+Następnie uruchom `deploy/scripts/configure-directus-ux.sh` (ustawia `article_no` i `inline_media_meta` jako pola read-only oraz czyści cache schematu) i upewnij się, że `inline_media_meta` pozostaje ukryte dla roli Public API Directusa.
 
 ## 13. Alerty i dead man's switch
 
