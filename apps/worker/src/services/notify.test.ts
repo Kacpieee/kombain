@@ -114,6 +114,21 @@ describe("formatRunSummary — nowe liczniki", () => {
     expect(zero).not.toContain("draft rate:");
     expect(zero).not.toContain("research fail");
   });
+
+  it("pokazuje pending_media obok published/draft/rejected i nie wywołuje fałszywego alertu", () => {
+    const reportWithPending = {
+      ...REPORT,
+      errors: [],
+      source_errors: 0,
+      published: 0,
+      draft: 0,
+      pending_media: 2,
+      rejected: 1,
+    };
+    const text = formatRunSummary(reportWithPending, 1000);
+    expect(text).toContain("published: 0 | draft: 0 | pending_media: 2 | rejected: 1");
+    expect(shouldAlert(reportWithPending)).toBe(false);
+  });
 });
 
 describe("notify (Telegram)", () => {
@@ -661,5 +676,48 @@ describe("completion webhook i redakcja sekretów", () => {
     expect(badBearer).toEqual({ ok: false, reason: "invalid_header_value" });
 
     expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("przekazuje summary.pending_media oraz articles[].media_status w completion webhooku", async () => {
+    let sentBody = "";
+    const fetchFn = vi.fn(async (_url: string, init?: RequestInit) => {
+      sentBody = String(init?.body ?? "");
+      return { ok: true, status: 200 } as Response;
+    });
+
+    const payload: CompletionWebhookPayload = {
+      ...WEBHOOK_PAYLOAD,
+      summary: { ...WEBHOOK_PAYLOAD.summary, pending_media: 2 },
+      articles: [
+        {
+          id: "pm-1",
+          status: "draft",
+          needs_human_check: true,
+          media_status: "pending_media",
+          title: "John Deere 9RX",
+          slug: "john-deere-9rx",
+        },
+      ],
+    };
+
+    const result = await sendCompletionWebhook(
+      { completionWebhookUrl: "https://example.test/sop" },
+      payload,
+      fetchFn as unknown as typeof fetch
+    );
+
+    expect(result).toEqual({ ok: true, status: 200 });
+    const parsed = JSON.parse(sentBody) as CompletionWebhookPayload;
+    expect(parsed.summary.pending_media).toBe(2);
+    expect(parsed.articles).toEqual([
+      {
+        id: "pm-1",
+        status: "draft",
+        needs_human_check: true,
+        media_status: "pending_media",
+        title: "John Deere 9RX",
+        slug: "john-deere-9rx",
+      },
+    ]);
   });
 });

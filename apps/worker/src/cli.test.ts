@@ -17,6 +17,7 @@ const REPORT: RunReport = {
   published: 0,
   rejected: 0,
   draft: 0,
+  pending_media: 0,
   dry_run: 0,
   dropped_silent: 0,
   errors: [],
@@ -884,5 +885,60 @@ describe("runCli", () => {
         process.env.HEALTHCHECKS_PING_URL = prevHc;
       }
     }
+  });
+
+  it("webhook payload z runCli zawiera summary.pending_media, pending_media w summary_text i media_status w articles bez ALERT", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const webhook = vi.fn(
+      async (_cfg: CompletionWebhookConfig, _payload: CompletionWebhookPayload): Promise<CompletionWebhookResult> => ({
+        ok: true,
+        status: 200,
+      })
+    );
+    const run = vi.fn(async (): Promise<RunReport> => ({
+      ...REPORT,
+      sources: 3,
+      processed: 1,
+      pending_media: 1,
+      articles: [
+        {
+          id: "pm-1",
+          status: "draft",
+          needs_human_check: true,
+          media_status: "pending_media",
+          title: "John Deere 9RX",
+          slug: "john-deere-9rx",
+        },
+      ],
+    }));
+
+    const code = await runCli(["run", "--trigger", "zeroclaw", "--notify-mode", "webhook"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://x",
+        GEMINI_API_KEY: "k",
+        COMPLETION_WEBHOOK_URL: "http://host.docker.internal:42617/sop/kombain-done",
+      },
+      stdout: () => {},
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+      sendCompletionWebhook: webhook,
+      pingHealthcheck: vi.fn(async () => true),
+    });
+
+    expect(code).toBe(0);
+    const payload = webhook.mock.calls[0]?.[1];
+    expect(payload?.summary.pending_media).toBe(1);
+    expect(payload?.summary_text).toContain("pending_media: 1");
+    expect(payload?.summary_text).not.toContain("ALERT");
+    expect(payload?.articles).toEqual([
+      {
+        id: "pm-1",
+        status: "draft",
+        needs_human_check: true,
+        media_status: "pending_media",
+        title: "John Deere 9RX",
+        slug: "john-deere-9rx",
+      },
+    ]);
   });
 });

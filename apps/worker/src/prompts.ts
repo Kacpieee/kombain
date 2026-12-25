@@ -33,6 +33,7 @@ export const EditorSchema = z.object({
       })
     )
     .default([]),
+  needs_real_photo: z.boolean().default(false),
 });
 export type EditorOut = z.infer<typeof EditorSchema>;
 
@@ -372,9 +373,12 @@ WYTYCZNE METADANYCH:
 4. 'tags': maks. 4 tagi, małymi literami.
 5. 'tech_summary': obiekt z kluczami "podmiot", "technologia", "cel_wdrozenia".
 6. 'external_refs': **tylko fakty z sekcji USTALONE FAKTY**, z ich URL. Format: {claim, type, source}, gdzie type = "external" dla faktów spoza źródła, "supported" gdy źródło wprost je potwierdza. Nie wymyślaj źródeł.
+7. 'needs_real_photo': boolean (domyślnie false):
+   - true WYŁĄCZNIE gdy głównym tematem artykułu jest konkretny, nazwany model fizycznego produktu lub sprzętu (ciągnik, kombajn, opryskiwacz, maszyna uprawowa, ładowarka, robot polowy, dron rolniczy, konkretne urządzenie hardware z nazwą modelu/producenta), dla którego grafika AI byłaby nieprawdziwa konstrukcyjnie.
+   - false dla tematów ogólnych i abstrakcyjnych: prawo, regulacje, dotacje, finansowanie/M&A bez premiery konkretnego urządzenia, oprogramowanie/SaaS, ogólne trendy AI, badania naukowe/biotechnologia, ogólna agroenergetyka.
 
 Nie dodawaj linku "Źródło:" ani URL-i — kod dokleja je deterministycznie z source_url.
-Zwróć wyłącznie JSON z kluczami: title, content_html, tldr, tags, tech_summary, slug, external_refs.`;
+Zwróć wyłącznie JSON z kluczami: title, content_html, tldr, tags, tech_summary, slug, external_refs, needs_real_photo.`;
 }
 
 function researchSection(facts: ResearchFact[] | undefined): string {

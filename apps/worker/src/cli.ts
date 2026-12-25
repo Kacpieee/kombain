@@ -171,6 +171,7 @@ export function renderPreview(args: Extract<CliArgs, { command: "preview-prompt"
     tech_summary: { podmiot: "Firma", technologia: "technologia", cel_wdrozenia: "cel" },
     slug: "przykladowy-tytul",
     external_refs: [],
+    needs_real_photo: false,
   };
 
   switch (args.kind) {
@@ -435,6 +436,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
           processed: 0,
           published: 0,
           draft: 0,
+          pending_media: 0,
           rejected: 0,
           dropped_silent: 0,
           errors: [safeError],
@@ -526,6 +528,7 @@ function buildSuccessWebhookPayload(input: {
       processed: report.processed,
       published: report.published,
       draft: report.draft,
+      pending_media: report.pending_media,
       rejected: report.rejected,
       dropped_silent: report.dropped_silent,
       errors: report.errors,

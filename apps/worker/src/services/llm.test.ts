@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CATEGORIES, GatekeeperSchema, buildGatekeeperPrompt } from "../prompts.js";
+import {
+  CATEGORIES,
+  EditorSchema,
+  GatekeeperSchema,
+  buildEditorPrompt,
+  buildGatekeeperPrompt,
+} from "../prompts.js";
 
 const { geminiGenerateContentMock } = vi.hoisted(() => ({ geminiGenerateContentMock: vi.fn() }));
 
@@ -13,12 +19,14 @@ import {
   DEFAULT_DECISION_MODEL,
   DEFAULT_EDITOR_MODEL,
   DEFAULT_GEMINI_LITE_MODEL,
+  EDITOR_RESPONSE_SCHEMA,
   GATEKEEPER_RESPONSE_SCHEMA,
   NonRetryableLlmError,
   classifyArticle,
   createDeepSeekGenerator,
   createDecisionGenerator,
   createGenerator,
+  normalizeEditorOutput,
   resolveDecisionModel,
   synthesizeArticle,
   validateGate,
@@ -535,7 +543,86 @@ describe("createDecisionGenerator / resolveDecisionModel", () => {
     );
 
     expect(outcome.status).toBe("ok");
+    if (outcome.status === "ok") expect(outcome.article.needs_real_photo).toBe(false);
     expect(calls[0]).toBe(DEFAULT_EDITOR_MODEL);
     expect(calls[0]).toBe("gemini-4-hydrogen");
+  });
+});
+
+describe("EditorSchema / EDITOR_RESPONSE_SCHEMA / normalizeEditorOutput — needs_real_photo", () => {
+  const baseEditorPayload = {
+    title: "Nowy ciągnik John Deere 9RX 830",
+    content_html: "<h2>Wstęp</h2><p>Treść o ciągniku.</p>",
+    tldr: ["a", "b", "c"],
+    tags: ["Ciągniki", "AGTECH"],
+    tech_summary: { podmiot: "John Deere", technologia: "ciągnik 9RX 830", cel_wdrozenia: "wysoka moc" },
+    slug: "john-deere-9rx-830",
+    external_refs: [],
+  };
+
+  it("EditorSchema obsługuje needs_real_photo true, false i domyślnie false", () => {
+    expect(EditorSchema.parse({ ...baseEditorPayload, needs_real_photo: true }).needs_real_photo).toBe(true);
+    expect(EditorSchema.parse({ ...baseEditorPayload, needs_real_photo: false }).needs_real_photo).toBe(false);
+    expect(EditorSchema.parse(baseEditorPayload).needs_real_photo).toBe(false);
+  });
+
+  it("EDITOR_RESPONSE_SCHEMA zawiera needs_real_photo typu BOOLEAN w properties i required", () => {
+    const schema = EDITOR_RESPONSE_SCHEMA as unknown as {
+      properties: { needs_real_photo?: { type: string } };
+      required: readonly string[];
+    };
+    expect(schema.properties.needs_real_photo).toEqual({ type: "BOOLEAN" });
+    expect(schema.required).toContain("needs_real_photo");
+  });
+
+  it("normalizeEditorOutput zachowuje needs_real_photo true/false oraz domyślnie false", () => {
+    const withTrue = normalizeEditorOutput(EditorSchema.parse({ ...baseEditorPayload, needs_real_photo: true }));
+    expect(withTrue.needs_real_photo).toBe(true);
+
+    const withFalse = normalizeEditorOutput(EditorSchema.parse({ ...baseEditorPayload, needs_real_photo: false }));
+    expect(withFalse.needs_real_photo).toBe(false);
+
+    const withUndefined = normalizeEditorOutput({
+      ...EditorSchema.parse(baseEditorPayload),
+      needs_real_photo: undefined as unknown as boolean,
+    });
+    expect(withUndefined.needs_real_photo).toBe(false);
+  });
+
+  it("buildEditorPrompt zawiera regułę dla needs_real_photo i zachowuje ją w trybie repair (feedback)", async () => {
+    const prompt = buildEditorPrompt({
+      category: "Inteligentne Maszyny i Drony",
+      originalTitle: "Premiera John Deere 9RX 830",
+      articleText: "Treść artykułu o ciągniku.",
+    });
+    expect(prompt).toContain("needs_real_photo");
+    expect(prompt).toContain("ciągnik");
+    expect(prompt).toContain("oprogramowanie/SaaS");
+
+    let seenPrompt = "";
+    let seenSchema: unknown;
+    const outcome = await synthesizeArticle(
+      {
+        category: "Inteligentne Maszyny i Drony",
+        originalTitle: "Premiera John Deere 9RX 830",
+        articleText: "Treść artykułu o ciągniku.",
+        feedback: {
+          previousArticle: EditorSchema.parse({ ...baseEditorPayload, needs_real_photo: true }),
+          issues: [{ stage: "R3", claim: "Niepewny fakt", verdict: "uncertain" }],
+        },
+      },
+      {
+        generate: async ({ prompt: p, responseSchema }) => {
+          seenPrompt = p;
+          seenSchema = responseSchema;
+          return JSON.stringify({ ...baseEditorPayload, needs_real_photo: true });
+        },
+      }
+    );
+
+    expect(seenPrompt).toContain('"needs_real_photo":true');
+    expect(seenSchema).toBe(EDITOR_RESPONSE_SCHEMA);
+    expect(outcome.status).toBe("ok");
+    if (outcome.status === "ok") expect(outcome.article.needs_real_photo).toBe(true);
   });
 });

@@ -39,6 +39,7 @@ const ARTICLE: EditorOut = {
   tech_summary: { podmiot: "Firma X", technologia: "drony RTK", cel_wdrozenia: "mniej oprysków" },
   slug: "drony-rtk-w-sadownictwie",
   external_refs: [],
+  needs_real_photo: false,
 };
 
 const ATOM: R2Atom = { text: "Firma X ma 40% rynku.", type: "external", evidence: "" };

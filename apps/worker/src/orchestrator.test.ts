@@ -637,6 +637,7 @@ describe("runOnce", () => {
               tech_summary: { podmiot: "p", technologia: "t", cel_wdrozenia: "c" },
               slug: "t",
               external_refs: [],
+              needs_real_photo: false,
             },
           },
         })
@@ -2368,5 +2369,197 @@ describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
     ]);
     expect(JSON.stringify(report.articles)).not.toContain("text_content");
     expect(sent).toEqual([]);
+  });
+
+  it("pending_media: osobny licznik, nie podbija draft/draft_rate, liczy repair_success i dopisuje media_status do articles[]", async () => {
+    const clearFailureSpy = vi.fn(async () => {});
+    const store = fakeStore();
+    const lead = store.seed({
+      sourceId: "s1",
+      sourceUrl: "https://x/lead",
+      status: "scored",
+      score: 9,
+      clusterKey: "jd-9rx",
+    });
+    const extra = store.seed({
+      sourceId: "s2",
+      sourceUrl: "https://x/extra",
+      status: "scored",
+      score: 7,
+      clusterKey: "jd-9rx",
+    });
+
+    const report = await runOnceRaw(POOL, { ...CONFIG, MAX_PUBLISHED_PER_RUN: 2 }, {
+      ...defaultInfra(store),
+      loadSources: async () => [],
+      getFailure: async () => null,
+      clearFailure: clearFailureSpy,
+      process: async (): Promise<ArticleOutcome> => ({
+        status: "draft",
+        articleId: "pm-1",
+        slug: "john-deere-9rx",
+        title: "John Deere 9RX",
+        needsHumanCheck: true,
+        mediaStatus: "pending_media",
+        pendingMedia: true,
+        via: "direct",
+        repairAttempts: 1,
+        repaired: true,
+        repairedClaims: ["parametr"],
+      }),
+      log: () => {},
+    });
+
+    expect(report.pending_media).toBe(1);
+    expect(report.draft).toBe(0);
+    expect(report.published).toBe(0);
+    expect(report.draft_rate).toBe(0);
+    expect(report.image_fallback_used).toBe(0);
+    expect(report.repair_attempts).toBe(1);
+    expect(report.repair_success).toBe(1);
+    expect(report.repair_failed).toBe(0);
+    expect(clearFailureSpy).toHaveBeenCalledWith(POOL, "https://x/lead");
+    expect(store.rows.find((row) => row.id === lead.id)?.status).toBe("done");
+    expect(store.rows.find((row) => row.id === extra.id)?.status).toBe("done");
+    expect(report.articles).toEqual([
+      {
+        id: "pm-1",
+        status: "draft",
+        needs_human_check: true,
+        media_status: "pending_media",
+        title: "John Deere 9RX",
+        slug: "john-deere-9rx",
+      },
+    ]);
+  });
+
+  it("pending_media: budżet publishBudget = published + pending_media zatrzymuje pętlę po osiągnięciu limitu", async () => {
+    const processedUrls: string[] = [];
+    const responses: ArticleOutcome[] = [
+      {
+        status: "draft",
+        articleId: "pm-1",
+        slug: "maszyna-1",
+        title: "Maszyna 1",
+        needsHumanCheck: true,
+        mediaStatus: "pending_media",
+        pendingMedia: true,
+        via: "direct",
+      },
+      {
+        status: "published",
+        articleId: "pub-2",
+        slug: "saas-2",
+        title: "SaaS 2",
+        needsHumanCheck: false,
+        mediaStatus: "ai",
+        via: "direct",
+        imageVia: "ai",
+      },
+      {
+        status: "draft",
+        articleId: "pm-3",
+        slug: "maszyna-3",
+        title: "Maszyna 3",
+        needsHumanCheck: true,
+        mediaStatus: "pending_media",
+        pendingMedia: true,
+        via: "direct",
+      },
+    ];
+    let idx = 0;
+
+    // Limit 1: jeden pending_media zamyka budżet i nie przepuszcza kolejnych 2 kandydatów
+    const reportLimit1 = await runOnce(POOL, { ...CONFIG, MAX_PUBLISHED_PER_RUN: 1 }, {
+      loadSources: async () => [SOURCES[0]!],
+      ingest: async () => ({
+        sourceId: "s1",
+        type: "rss" as const,
+        candidates: [
+          candidate("s1", "https://x/1"),
+          candidate("s1", "https://x/2"),
+          candidate("s1", "https://x/3"),
+        ],
+        error: null,
+      }),
+      process: async (_pool, cand) => {
+        processedUrls.push(cand.sourceUrl);
+        return responses[idx++]!;
+      },
+      log: () => {},
+    });
+
+    expect(processedUrls).toEqual(["https://x/1"]);
+    expect(reportLimit1.pending_media).toBe(1);
+    expect(reportLimit1.published).toBe(0);
+    expect(reportLimit1.processed).toBe(1);
+
+    // Limit 2: 1 pending_media + 1 published zamyka budżet, trzeci kandydat nie rusza
+    processedUrls.length = 0;
+    idx = 0;
+    const reportLimit2 = await runOnce(POOL, { ...CONFIG, MAX_PUBLISHED_PER_RUN: 2 }, {
+      loadSources: async () => [SOURCES[0]!],
+      ingest: async () => ({
+        sourceId: "s1",
+        type: "rss" as const,
+        candidates: [
+          candidate("s1", "https://x/1"),
+          candidate("s1", "https://x/2"),
+          candidate("s1", "https://x/3"),
+        ],
+        error: null,
+      }),
+      process: async (_pool, cand) => {
+        processedUrls.push(cand.sourceUrl);
+        return responses[idx++]!;
+      },
+      log: () => {},
+    });
+
+    expect(processedUrls).toEqual(["https://x/1", "https://x/2"]);
+    expect(reportLimit2.pending_media).toBe(1);
+    expect(reportLimit2.published).toBe(1);
+    expect(reportLimit2.draft).toBe(0);
+    expect(reportLimit2.draft_rate).toBe(0);
+  });
+
+  it("dry-run z wouldBe='pending_media' po czystym repairze liczy repair_success (nie repair_failed)", async () => {
+    const report = await runOnce(POOL, CONFIG, {
+      dryRun: true,
+      url: "https://x/tractor",
+      process: async (): Promise<ArticleOutcome> => ({
+        status: "dry_run",
+        wouldBe: "pending_media",
+        via: "direct",
+        review: {
+          status: "published",
+          needsHumanCheck: false,
+          stage: null,
+          issues: [],
+          cleanedHtml: "<p>ok</p>",
+          removedInferences: [],
+          external: [],
+          repairAttempts: 1,
+          repaired: true,
+          repairedClaims: ["claim"],
+          article: {
+            title: "Ciągnik X",
+            content_html: "<p>ok</p>",
+            tldr: ["a", "b", "c"],
+            tags: ["maszyny"],
+            tech_summary: { podmiot: "X", technologia: "ciągnik", cel_wdrozenia: "praca" },
+            slug: "ciagnik-x",
+            external_refs: [],
+            needs_real_photo: true,
+          },
+        },
+      }),
+      log: () => {},
+    });
+
+    expect(report.dry_run).toBe(1);
+    expect(report.repair_attempts).toBe(1);
+    expect(report.repair_success).toBe(1);
+    expect(report.repair_failed).toBe(0);
   });
 });

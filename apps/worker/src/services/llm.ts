@@ -140,8 +140,9 @@ export const EDITOR_RESPONSE_SCHEMA = {
         required: ["claim", "type", "source"],
       },
     },
+    needs_real_photo: { type: "BOOLEAN" },
   },
-  required: ["title", "content_html", "tldr", "tags", "tech_summary", "slug", "external_refs"],
+  required: ["title", "content_html", "tldr", "tags", "tech_summary", "slug", "external_refs", "needs_real_photo"],
 } as const;
 
 /** Redaktor (Dokumentacja §4 KROK 4): 1 szablon × persona działu, walidacja Zod, normalizacja metadanych. */
@@ -163,7 +164,7 @@ export async function synthesizeArticle(input: EditorPromptInput, deps: EditorDe
   }
 }
 
-function normalizeEditorOutput(article: EditorOut): EditorOut {
+export function normalizeEditorOutput(article: EditorOut): EditorOut {
   const tags = [...new Set(article.tags.map((tag) => tag.trim().toLowerCase()).filter(Boolean))].slice(0, 4);
   const title = article.title.trim();
   const slug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(article.slug) ? article.slug : slugify(title);
@@ -182,6 +183,7 @@ function normalizeEditorOutput(article: EditorOut): EditorOut {
     external_refs: article.external_refs
       .map((ref) => ({ claim: ref.claim.trim(), type: ref.type, source: ref.source.trim() }))
       .filter((ref) => ref.claim.length > 0),
+    needs_real_photo: article.needs_real_photo ?? false,
   };
 }
 

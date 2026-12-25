@@ -24,6 +24,7 @@ const ARTICLE: EditorOut = {
   tech_summary: { podmiot: "Firma", technologia: "drony", cel_wdrozenia: "oszczędność" },
   slug: "drony-rtk",
   external_refs: [],
+  needs_real_photo: false,
 };
 
 const SCRAPED_OK: ScrapeOutcome = {
@@ -1599,5 +1600,200 @@ describe("buildArticleExternalRefs — filtr wariantów językowych i podmiana w
     });
 
     expect(refs.map((r) => r.title)).toEqual(["Podstrona", "Root"]);
+  });
+});
+
+describe("processArticle — needs_real_photo / pending_media (MEDIA-2)", () => {
+  const REAL_PHOTO_ARTICLE: EditorOut = {
+    ...ARTICLE,
+    title: "Premiera John Deere 9RX 830",
+    slug: "john-deere-9rx-830",
+    needs_real_photo: true,
+  };
+
+  it("needs_real_photo=true po zielonym review: 0 wywołań mediaSet/media, zapis draft z pending_media", async () => {
+    const mediaSpy = vi.fn(async () => ({ url: "https://media.kombain.pl/articles/should-not-run.webp", via: "ai" as const }));
+    const mediaSetSpy = vi.fn(async () => ({
+      cover: { url: "https://media.kombain.pl/articles/should-not-run.webp", via: "ai" as const },
+      contentHtml: REAL_PHOTO_ARTICLE.content_html,
+      inlineGenerated: 1,
+      inlineFailed: 0,
+      inlineErrors: [],
+    }));
+    const saveSpy = vi.fn(async () => ({ status: "draft" as const, articleId: "pm-1", slug: "john-deere-9rx-830" }));
+
+    const deps = base({
+      synthesize: vi.fn(async () => ({ status: "ok" as const, article: REAL_PHOTO_ARTICLE })),
+      review: vi.fn(async () => ({
+        status: "published" as const,
+        needsHumanCheck: false,
+        stage: null,
+        issues: [],
+        cleanedHtml: REAL_PHOTO_ARTICLE.content_html,
+        removedInferences: [],
+        external: [],
+        repairAttempts: 1,
+        repaired: true,
+        repairedClaims: ["claim-1"],
+        article: REAL_PHOTO_ARTICLE,
+      })),
+      media: mediaSpy,
+      mediaSet: mediaSetSpy,
+      save: saveSpy,
+    });
+
+    const outcome = await processArticle(POOL, CANDIDATE, deps);
+
+    expect(mediaSpy).not.toHaveBeenCalled();
+    expect(mediaSetSpy).not.toHaveBeenCalled();
+    expect(saveSpy).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({
+        status: "draft",
+        needsHumanCheck: true,
+        imageUrl: null,
+        imageAttribution: null,
+        imageSourceUrl: null,
+        mediaStatus: "pending_media",
+        rejectionReason: null,
+      })
+    );
+    expect(outcome).toMatchObject({
+      status: "draft",
+      articleId: "pm-1",
+      slug: "john-deere-9rx-830",
+      needsHumanCheck: true,
+      mediaStatus: "pending_media",
+      pendingMedia: true,
+      repairAttempts: 1,
+      repaired: true,
+    });
+    if (outcome.status === "draft") {
+      expect(outcome.imageVia).toBeUndefined();
+    }
+  });
+
+  it("needs_real_photo=true w --dry-run zwraca wouldBe='pending_media' bez zapisu i bez mediów", async () => {
+    const mediaSpy = vi.fn(async () => ({ url: "https://media.kombain.pl/x.webp", via: "ai" as const }));
+    const mediaSetSpy = vi.fn();
+    const deps = base({
+      persist: false,
+      synthesize: vi.fn(async () => ({ status: "ok" as const, article: REAL_PHOTO_ARTICLE })),
+      review: vi.fn(async () => ({
+        status: "published" as const,
+        needsHumanCheck: false,
+        stage: null,
+        issues: [],
+        cleanedHtml: REAL_PHOTO_ARTICLE.content_html,
+        removedInferences: [],
+        external: [],
+        article: REAL_PHOTO_ARTICLE,
+      })),
+      media: mediaSpy,
+      mediaSet: mediaSetSpy as unknown as PipelineOverrides["mediaSet"],
+    });
+
+    const outcome = await processArticle(POOL, CANDIDATE, deps);
+
+    expect(outcome).toMatchObject({ status: "dry_run", wouldBe: "pending_media" });
+    expect(mediaSpy).not.toHaveBeenCalled();
+    expect(mediaSetSpy).not.toHaveBeenCalled();
+    expect(deps.save).not.toHaveBeenCalled();
+  });
+
+  it("needs_real_photo=false zachowuje AI flow i przekazuje mediaStatus='ai' albo 'default' do save", async () => {
+    const aiSave = vi.fn(async () => ({ status: "published" as const, articleId: "pub-ai", slug: "drony-rtk" }));
+    const aiMedia = vi.fn(async () => ({ url: "https://media.kombain.pl/articles/drony-rtk.webp", via: "ai" as const }));
+    const aiOutcome = await processArticle(POOL, CANDIDATE, base({ media: aiMedia, save: aiSave }));
+
+    expect(aiMedia).toHaveBeenCalledTimes(1);
+    expect(aiSave).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({
+        status: "published",
+        mediaStatus: "ai",
+        imageAttribution: null,
+        imageSourceUrl: null,
+      })
+    );
+    expect(aiOutcome).toMatchObject({ status: "published", mediaStatus: "ai", imageVia: "ai" });
+
+    const defSave = vi.fn(async () => ({ status: "published" as const, articleId: "pub-def", slug: "drony-rtk" }));
+    const defMedia = vi.fn(async () => ({
+      url: "https://media.kombain.pl/defaults/maszyny.webp",
+      via: "default" as const,
+      fallbackReason: "quota",
+    }));
+    const defOutcome = await processArticle(POOL, CANDIDATE, base({ media: defMedia, save: defSave }));
+
+    expect(defSave).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({
+        status: "published",
+        mediaStatus: "default",
+        imageAttribution: null,
+        imageSourceUrl: null,
+      })
+    );
+    expect(defOutcome).toMatchObject({ status: "published", mediaStatus: "default", imageVia: "default" });
+  });
+
+  it("fail review (nawet przy needs_real_photo=true) i błąd Redaktora zapisują draft z mediaStatus=null", async () => {
+    const failReviewSave = vi.fn(async () => ({ status: "draft" as const, articleId: "rev-draft", slug: "john-deere-9rx-830" }));
+    const failReviewOutcome = await processArticle(
+      POOL,
+      CANDIDATE,
+      base({
+        synthesize: vi.fn(async () => ({ status: "ok" as const, article: REAL_PHOTO_ARTICLE })),
+        review: vi.fn(async () => ({
+          status: "draft" as const,
+          needsHumanCheck: true,
+          stage: "R3" as const,
+          issues: ["uncertain: parametr"],
+          cleanedHtml: REAL_PHOTO_ARTICLE.content_html,
+          removedInferences: [],
+          external: [],
+          article: REAL_PHOTO_ARTICLE,
+        })),
+        save: failReviewSave,
+      })
+    );
+
+    expect(failReviewSave).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({
+        status: "draft",
+        needsHumanCheck: true,
+        imageUrl: null,
+        imageAttribution: null,
+        imageSourceUrl: null,
+        mediaStatus: null,
+      })
+    );
+    expect(failReviewOutcome).toMatchObject({ status: "draft", mediaStatus: null });
+    if (failReviewOutcome.status === "draft") expect(failReviewOutcome.pendingMedia).toBeUndefined();
+
+    const editorErrSave = vi.fn(async () => ({ status: "draft" as const, articleId: "err-draft", slug: "drony-rtk" }));
+    const editorErrOutcome = await processArticle(
+      POOL,
+      CANDIDATE,
+      base({
+        synthesize: vi.fn(async () => ({ status: "error" as const, error: "timeout" })),
+        save: editorErrSave,
+      })
+    );
+
+    expect(editorErrSave).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({
+        status: "draft",
+        needsHumanCheck: true,
+        imageUrl: null,
+        imageAttribution: null,
+        imageSourceUrl: null,
+        mediaStatus: null,
+      })
+    );
+    expect(editorErrOutcome).toMatchObject({ status: "draft", mediaStatus: null });
   });
 });

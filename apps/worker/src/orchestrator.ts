@@ -60,6 +60,7 @@ export interface RunReport {
   published: number;
   rejected: number;
   draft: number;
+  pending_media: number;
   dry_run: number;
   dropped_silent: number;
   errors: string[];
@@ -223,6 +224,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     published: 0,
     rejected: 0,
     draft: 0,
+    pending_media: 0,
     dry_run: 0,
     dropped_silent: 0,
     errors: [],
@@ -445,8 +447,13 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
       const remaining = queue.length - index;
       const candidateId = typeof candidate.id === "string" ? candidate.id : null;
 
-      if (out.published >= publishBudget) {
-        log({ event: "run_limit_reached", published: out.published, remaining });
+      if (out.published + out.pending_media >= publishBudget) {
+        log({
+          event: "run_limit_reached",
+          published: out.published,
+          pending_media: out.pending_media,
+          remaining,
+        });
         break;
       }
       if (out.processed >= maxProcessed) {
@@ -960,6 +967,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
           id: outcome.articleId,
           status: "published",
           needs_human_check: outcome.needsHumanCheck ?? false,
+          ...(outcome.mediaStatus !== undefined ? { media_status: outcome.mediaStatus } : {}),
           title: outcome.title ?? outcome.slug,
           slug: outcome.slug,
         });
@@ -971,14 +979,21 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
       countVerify(report, outcome.verify);
       countRepair(report, outcome.repairAttempts, outcome.repaired, true);
       break;
-    case "draft":
-      report.draft += 1;
+    case "draft": {
+      const isPendingMedia = outcome.pendingMedia === true;
+      if (isPendingMedia) {
+        report.pending_media += 1;
+      } else {
+        report.draft += 1;
+      }
       if (outcome.articleId && outcome.slug) {
         report.articles ??= [];
+        const mediaStatus = isPendingMedia ? (outcome.mediaStatus ?? "pending_media") : outcome.mediaStatus;
         report.articles.push({
           id: outcome.articleId,
           status: "draft",
           needs_human_check: outcome.needsHumanCheck ?? true,
+          ...(mediaStatus !== undefined ? { media_status: mediaStatus } : {}),
           title: outcome.title ?? outcome.slug,
           slug: outcome.slug,
         });
@@ -987,8 +1002,9 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
       report.fallback_used += outcome.extraFallbacks ?? 0;
       if (outcome.researchFailed) report.research_failed += 1;
       countVerify(report, outcome.verify);
-      countRepair(report, outcome.repairAttempts, outcome.repaired, false);
+      countRepair(report, outcome.repairAttempts, outcome.repaired, isPendingMedia);
       break;
+    }
     case "rejected":
       report.rejected += 1;
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
@@ -1009,7 +1025,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
         report,
         outcome.review?.repairAttempts,
         outcome.review?.repaired,
-        outcome.wouldBe === "published"
+        outcome.wouldBe === "published" || outcome.wouldBe === "pending_media"
       );
       break;
   }

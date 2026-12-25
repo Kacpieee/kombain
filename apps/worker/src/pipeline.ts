@@ -5,6 +5,7 @@ import {
   rejectArticle,
   saveArticle,
 } from "@kombain/db";
+import type { MediaStatus } from "@kombain/db";
 import type { AppConfig } from "./config.js";
 import { normalizeUrl } from "./services/ingestion.js";
 import type { RawArticleCandidate } from "./services/ingestion.js";
@@ -57,6 +58,7 @@ export type ArticleOutcome =
       slug: string;
       title?: string;
       needsHumanCheck?: boolean;
+      mediaStatus?: MediaStatus;
       via: string | null;
       imageVia: ProcessedImage["via"];
       imageFallbackReason?: string;
@@ -78,6 +80,8 @@ export type ArticleOutcome =
       slug: string;
       title?: string;
       needsHumanCheck?: boolean;
+      mediaStatus?: MediaStatus | null;
+      pendingMedia?: boolean;
       via: string | null;
       imageVia?: ProcessedImage["via"];
       verify?: VerifyStats;
@@ -92,7 +96,7 @@ export type ArticleOutcome =
   | { status: "error"; stage: "scrape" | "gate" | "editor" | "review" | "persist" | "pipeline"; error: string }
   | {
       status: "dry_run";
-      wouldBe: "published" | "draft" | "rejected";
+      wouldBe: "published" | "pending_media" | "draft" | "rejected";
       article?: EditorOut;
       review?: ReviewOutcome;
       reason?: string;
@@ -301,6 +305,9 @@ export async function processArticle(
       tldr: null,
       techSummary: null,
       imageUrl: null,
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: null,
       tags: [],
       rejectionReason: `Błąd Redaktora: ${edited.error}`,
       needsHumanCheck: true,
@@ -314,6 +321,7 @@ export async function processArticle(
         slug: saved.slug,
         title: draftTitle,
         needsHumanCheck: true,
+        mediaStatus: null,
         via,
         extraFallbacks,
         ...(researchFailed ? { researchFailed: true } : {}),
@@ -378,6 +386,9 @@ export async function processArticle(
       tldr: reviewed.article.tldr,
       techSummary: reviewed.article.tech_summary,
       imageUrl: null,
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: null,
       tags: reviewed.article.tags,
       rejectionReason: reviewed.issues.join("; ") || `Review ${reviewed.stage}`,
       needsHumanCheck,
@@ -391,6 +402,7 @@ export async function processArticle(
         slug: saved.slug,
         title: reviewed.article.title,
         needsHumanCheck,
+        mediaStatus: null,
         via,
         verify: reviewed.verify,
         repairAttempts: reviewed.repairAttempts,
@@ -400,7 +412,61 @@ export async function processArticle(
         ...(researchFailed ? { researchFailed: true } : {}),
       };
     }
-    return persistFailure(saved.status);
+    return persistFailure(saved.status, "reason" in saved ? saved.reason : undefined);
+  }
+
+  if (reviewed.article.needs_real_photo) {
+    if (!persist) {
+      return {
+        status: "dry_run",
+        wouldBe: "pending_media",
+        article: reviewed.article,
+        review: reviewed,
+        via,
+        extraFallbacks,
+        externalRefs,
+        ...(researchFailed ? { researchFailed: true } : {}),
+      };
+    }
+
+    const saved = await save(pool, {
+      status: "draft",
+      sourceId: candidate.sourceId,
+      sourceUrl: candidate.sourceUrl,
+      categoryName: category,
+      title: reviewed.article.title,
+      contentHtml: reviewed.cleanedHtml,
+      tldr: reviewed.article.tldr,
+      techSummary: reviewed.article.tech_summary,
+      imageUrl: null,
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: "pending_media",
+      tags: reviewed.article.tags,
+      rejectionReason: null,
+      needsHumanCheck: true,
+      externalRefs,
+    });
+
+    if (saved.status === "draft") {
+      return {
+        status: "draft",
+        articleId: saved.articleId,
+        slug: saved.slug,
+        title: reviewed.article.title,
+        needsHumanCheck: true,
+        mediaStatus: "pending_media",
+        pendingMedia: true,
+        via,
+        verify: reviewed.verify,
+        repairAttempts: reviewed.repairAttempts,
+        repaired: reviewed.repaired,
+        repairedClaims: reviewed.repairedClaims,
+        extraFallbacks,
+        ...(researchFailed ? { researchFailed: true } : {}),
+      };
+    }
+    return persistFailure(saved.status, "reason" in saved ? saved.reason : undefined);
   }
 
   if (!persist) {
@@ -448,6 +514,7 @@ export async function processArticle(
     inlineImageErrors = mediaResult.inlineErrors;
   }
 
+  const mediaStatus: MediaStatus = cover.via === "default" ? "default" : "ai";
   const saved = await save(pool, {
     status: "published",
     sourceId: candidate.sourceId,
@@ -458,6 +525,9 @@ export async function processArticle(
     tldr: reviewed.article.tldr,
     techSummary: reviewed.article.tech_summary,
     imageUrl: cover.url,
+    imageAttribution: null,
+    imageSourceUrl: null,
+    mediaStatus,
     tags: reviewed.article.tags,
     externalRefs,
   });
@@ -469,6 +539,7 @@ export async function processArticle(
       slug: saved.slug,
       title: reviewed.article.title,
       needsHumanCheck: false,
+      mediaStatus,
       via,
       imageVia: cover.via,
       ...(cover.via === "default" && cover.fallbackReason ? { imageFallbackReason: cover.fallbackReason } : {}),
@@ -483,7 +554,7 @@ export async function processArticle(
       ...(researchFailed ? { researchFailed: true } : {}),
     };
   }
-  return persistFailure(saved.status);
+  return persistFailure(saved.status, "reason" in saved ? saved.reason : undefined);
 }
 
 function persistFailure(status: "published" | "draft" | "blocked" | "dropped", reason?: string): ArticleOutcome {
