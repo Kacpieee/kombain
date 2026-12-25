@@ -42,6 +42,7 @@ const CONFIG: AppConfig = {
   R2_ACCESS_KEY_ID: undefined,
   R2_SECRET_ACCESS_KEY: undefined,
   R2_PUBLIC_BASE_URL: "https://media.kombain.pl",
+  PUBLIC_SITE_URL: "https://kombain.pl",
   IMAGE_PROVIDER: "gemini",
   IMAGE_MODEL: "gemini-3.1-flash-lite-image",
   FAL_API_KEY: undefined,

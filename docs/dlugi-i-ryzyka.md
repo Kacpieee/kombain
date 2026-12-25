@@ -71,3 +71,10 @@
 - **Problem i wpływ:** Kod jest fail-closed i nie aktywuje Turnstile bez `TURNSTILE_SECRET_KEY`. Przed ustawieniem zmiennych w Pages trzeba utworzyć widget jako **Invisible**, skonfigurować site key i secret oraz zapewnić odniesienie do Cloudflare Turnstile Privacy Addendum w polityce prywatności. Błędny tryb Managed może pokazać użytkownikowi checkbox, a brak wymaganego odniesienia narusza warunki Cloudflare.
 - **Kierunek naprawy:** Przed aktywacją uzyskać decyzję Architekta o treści prawnej, dodać odniesienie do Turnstile Privacy Addendum, utworzyć widget jako Invisible i ustawić `TURNSTILE_SITE_KEY` oraz sekretny `TURNSTILE_SECRET_KEY` w Cloudflare Pages.
 - **Weryfikacja po naprawie:** Na produkcji widget nie wymaga interakcji, polityka prywatności zawiera wymagane odniesienie, poprawny token tworzy jeden rekord i e-mail, a brak/błędny token lub brak sekretu kończy się odpowiednio 400/403/500 bez zapisu; desktop/mobile 320–1440 px bez overflow i z czystą konsolą.
+
+### DR-15. Defense-in-depth dla `CF_CACHE_PURGE_TOKEN` w `notify.ts` i walidacja `PUBLIC_SITE_URL` w `buildArticlePurgeUrls`
+- **Priorytet:** Niski | **Wykryto:** 2026-12-25 (`MEDIA-6` — Reviewer Runda 1/3)
+- **Lokalizacja:** `apps/worker/src/services/notify.ts:35-48`, `apps/worker/src/services/cf-cache.ts:25-29`
+- **Problem i wpływ:** `collectConfigSecrets`/`envSecrets()` w `notify.ts` nie obejmują jeszcze `CF_CACHE_PURGE_TOKEN` (komendy mediowe redagują go osobno przez `collectCliSecrets` + `sanitizePurgeReason`, a pipeline `run` go nie używa), a `buildArticlePurgeUrls` przy surowym `env.PUBLIC_SITE_URL` w CLI nie waliduje protokołu `http(s):` / braku credentials (fail-open chroni zapis DB, ale mógłby wysłać niepoprawny URL do Cloudflare API).
+- **Kierunek naprawy:** Dopisać `CF_CACHE_PURGE_TOKEN` do zbioru sekretów w `notify.ts` oraz zwalidować `siteUrl` w `buildArticlePurgeUrls` z bezpiecznym fallbackiem na `https://kombain.pl`.
+- **Weryfikacja po naprawie:** Testy w `notify.test.ts` i `cf-cache.test.ts` potwierdzające redakcję `CF_CACHE_PURGE_TOKEN` oraz fallback dla błędnego `PUBLIC_SITE_URL`, a następnie `python3 scripts/verify.py` z `exit 0`.

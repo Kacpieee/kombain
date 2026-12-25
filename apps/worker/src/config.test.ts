@@ -280,4 +280,41 @@ describe("loadConfig", () => {
       loadConfig({ ...BASE, COMPLETION_WEBHOOK_BEARER_TOKEN: "tok\rinjected" } as NodeJS.ProcessEnv)
     ).toThrow();
   });
+
+  it("CF_ZONE_ID, CF_CACHE_PURGE_TOKEN i PUBLIC_SITE_URL mają opcjonalne/domyślne wartości i walidację", () => {
+    const defaults = loadConfig(BASE as NodeJS.ProcessEnv);
+    expect(defaults.CF_ZONE_ID).toBeUndefined();
+    expect(defaults.CF_CACHE_PURGE_TOKEN).toBeUndefined();
+    expect(defaults.PUBLIC_SITE_URL).toBe("https://kombain.pl");
+
+    const blanks = loadConfig({
+      ...BASE,
+      CF_ZONE_ID: "   ",
+      CF_CACHE_PURGE_TOKEN: "",
+      PUBLIC_SITE_URL: "   ",
+    } as NodeJS.ProcessEnv);
+    expect(blanks.CF_ZONE_ID).toBeUndefined();
+    expect(blanks.CF_CACHE_PURGE_TOKEN).toBeUndefined();
+    expect(blanks.PUBLIC_SITE_URL).toBe("https://kombain.pl");
+
+    const custom = loadConfig({
+      ...BASE,
+      CF_ZONE_ID: "  zone-123  ",
+      CF_CACHE_PURGE_TOKEN: "  cf-tok-secret  ",
+      PUBLIC_SITE_URL: "  https://staging.kombain.pl///  ",
+    } as NodeJS.ProcessEnv);
+    expect(custom.CF_ZONE_ID).toBe("zone-123");
+    expect(custom.CF_CACHE_PURGE_TOKEN).toBe("cf-tok-secret");
+    expect(custom.PUBLIC_SITE_URL).toBe("https://staging.kombain.pl");
+
+    expect(() =>
+      loadConfig({ ...BASE, CF_CACHE_PURGE_TOKEN: "tok\r\ninjected" } as NodeJS.ProcessEnv)
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...BASE, PUBLIC_SITE_URL: "ftp://kombain.pl" } as NodeJS.ProcessEnv)
+    ).toThrow();
+    expect(() =>
+      loadConfig({ ...BASE, PUBLIC_SITE_URL: "https://user:pass@kombain.pl" } as NodeJS.ProcessEnv)
+    ).toThrow();
+  });
 });

@@ -379,6 +379,10 @@ R2_BUCKET=articles
 R2_ACCESS_KEY_ID=<klucz>
 R2_SECRET_ACCESS_KEY=<sekret>
 R2_PUBLIC_BASE_URL=https://media.kombain.pl
+# Opcjonalny, fail-open Cloudflare URL Cache Purge dla artykułów published (komendy mediowe CLI, wąskie uprawnienie Zone:Cache Purge)
+# CF_ZONE_ID=<zone_id>
+# CF_CACHE_PURGE_TOKEN=<token>
+# PUBLIC_SITE_URL=https://kombain.pl
 EOF
 chmod 600 deploy/worker.env
 ```
@@ -472,7 +476,7 @@ Semantyka:
 
 Artykuły o konkretnych maszynach/pojazdach/dronach/robotach (`needs_real_photo=true`) trafiają do bazy jako `draft` z `media_status='pending_media'` i `needs_human_check=true` (worker nie generuje dla nich grafik AI). Pełne zarządzanie okładkami i zdjęciami śródtekstowymi (`inline`) odbywa się deterministycznymi komendami CLI (domyślnie **Wariant A — human-in-the-loop**, czyli `draft` zostaje szkicem do zatwierdzenia przez człowieka; opcjonalne `--publish` dostępne jest wyłącznie w `attach-media` i `generate-ai-media`).
 
-Wszystkie komendy mediowe przyjmują `--article <ref>` (UUID, stały numer `#14` / `14`, jednoznaczny prefiks UUID ≥8 hex lub `slug`) oraz wstecznie kompatybilny alias `--article-id`:
+Wszystkie komendy mediowe przyjmują `--article <ref>` (dowolny format: UUID, stały numer `#14` / `14`, jednoznaczny prefiks UUID ≥8 hex lub `slug`), natomiast starszy alias `--article-id` w `attach-media` i `generate-ai-media` zachowuje ścisłą walidację UUID dla wstecznej kompatybilności:
 
 ```bash
 # 1. Lista szkiców czekających na zdjęcie (domyślnie --limit 20, max 50)
@@ -531,7 +535,7 @@ docker compose -f deploy/worker.compose.yml run --rm worker \
 Zasady bezpieczeństwa i kody wyjścia (`0` OK, `2` błąd argumentów/walidacji/stanu/niejednoznacznego `ref`, `1` błąd sieci/AI/sharp/R2/DB):
 - `attach-media` i `generate-ai-media` domyślnie zostawiają `status='draft'` i `needs_human_check=true`; opcjonalne `--publish` wymaga niepustego `slug` i `category_id` (ustawia `status='published'`, `published_at = COALESCE(published_at, NOW())`, `needs_human_check=false`). Komendy `attach-inline-media`, `remove-inline-media` i `regenerate-ai-media` nie obsługują `--publish` (zawsze zachowują bieżący status).
 - Rekord `status='rejected'` jest **zawsze** blokowany (nawet z `--force` → `exit 2`).
-- Każda modyfikacja mediów na już opublikowanym artykule (`status='published'`) wymaga jawnej flagi `--force` (bez `--force` → `exit 2`). Operacja z `--force` zachowuje `status='published'` i nie nadpisuje `published_at`, a upload na R2 pod nowym kluczem z content-hashem (`articles/{slug}-{contentHash8}.webp` / `-inline-{n}-{contentHash8}.webp`) gwarantuje cache-busting przy `Cache-Control: immutable`.
+- Każda modyfikacja mediów na już opublikowanym artykule (`status='published'`) wymaga jawnej flagi `--force` (bez `--force` → `exit 2`). Operacja z `--force` zachowuje `status='published'` i nie nadpisuje `published_at`, a upload na R2 pod nowym kluczem z content-hashem (`articles/{slug}-{contentHash8}.webp` / `-inline-{n}-{contentHash8}.webp`) gwarantuje cache-busting przy `Cache-Control: immutable`. Po udanym zapisie w DB dla końcowego statusu `published` (`--force` lub `--publish`) CLI uruchamia opcjonalny, fail-open Cloudflare URL Cache Purge (patrz §15.4).
 - Fail-fast przed siecią i AI: błędy referencji artykułu (`not_found` / `ambiguous` / `invalid`), stanu artykułu oraz nieistniejącego slotu `--replace`/`--slot`/`inline:<N>` lub sekcji `--after-section` zwracają `exit 2` zanim zostanie pobrany obraz lub wywołany provider AI/R2.
 - `generate-ai-media` oraz `regenerate-ai-media` działają fail-closed dla `IMAGE_PROVIDER=off` lub braku klucza/R2 (bez cichego fallbacku na `defaults/*.webp`). Podmiana okładki na AI zeruje `image_attribution` i `image_source_url` do `NULL`.
 
@@ -717,6 +721,14 @@ Równoległy Manual Flow **„Opublikuj zaznaczone”** (`location: "collection"
 
 ### 15.4 Cache po publikacji
 
-Deploy hook odświeża build Pages. SSR-owe odpowiedzi mają `s-maxage=3600` + SWR, więc po edycji artykułu w Directusie Cache-Control nadal może podać starą wersję do 1 h. Docelowo dodaj purge cache Cloudflare w tym samym Flow (wymaga `CF_ZONE_ID` + tokenu z uprawnieniem `Cache Purge`); do tego czasu ręczny purge po ważnej korekcie.
+Deploy hook odświeża build Pages. SSR-owe odpowiedzi mają `s-maxage=3600` + SWR, więc po edycji artykułu w Directusie Cache-Control nadal może podać starą wersję do 1 h.
+
+**Opcjonalny, fail-open Cloudflare URL Cache Purge w workerze (komendy mediowe CLI):**
+- Aby po zmianie okładki/zdjęć inline lub publikacji z CLI (`attach-media`, `attach-inline-media`, `remove-inline-media`, `generate-ai-media`, `regenerate-ai-media`) natychmiast odświeżyć cache SSR dla opublikowanych artykułów, ustaw w `deploy/worker.env` na VPS (nigdy w repo):
+  - `CF_ZONE_ID` — ID strefy Cloudflare dla `kombain.pl`,
+  - `CF_CACHE_PURGE_TOKEN` — sekretny token API z wąskim uprawnieniem wyłącznie `Zone:Cache Purge` (tylko dla strefy `kombain.pl`),
+  - `PUBLIC_SITE_URL` — opcjonalny publiczny adres serwisu (domyślnie `https://kombain.pl`).
+- Worker wywołuje `POST /client/v4/zones/:zone_id/purge_cache` wyłącznie po udanym zapisie w DB dla artykułu o końcowym statusie `published` (`--force` lub `--publish`), czyszcząc URL-e `/artykul/{slug}`, `/` oraz `/kategoria/{category_slug}`. Dla `draft` żądanie nie jest wysyłane (`cachePurge.reason = "not_published"`).
+- Mechanizm jest **fail-open**: brak konfiguracji, timeout lub błąd API Cloudflare nigdy nie cofa zapisu w DB ani nie zmienia `exit 0` (wynik trafia do pola `cachePurge` w JSON bez ujawniania tokenu). Po ręcznych edycjach w samym Directusie nadal możesz dodać purge w Flow lub wykonać ręczny purge po ważnej korekcie.
 
 Uwaga: `uploadToR2` ustawia `Cache-Control: public, max-age=31536000, immutable`. Podmiana defaultu pod tą samą nazwą nie odświeży cache — użyj nowej nazwy/version (wymaga zmiany `DEFAULT_CATEGORY_IMAGES` i deployu workera) albo wykonaj purge R2/CDN.

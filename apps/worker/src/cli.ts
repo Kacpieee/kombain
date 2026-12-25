@@ -36,6 +36,11 @@ import { runOnce } from "./orchestrator.js";
 import type { RunReport } from "./orchestrator.js";
 import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
 import {
+  DEFAULT_PUBLIC_SITE_URL,
+  buildArticlePurgeUrls,
+  purgeCloudflareUrls,
+} from "./services/cf-cache.js";
+import {
   DEFAULT_ARTICLE_IMAGES_MAX,
   DEFAULT_ARTICLE_IMAGES_MIN,
   DEFAULT_FAL_IMAGE_MODEL,
@@ -763,6 +768,9 @@ export function maskEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     COMPLETION_WEBHOOK_BEARER_TOKEN: secret("COMPLETION_WEBHOOK_BEARER_TOKEN"),
     R2_ENDPOINT: secret("R2_ENDPOINT"),
     R2_BUCKET: env.R2_BUCKET ?? "articles",
+    CF_ZONE_ID: secret("CF_ZONE_ID"),
+    CF_CACHE_PURGE_TOKEN: secret("CF_CACHE_PURGE_TOKEN"),
+    PUBLIC_SITE_URL: env.PUBLIC_SITE_URL?.trim() || DEFAULT_PUBLIC_SITE_URL,
     IMAGE_PROVIDER: env.IMAGE_PROVIDER?.trim() || DEFAULT_IMAGE_PROVIDER,
     IMAGE_MODEL: env.IMAGE_MODEL?.trim() || DEFAULT_GEMINI_IMAGE_MODEL,
     FAL_API_KEY: secret("FAL_API_KEY"),
@@ -807,6 +815,7 @@ export interface CliDeps {
   generateAiCoverOnly?: typeof generateAiCoverOnly;
   generateSingleInlineAiImage?: typeof generateSingleInlineAiImage;
   regenerateAllArticleAiMedia?: typeof regenerateAllArticleAiMedia;
+  purgeCache?: typeof purgeCloudflareUrls;
 }
 
 export function resolveEffectiveNotifyMode(
@@ -1396,6 +1405,15 @@ async function runAttachMedia(
     }
 
     const articleSummary = toArticleMediaSummary(updated, article.article_no);
+    const cachePurge = await maybePurgePublishedArticleCache(
+      {
+        status: articleSummary.status,
+        slug: articleSummary.slug ?? article.slug,
+        categorySlug: article.category_slug,
+      },
+      env,
+      deps
+    );
 
     if (args.json) {
       stdout(
@@ -1413,11 +1431,12 @@ async function runAttachMedia(
             quality: optimized.quality,
             contentHash8: uploaded.contentHash8,
           },
+          cachePurge,
         })
       );
     } else {
       stdout(
-        `OK attach-media #${articleSummary.article_no} id=${articleSummary.id} status=${articleSummary.status} media_status=${articleSummary.media_status ?? "-"} needs_human_check=${articleSummary.needs_human_check} cleared_inline_ai=${clearedInlineAiCount} url=${uploaded.url} (${optimized.width}x${optimized.height}, ${optimized.bytes} B, q${optimized.quality})`
+        `OK attach-media #${articleSummary.article_no} id=${articleSummary.id} status=${articleSummary.status} media_status=${articleSummary.media_status ?? "-"} needs_human_check=${articleSummary.needs_human_check} cleared_inline_ai=${clearedInlineAiCount} cache_purge=${formatCachePurgeLabel(cachePurge)} url=${uploaded.url} (${optimized.width}x${optimized.height}, ${optimized.bytes} B, q${optimized.quality})`
       );
     }
     return 0;
@@ -1578,6 +1597,15 @@ async function runAttachInlineMedia(
     }
 
     const articleSummary = toArticleMediaSummary(updated, article.article_no);
+    const cachePurge = await maybePurgePublishedArticleCache(
+      {
+        status: articleSummary.status,
+        slug: articleSummary.slug ?? article.slug,
+        categorySlug: article.category_slug,
+      },
+      env,
+      deps
+    );
 
     if (args.json) {
       stdout(
@@ -1597,11 +1625,12 @@ async function runAttachInlineMedia(
             contentHash8: uploaded.contentHash8,
           },
           inlineCount: finalFigures.length,
+          cachePurge,
         })
       );
     } else {
       stdout(
-        `OK attach-inline-media #${articleSummary.article_no} mode=${args.placement.mode} slot=${finalSlot} inlineCount=${finalFigures.length} url=${uploaded.url} (${optimized.width}x${optimized.height}, ${optimized.bytes} B, q${optimized.quality})`
+        `OK attach-inline-media #${articleSummary.article_no} mode=${args.placement.mode} slot=${finalSlot} inlineCount=${finalFigures.length} cache_purge=${formatCachePurgeLabel(cachePurge)} url=${uploaded.url} (${optimized.width}x${optimized.height}, ${optimized.bytes} B, q${optimized.quality})`
       );
     }
     return 0;
@@ -1671,6 +1700,17 @@ async function runRemoveInlineMedia(
       articleSummary = toArticleMediaSummary(updated, article.article_no);
     }
 
+    const cachePurge = await maybePurgePublishedArticleCache(
+      {
+        status: articleSummary.status,
+        slug: articleSummary.slug ?? article.slug,
+        categorySlug: article.category_slug,
+        changed: removed.removedCount > 0,
+      },
+      env,
+      deps
+    );
+
     if (args.json) {
       stdout(
         JSON.stringify({
@@ -1680,11 +1720,12 @@ async function runRemoveInlineMedia(
           mode: args.selector.mode,
           removedCount: removed.removedCount,
           remainingInlineCount,
+          cachePurge,
         })
       );
     } else {
       stdout(
-        `OK remove-inline-media #${articleSummary.article_no} mode=${args.selector.mode} removed=${removed.removedCount} remaining=${remainingInlineCount}`
+        `OK remove-inline-media #${articleSummary.article_no} mode=${args.selector.mode} removed=${removed.removedCount} remaining=${remainingInlineCount} cache_purge=${formatCachePurgeLabel(cachePurge)}`
       );
     }
     return 0;
@@ -1750,6 +1791,15 @@ async function runGenerateAiMedia(
     }
 
     const articleSummary = toArticleMediaSummary(updated, article.article_no);
+    const cachePurge = await maybePurgePublishedArticleCache(
+      {
+        status: articleSummary.status,
+        slug: articleSummary.slug ?? article.slug,
+        categorySlug: article.category_slug,
+      },
+      env,
+      deps
+    );
 
     if (args.json) {
       stdout(
@@ -1764,11 +1814,12 @@ async function runGenerateAiMedia(
             contentHash8: generated.contentHash8,
             provider: generated.provider,
           },
+          cachePurge,
         })
       );
     } else {
       stdout(
-        `OK generate-ai-media #${articleSummary.article_no} id=${articleSummary.id} status=${articleSummary.status} media_status=${articleSummary.media_status ?? "-"} needs_human_check=${articleSummary.needs_human_check} provider=${generated.provider} url=${generated.url} (${generated.bytes} B)`
+        `OK generate-ai-media #${articleSummary.article_no} id=${articleSummary.id} status=${articleSummary.status} media_status=${articleSummary.media_status ?? "-"} needs_human_check=${articleSummary.needs_human_check} provider=${generated.provider} cache_purge=${formatCachePurgeLabel(cachePurge)} url=${generated.url} (${generated.bytes} B)`
       );
     }
     return 0;
@@ -1853,6 +1904,15 @@ async function runRegenerateAiMedia(
       }
 
       const articleSummary = toArticleMediaSummary(updated, article.article_no);
+      const cachePurge = await maybePurgePublishedArticleCache(
+        {
+          status: articleSummary.status,
+          slug: articleSummary.slug ?? article.slug,
+          categorySlug: article.category_slug,
+        },
+        env,
+        deps
+      );
       const coverPayload = {
         key: generated.key,
         url: generated.url,
@@ -1869,11 +1929,12 @@ async function runRegenerateAiMedia(
             article: articleSummary,
             provider: generated.provider,
             cover: coverPayload,
+            cachePurge,
           })
         );
       } else {
         stdout(
-          `OK regenerate-ai-media #${articleSummary.article_no} target=cover provider=${generated.provider} url=${generated.url} (${generated.bytes} B)`
+          `OK regenerate-ai-media #${articleSummary.article_no} target=cover provider=${generated.provider} cache_purge=${formatCachePurgeLabel(cachePurge)} url=${generated.url} (${generated.bytes} B)`
         );
       }
       return 0;
@@ -1914,6 +1975,15 @@ async function runRegenerateAiMedia(
       }
 
       const articleSummary = toArticleMediaSummary(updated, article.article_no);
+      const cachePurge = await maybePurgePublishedArticleCache(
+        {
+          status: articleSummary.status,
+          slug: articleSummary.slug ?? article.slug,
+          categorySlug: article.category_slug,
+        },
+        env,
+        deps
+      );
       const inlinePayload = [
         {
           slot: args.target.slot,
@@ -1936,11 +2006,12 @@ async function runRegenerateAiMedia(
             article: articleSummary,
             provider: generated.provider,
             inline: inlinePayload,
+            cachePurge,
           })
         );
       } else {
         stdout(
-          `OK regenerate-ai-media #${articleSummary.article_no} target=${args.target.raw} provider=${generated.provider} url=${generated.url} (${generated.bytes} B)`
+          `OK regenerate-ai-media #${articleSummary.article_no} target=${args.target.raw} provider=${generated.provider} cache_purge=${formatCachePurgeLabel(cachePurge)} url=${generated.url} (${generated.bytes} B)`
         );
       }
       return 0;
@@ -1973,6 +2044,15 @@ async function runRegenerateAiMedia(
     }
 
     const articleSummary = toArticleMediaSummary(updated, article.article_no);
+    const cachePurge = await maybePurgePublishedArticleCache(
+      {
+        status: articleSummary.status,
+        slug: articleSummary.slug ?? article.slug,
+        categorySlug: article.category_slug,
+      },
+      env,
+      deps
+    );
     const coverPayload = {
       key: regenerated.cover.key,
       url: regenerated.cover.url,
@@ -2000,11 +2080,12 @@ async function runRegenerateAiMedia(
           provider: regenerated.provider,
           cover: coverPayload,
           inline: inlinePayload,
+          cachePurge,
         })
       );
     } else {
       stdout(
-        `OK regenerate-ai-media #${articleSummary.article_no} target=all provider=${regenerated.provider} cover=${regenerated.cover.url} inline=${inlinePayload.length}`
+        `OK regenerate-ai-media #${articleSummary.article_no} target=all provider=${regenerated.provider} cache_purge=${formatCachePurgeLabel(cachePurge)} cover=${regenerated.cover.url} inline=${inlinePayload.length}`
       );
     }
     return 0;
@@ -2169,6 +2250,59 @@ function toArticleMediaSummary(
     needs_human_check: row.needs_human_check,
     published_at: row.published_at,
   };
+}
+
+export interface CliCachePurgeSummary {
+  attempted: boolean;
+  purged: boolean;
+  reason?: string;
+}
+
+async function maybePurgePublishedArticleCache(
+  input: {
+    status: ArticleStatus;
+    slug: string | null;
+    categorySlug: string | null;
+    changed?: boolean;
+  },
+  env: NodeJS.ProcessEnv,
+  deps: CliDeps
+): Promise<CliCachePurgeSummary> {
+  if (input.status !== "published") {
+    return { attempted: false, purged: false, reason: "not_published" };
+  }
+  if (input.changed === false) {
+    return { attempted: false, purged: false, reason: "no_changes" };
+  }
+  const urls = buildArticlePurgeUrls({
+    siteUrl: env.PUBLIC_SITE_URL,
+    slug: input.slug,
+    categorySlug: input.categorySlug,
+  });
+  const purge = deps.purgeCache ?? purgeCloudflareUrls;
+  try {
+    const result = await purge(urls, {
+      zoneId: env.CF_ZONE_ID,
+      apiToken: env.CF_CACHE_PURGE_TOKEN,
+    });
+    return {
+      attempted: result.attempted,
+      purged: result.purged,
+      ...(result.reason ? { reason: redactCliError(result.reason, env) } : {}),
+    };
+  } catch (error) {
+    return {
+      attempted: true,
+      purged: false,
+      reason: redactCliError(error, env),
+    };
+  }
+}
+
+function formatCachePurgeLabel(summary: CliCachePurgeSummary): string {
+  if (summary.purged) return "purged";
+  if (!summary.attempted) return `skipped(${summary.reason ?? "not_attempted"})`;
+  return `failed(${summary.reason ?? "unknown"})`;
 }
 
 function requireDbUrl(env: NodeJS.ProcessEnv): string {

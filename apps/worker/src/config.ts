@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEFAULT_PUBLIC_SITE_URL } from "./services/cf-cache.js";
 import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
 import {
   DEFAULT_ARTICLE_IMAGES_MAX,
@@ -154,6 +155,45 @@ const envSchema = z.object({
   R2_ACCESS_KEY_ID: z.string().optional(),
   R2_SECRET_ACCESS_KEY: z.string().optional(),
   R2_PUBLIC_BASE_URL: z.string().default("https://media.kombain.pl"),
+  // Opcjonalny, fail-open Cloudflare URL Cache Purge dla opublikowanych artykułów.
+  CF_ZONE_ID: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z.string().trim().min(1).optional()
+  ),
+  CF_CACHE_PURGE_TOKEN: optionalHeaderSecret,
+  PUBLIC_SITE_URL: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z
+      .string()
+      .trim()
+      .superRefine((raw, ctx) => {
+        let parsed: URL;
+        try {
+          parsed = new URL(raw);
+        } catch {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "PUBLIC_SITE_URL musi być poprawnym adresem URL",
+          });
+          return;
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "PUBLIC_SITE_URL musi używać protokołu http lub https",
+          });
+          return;
+        }
+        if (parsed.username !== "" || parsed.password !== "") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "PUBLIC_SITE_URL nie może zawierać danych uwierzytelniających (Basic Auth)",
+          });
+        }
+      })
+      .transform((raw) => raw.replace(/\/+$/, ""))
+      .default(DEFAULT_PUBLIC_SITE_URL)
+  ),
 }).refine((cfg) => cfg.ARTICLE_IMAGES_MIN <= cfg.ARTICLE_IMAGES_MAX, {
   message: "ARTICLE_IMAGES_MIN nie może przekraczać ARTICLE_IMAGES_MAX",
   path: ["ARTICLE_IMAGES_MIN"],

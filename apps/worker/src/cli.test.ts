@@ -293,6 +293,25 @@ describe("maskEnv", () => {
     expect(maskEnv({ DECISION_MODEL: "   " }).DECISION_MODEL).toBe("deepseek-flash");
     expect(maskEnv({ DECISION_MODEL: "  deepseek-v4-pro  " }).DECISION_MODEL).toBe("deepseek-v4-pro");
   });
+
+  it("maskuje CF_ZONE_ID oraz CF_CACHE_PURGE_TOKEN i pokazuje PUBLIC_SITE_URL", () => {
+    const empty = maskEnv({});
+    expect(empty.CF_ZONE_ID).toBe("not set");
+    expect(empty.CF_CACHE_PURGE_TOKEN).toBe("not set");
+    expect(empty.PUBLIC_SITE_URL).toBe("https://kombain.pl");
+
+    const configured = maskEnv({
+      CF_ZONE_ID: "zone-id-secret-123",
+      CF_CACHE_PURGE_TOKEN: "cf-purge-super-secret-token",
+      PUBLIC_SITE_URL: "https://staging.kombain.pl",
+    });
+    const serialized = JSON.stringify(configured);
+    expect(serialized).not.toContain("zone-id-secret-123");
+    expect(serialized).not.toContain("cf-purge-super-secret-token");
+    expect(configured.CF_ZONE_ID).toBe("set(len=18)");
+    expect(configured.CF_CACHE_PURGE_TOKEN).toBe("set(len=27)");
+    expect(configured.PUBLIC_SITE_URL).toBe("https://staging.kombain.pl");
+  });
 });
 
 describe("runCli", () => {
@@ -365,6 +384,7 @@ describe("runCli", () => {
       R2_ACCESS_KEY_ID: undefined,
       R2_SECRET_ACCESS_KEY: undefined,
       R2_PUBLIC_BASE_URL: "https://media.kombain.pl",
+      PUBLIC_SITE_URL: "https://kombain.pl",
       IMAGE_PROVIDER: "gemini" as const,
       IMAGE_MODEL: "gemini-3.1-flash-lite-image",
       FAL_API_KEY: undefined,
@@ -2723,5 +2743,407 @@ describe("CLI media v2 (MEDIA-5) — runCli", () => {
       command: "generate-ai-media",
       article: expect.objectContaining({ id: SAMPLE_UUID, article_no: 14, media_status: "ai" }),
     });
+  });
+});
+
+describe("CLI media (MEDIA-6) — Cloudflare URL Cache Purge i maskowanie check-env", () => {
+  it("check-env --json maskuje CF_CACHE_PURGE_TOKEN i CF_ZONE_ID bez wycieku wartości", async () => {
+    const out: string[] = [];
+    const code = await runCli(["check-env", "--json"], {
+      env: {
+        CF_ZONE_ID: "cf-zone-99999",
+        CF_CACHE_PURGE_TOKEN: "cf-purge-token-top-secret",
+        PUBLIC_SITE_URL: "https://kombain.pl",
+      },
+      stdout: (line) => out.push(line),
+    });
+
+    expect(code).toBe(0);
+    const raw = out.join("\n");
+    expect(raw).not.toContain("cf-zone-99999");
+    expect(raw).not.toContain("cf-purge-token-top-secret");
+    const parsed = JSON.parse(raw) as Record<string, string>;
+    expect(parsed.CF_ZONE_ID).toBe("set(len=13)");
+    expect(parsed.CF_CACHE_PURGE_TOKEN).toBe("set(len=25)");
+    expect(parsed.PUBLIC_SITE_URL).toBe("https://kombain.pl");
+  });
+
+  it("draft w komendach mutujących media NIE wywołuje purgeCache i zwraca cachePurge.reason=not_published", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const draftArticle = makeFullMediaArticle({ status: "draft", published_at: null });
+    const purgeSpy = vi.fn();
+
+    const env = {
+      DIRECT_DATABASE_URL: "postgres://db/kombain",
+      CF_ZONE_ID: "zone-1",
+      CF_CACHE_PURGE_TOKEN: "cf-tok-secret",
+    };
+
+    // 1. attach-media (draft bez --publish)
+    const outAttach: string[] = [];
+    expect(
+      await runCli(
+        [
+          "attach-media",
+          "--article",
+          "#14",
+          "--image-url",
+          "https://press.deere.com/9rx.jpg",
+          "--attribution",
+          "Fot. John Deere",
+          "--source-page-url",
+          "https://press.deere.com/newsroom",
+          "--json",
+        ],
+        {
+          env,
+          stdout: (line) => outAttach.push(line),
+          createPool: makePool as unknown as typeof createPool,
+          resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: draftArticle })),
+          fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw")),
+          optimizePressImageWebp: vi.fn(async () => ({
+            buffer: Buffer.from("webp"),
+            width: 1200,
+            height: 675,
+            bytes: 80_000,
+            quality: 80,
+            contentHash8: "a1b2c3d4",
+          })),
+          uploadOptimizedCoverToR2: vi.fn(async () => ({
+            key: "articles/john-deere-9rx-a1b2c3d4.webp",
+            url: "https://media.kombain.pl/articles/john-deere-9rx-a1b2c3d4.webp",
+            contentHash8: "a1b2c3d4",
+          })),
+          updateArticleMediaContent: vi.fn(async () => makeUpdatedContentRow(draftArticle)),
+          purgeCache: purgeSpy,
+        }
+      )
+    ).toBe(0);
+    expect(JSON.parse(outAttach.join("\n")).cachePurge).toEqual({
+      attempted: false,
+      purged: false,
+      reason: "not_published",
+    });
+
+    // 2. attach-inline-media (draft)
+    const outInline: string[] = [];
+    expect(
+      await runCli(
+        [
+          "attach-inline-media",
+          "--article",
+          "#14",
+          "--image-url",
+          "https://press.deere.com/kabina.jpg",
+          "--attribution",
+          "Fot. John Deere",
+          "--source-page-url",
+          "https://press.deere.com/newsroom",
+          "--replace",
+          "1",
+          "--json",
+        ],
+        {
+          env,
+          stdout: (line) => outInline.push(line),
+          createPool: makePool as unknown as typeof createPool,
+          resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: draftArticle })),
+          fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw")),
+          optimizePressImageWebp: vi.fn(async () => ({
+            buffer: Buffer.from("webp"),
+            width: 1200,
+            height: 675,
+            bytes: 80_000,
+            quality: 80,
+            contentHash8: "11223344",
+          })),
+          uploadOptimizedInlineToR2: vi.fn(async () => ({
+            key: "articles/john-deere-9rx-inline-1-11223344.webp",
+            url: "https://media.kombain.pl/articles/john-deere-9rx-inline-1-11223344.webp",
+            contentHash8: "11223344",
+          })),
+          updateArticleMediaContent: vi.fn(async () => makeUpdatedContentRow(draftArticle)),
+          purgeCache: purgeSpy,
+        }
+      )
+    ).toBe(0);
+    expect(JSON.parse(outInline.join("\n")).cachePurge).toEqual({
+      attempted: false,
+      purged: false,
+      reason: "not_published",
+    });
+
+    // 3. remove-inline-media (draft)
+    const outRemove: string[] = [];
+    expect(
+      await runCli(["remove-inline-media", "--article", "#14", "--slot", "1", "--json"], {
+        env,
+        stdout: (line) => outRemove.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: draftArticle })),
+        updateArticleMediaContent: vi.fn(async () => makeUpdatedContentRow(draftArticle)),
+        purgeCache: purgeSpy,
+      })
+    ).toBe(0);
+    expect(JSON.parse(outRemove.join("\n")).cachePurge).toEqual({
+      attempted: false,
+      purged: false,
+      reason: "not_published",
+    });
+
+    // 4. generate-ai-media (draft bez --publish)
+    const outGen: string[] = [];
+    expect(
+      await runCli(["generate-ai-media", "--article", "#14", "--json"], {
+        env,
+        stdout: (line) => outGen.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: draftArticle })),
+        generateAiCoverOnly: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-faceb00c.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-faceb00c.webp",
+          contentHash8: "faceb00c",
+          bytes: 70_000,
+          provider: "gemini" as const,
+        })),
+        updateArticleMediaContent: vi.fn(async () => makeUpdatedContentRow(draftArticle)),
+        purgeCache: purgeSpy,
+      })
+    ).toBe(0);
+    expect(JSON.parse(outGen.join("\n")).cachePurge).toEqual({
+      attempted: false,
+      purged: false,
+      reason: "not_published",
+    });
+
+    // 5. regenerate-ai-media (draft)
+    const outRegen: string[] = [];
+    expect(
+      await runCli(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--json"], {
+        env,
+        stdout: (line) => outRegen.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: draftArticle })),
+        generateAiCoverOnly: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-beefcafe.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-beefcafe.webp",
+          contentHash8: "beefcafe",
+          bytes: 70_000,
+          provider: "gemini" as const,
+        })),
+        updateArticleMediaContent: vi.fn(async () => makeUpdatedContentRow(draftArticle)),
+        purgeCache: purgeSpy,
+      })
+    ).toBe(0);
+    expect(JSON.parse(outRegen.join("\n")).cachePurge).toEqual({
+      attempted: false,
+      purged: false,
+      reason: "not_published",
+    });
+
+    expect(purgeSpy).not.toHaveBeenCalled();
+  });
+
+  it("published (--force) oraz --publish wywołują purgeCache z URL-ami artykułu i dołączają cachePurge do JSON", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const expectedUrls = [
+      "https://kombain.pl/artykul/john-deere-9rx",
+      "https://kombain.pl/",
+      "https://kombain.pl/kategoria/inteligentne-maszyny-i-drony",
+    ];
+    const env = {
+      DIRECT_DATABASE_URL: "postgres://db/kombain",
+      CF_ZONE_ID: "zone-prod",
+      CF_CACHE_PURGE_TOKEN: "cf-secret-prod",
+      PUBLIC_SITE_URL: "https://kombain.pl",
+    };
+
+    // 1. attach-media --publish (draft → published)
+    const purgePublish = vi.fn(async (urls: string[]) => ({ attempted: true, purged: true, urls }));
+    const draftArticle = makeFullMediaArticle({ status: "draft" });
+    const outPublish: string[] = [];
+    const codePublish = await runCli(
+      [
+        "attach-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.deere.com/9rx.jpg",
+        "--attribution",
+        "Fot. John Deere",
+        "--source-page-url",
+        "https://press.deere.com/newsroom",
+        "--publish",
+        "--json",
+      ],
+      {
+        env,
+        stdout: (line) => outPublish.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: draftArticle })),
+        fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw")),
+        optimizePressImageWebp: vi.fn(async () => ({
+          buffer: Buffer.from("webp"),
+          width: 1200,
+          height: 675,
+          bytes: 80_000,
+          quality: 80,
+          contentHash8: "1234abcd",
+        })),
+        uploadOptimizedCoverToR2: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-1234abcd.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-1234abcd.webp",
+          contentHash8: "1234abcd",
+        })),
+        updateArticleMediaContent: vi.fn(async () =>
+          makeUpdatedContentRow(draftArticle, {
+            status: "published",
+            needs_human_check: false,
+            published_at: new Date("2026-12-25T14:00:00.000Z"),
+          })
+        ),
+        purgeCache: purgePublish,
+      }
+    );
+    expect(codePublish).toBe(0);
+    expect(purgePublish).toHaveBeenCalledTimes(1);
+    expect(purgePublish).toHaveBeenCalledWith(expectedUrls, {
+      zoneId: "zone-prod",
+      apiToken: "cf-secret-prod",
+    });
+    expect(JSON.parse(outPublish.join("\n")).cachePurge).toEqual({ attempted: true, purged: true });
+
+    // 2. regenerate-ai-media --target inline:1 --force na published
+    const pubArticle = makeFullMediaArticle({
+      status: "published",
+      published_at: new Date("2026-12-20T08:00:00.000Z"),
+    });
+    const purgeRegen = vi.fn(async (urls: string[]) => ({ attempted: true, purged: true, urls }));
+    const outRegen: string[] = [];
+    const codeRegen = await runCli(
+      ["regenerate-ai-media", "--article", "#14", "--target", "inline:1", "--force", "--json"],
+      {
+        env,
+        stdout: (line) => outRegen.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: pubArticle })),
+        generateSingleInlineAiImage: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-inline-1-abcd5678.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-inline-1-abcd5678.webp",
+          bytes: 67_000,
+          width: 1200,
+          height: 675,
+          contentHash8: "abcd5678",
+          alt: "Napęd",
+          provider: "gemini" as const,
+        })),
+        updateArticleMediaContent: vi.fn(async () => makeUpdatedContentRow(pubArticle)),
+        purgeCache: purgeRegen,
+      }
+    );
+    expect(codeRegen).toBe(0);
+    expect(purgeRegen).toHaveBeenCalledTimes(1);
+    expect(purgeRegen).toHaveBeenCalledWith(expectedUrls, {
+      zoneId: "zone-prod",
+      apiToken: "cf-secret-prod",
+    });
+    expect(JSON.parse(outRegen.join("\n")).cachePurge).toEqual({ attempted: true, purged: true });
+
+    // 3. remove-inline-media --all na published bez figur (no-op) NIE woła purgeCache
+    const pubNoFig = makeFullMediaArticle({
+      status: "published",
+      published_at: new Date("2026-12-20T08:00:00.000Z"),
+      text_content: "<h2>Sekcja</h2><p>Brak obrazów.</p>",
+      inline_media_meta: [],
+    });
+    const purgeNoop = vi.fn();
+    const outNoop: string[] = [];
+    const codeNoop = await runCli(["remove-inline-media", "--article", "#14", "--all", "--force", "--json"], {
+      env,
+      stdout: (line) => outNoop.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: pubNoFig })),
+      updateArticleMediaContent: vi.fn(),
+      purgeCache: purgeNoop,
+    });
+    expect(codeNoop).toBe(0);
+    expect(purgeNoop).not.toHaveBeenCalled();
+    expect(JSON.parse(outNoop.join("\n")).cachePurge).toEqual({
+      attempted: false,
+      purged: false,
+      reason: "no_changes",
+    });
+  });
+
+  it("fail-open: błąd lub wyjątek purgeCache po zapisie DB zachowuje exit 0 i redaguje CF_CACHE_PURGE_TOKEN", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const pubArticle = makeFullMediaArticle({
+      status: "published",
+      published_at: new Date("2026-12-20T08:00:00.000Z"),
+    });
+    const env = {
+      DIRECT_DATABASE_URL: "postgres://db/kombain",
+      CF_ZONE_ID: "zone-prod",
+      CF_CACHE_PURGE_TOKEN: "cf-ultra-secret-token-777",
+    };
+
+    // 1. Zwrócony błąd fail-open
+    const outFail: string[] = [];
+    const codeFail = await runCli(
+      ["remove-inline-media", "--article", "#14", "--slot", "1", "--force", "--json"],
+      {
+        env,
+        stdout: (line) => outFail.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: pubArticle })),
+        updateArticleMediaContent: vi.fn(async () => makeUpdatedContentRow(pubArticle)),
+        purgeCache: vi.fn(async (urls: string[]) => ({
+          attempted: true,
+          purged: false,
+          reason: "http_403",
+          urls,
+        })),
+      }
+    );
+    expect(codeFail).toBe(0);
+    expect(JSON.parse(outFail.join("\n")).cachePurge).toEqual({
+      attempted: true,
+      purged: false,
+      reason: "http_403",
+    });
+
+    // 2. Niespodziewany wyjątek z tokenem — nadal exit 0 i zero wycieku tokenu
+    const outThrow: string[] = [];
+    const codeThrow = await runCli(
+      ["generate-ai-media", "--article", "#14", "--force", "--json"],
+      {
+        env,
+        stdout: (line) => outThrow.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: pubArticle })),
+        generateAiCoverOnly: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-dead1234.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-dead1234.webp",
+          contentHash8: "dead1234",
+          bytes: 71_000,
+          provider: "gemini" as const,
+        })),
+        updateArticleMediaContent: vi.fn(async () => makeUpdatedContentRow(pubArticle)),
+        purgeCache: vi.fn(async () => {
+          throw new Error("Unexpected purge error with cf-ultra-secret-token-777");
+        }),
+      }
+    );
+    expect(codeThrow).toBe(0);
+    const rawThrow = outThrow.join("\n");
+    expect(rawThrow).not.toContain("cf-ultra-secret-token-777");
+    const parsedThrow = JSON.parse(rawThrow) as {
+      ok: boolean;
+      cachePurge: { attempted: boolean; purged: boolean; reason?: string };
+    };
+    expect(parsedThrow.ok).toBe(true);
+    expect(parsedThrow.cachePurge.attempted).toBe(true);
+    expect(parsedThrow.cachePurge.purged).toBe(false);
+    expect(parsedThrow.cachePurge.reason).toContain("[REDACTED]");
   });
 });
