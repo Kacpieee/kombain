@@ -8,6 +8,9 @@
 
 ## TERAZ (od góry, jeden na raz)
 
+- [ ] MEDIA-4: migracja `article_no` (stały numer artykułu `IDENTITY UNIQUE`) + wewnętrzne `inline_media_meta JSONB` (`deploy/sql/migrate-media-v2.sql`, `packages/db/schema.sql`, `configure-directus-ux.sh`), nowe zapytania DB (`listArticlesForMedia`, `resolveArticleForMedia`, `updateArticleMediaContent`), moduł selektywnej edycji `<figure>` inline (`apps/worker/src/services/inline-media.ts` na `cheerio` z testem nietkniętości tekstu) oraz content-hashed klucze R2 i `--prompt-hint` w `media.ts` — `[CORE]`
+- [ ] MEDIA-5: deterministyczne komendy CLI workera mediów w `apps/worker/src/cli.ts` (`list-articles`, `inspect-media`, rozszerzenie `attach-media` o `--article`/`--clear-inline-ai`, nowe `attach-inline-media`, `remove-inline-media`, `regenerate-ai-media`) z pełnym pokryciem unit + aktualizacja `deploy/README.md` — `[CORE]`
+- [ ] MEDIA-6: korekta CSS dla zdjęć prasowych inline w `apps/web/src/styles/global.css` (`aspect-ratio: auto` dla `[data-media-kind="press"]`, `overflow-wrap: anywhere` na `figcaption`) + opcjonalny, fail-open Cloudflare URL Cache Purge (`CF_ZONE_ID` + `CF_CACHE_PURGE_TOKEN`) dla `published` w workerze i `deploy/README.md` — `[FAST]`
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
