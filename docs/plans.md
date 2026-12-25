@@ -1,16 +1,23 @@
 # PLANS — jedyna kolejka kombain.pl (właściciel: architekt)
 
 > Bootstrap: `AGENTS.md` → `docs/project.md` → `docs/STATUS.md` → ten plik → `git log -5` + `git status`.
-> Orkiestrator / Builder bierze **wyłącznie najwyższy `TERAZ`** (1 task naraz). Nie dopisuje pomysłów bez werdyktu i nie implementuje `KIEDYŚ`.
-> Nowy pomysł bez werdyktu → dopytaj `TERAZ` vs `KIEDYŚ`.
-> Pozycje oznaczone `OPS (użytkownik, VPS)` wykonuje użytkownik po SSH — agent ich nie uruchamia lokalnie; pyta o kolejny task kodowy.
-> Ukończony task znika stąd w całości → 1 linijka do `docs/STATUS.md` (w tym samym commicie). Trzymaj `TERAZ` krótkie (max ~5 pozycji).
 
-## TERAZ (od góry, jeden na raz)
+## Zasady obsługi `plans.md`
+- **`TERAZ`**: Aktywna kolejka realizacji. Orkiestrator / Builder wykonuje zadania **wyłącznie z tej sekcji** (najwyższy task, 1 naraz). Trzymaj `TERAZ` krótkie (max ~5 pozycji).
+- **`NASTĘPNE`**: Zatwierdzony backlog na kolejne iteracje. **NIE implementuj** tych zadań bez jawnego polecenia Architekta.
+- **`KIEDYŚ`**: Pomysły bez określonego terminu wdrożenia (nietykalne bez zmiany werdyktu).
+- Nowy pomysł bez werdyktu → dopytaj `TERAZ` / `NASTĘPNE` / `KIEDYŚ`. Ukończony task znika stąd w całości → 1 linijka do `docs/STATUS.md` (w tym samym commicie).
+- Pozycje oznaczone `OPS (użytkownik, VPS)` wykonuje użytkownik po SSH — agent ich nie uruchamia lokalnie; pyta o kolejny task kodowy.
+
+## TERAZ (aktywna kolejka — od góry, jeden na raz)
 
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).
 
-## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
+## NASTĘPNE (zatwierdzony backlog — nie ruszać bez jawnego polecenia)
+
+*(brak)*
+
+## KIEDYŚ (pomysły bez terminu — nie ruszać bez zmiany werdyktu)
 
 - [ ] MAIL-2: outbox/retry/idempotencja powiadomień formularza po MAIL-1B; wymaga osobnego planu, pre-mortem i werdyktu Architekta — `[CORE]`
 - [ ] OPT: M2M alias „tags” w Directusie (edycja tagów w widoku artykułu) — `[FAST]`

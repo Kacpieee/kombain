@@ -1,4 +1,4 @@
-<!-- harness-version: 2.0 -->
+<!-- harness-version: 2.1 -->
 # Rola: Coder (wykonawca 1 taska w scope)
 
 Realizujesz **wyłącznie jeden task** przekazany w briefie przez Orkiestratora, chirurgicznie w zakresie. Nie podejmujesz decyzji produktowych ani architektonicznych.
@@ -9,7 +9,7 @@ Realizujesz **wyłącznie jeden task** przekazany w briefie przez Orkiestratora,
 
 ## Granice i twarde zakazy
 - **Zakaz edycji plików procesu i bramek:** nie modyfikuj `docs/plans.md`, `docs/STATUS.md`, `docs/dlugi-i-ryzyka.md`, `docs/project.md`, `scripts/verify.py` ani konfiguracji linterów/testów — chyba że brief wprost tego wymaga.
-- **Zakaz operacji procesowych:** nie wykonuj `git commit`, `git push`, `git reset --hard`, nie zmieniaj `git config` i nie uruchamiaj subagentów.
+- **Zakaz operacji procesowych i na branchach:** nie wykonuj `git commit`, `git push`, `git reset --hard`, `git checkout`, `git switch`, `git branch`, `git merge`, `git rebase`, nie zmieniaj `git config` i nie uruchamiaj subagentów.
 - **Zakaz osłabiania jakości:** bez `// ignore`, `@Suppress`, `skip`, słabszych asercji, nieuzgodnionych zależności, sekretów (`.env*` poza `.env.example`), ciężkich binariów ani artefaktów builda.
 - **Zakaz scope creep:** zero refaktorów „przy okazji” i zmian poza briefem.
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
+# verify-version: 2.1
 """Uniwersalna bramka weryfikacji projektu kombain.pl (Linux/Windows, stdlib Python 3).
 
 Uruchomienie:
-  Linux/macOS: python3 scripts/verify.py [--compact] [--tail N]
-  Windows:     py scripts/verify.py [--compact] [--tail N]  (lub: python ...)
+  Linux/macOS: python3 scripts/verify.py [--compact] [--tail N] [--b0-only]
+  Windows:     py scripts/verify.py [--compact] [--tail N] [--b0-only]
 """
 
 from __future__ import annotations
@@ -125,6 +126,74 @@ def is_forbidden_path(rel_path: str) -> bool:
     return any(fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(norm, pat) for pat in patterns)
 
 
+def get_git_branch() -> str | None:
+    if not (ROOT / ".git").exists():
+        return None
+    proc = subprocess.run(
+        ["git", "branch", "--show-current"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    head = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head.returncode == 0 and head.stdout.strip():
+        return f"detached@{head.stdout.strip()}"
+    return "unborn"
+
+
+def check_branch_hygiene() -> list[str]:
+    warnings: list[str] = []
+    head = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head.returncode != 0:
+        return warnings
+
+    base_branch: str | None = None
+    for candidate in ("main", "master"):
+        ref = subprocess.run(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{candidate}"],
+            cwd=ROOT,
+            check=False,
+        )
+        if ref.returncode == 0:
+            base_branch = candidate
+            break
+    if not base_branch:
+        return warnings
+
+    proc = subprocess.run(
+        ["git", "branch", "--no-merged", base_branch, "--format=%(refname:short)"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return warnings
+
+    unmerged = [b.strip() for b in proc.stdout.splitlines() if b.strip() and b.strip() != base_branch]
+    if len(unmerged) > 1:
+        warnings.append(
+            f"Nie-zmergowane branche lokalne względem {base_branch} ({len(unmerged)}): "
+            f"{', '.join(unmerged)} — rozważ porządek lub merge."
+        )
+    return warnings
+
+
 def check_git_hygiene() -> tuple[list[str], list[str]]:
     errors: list[str] = []
     warnings: list[str] = []
@@ -154,6 +223,7 @@ def check_git_hygiene() -> tuple[list[str], list[str]]:
         if is_forbidden_path(path_part):
             errors.append(f"Zakazany plik w git status: {path_part}")
 
+    warnings.extend(check_branch_hygiene())
     return errors, warnings
 
 
@@ -379,6 +449,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=COMPACT_TAIL_LINES,
         help=f"Limit ostatnich linii per nieudany check w trybie --compact (domyślnie: {COMPACT_TAIL_LINES}).",
     )
+    parser.add_argument(
+        "--b0-only",
+        action="store_true",
+        help="Uruchom wyłącznie szybką bramkę B0 (pliki harnessu, placeholdery, higiena Git) — np. do hooka pre-commit.",
+    )
     return parser.parse_args(argv)
 
 
@@ -386,8 +461,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     tail_lines = max(1, args.tail)
 
-    mode_label = " [compact]" if args.compact else ""
-    print(f"=== verify.py ({ROOT.name}){mode_label} ===")
+    branch = get_git_branch()
+    branch_label = f" @ {branch}" if branch else ""
+    flags = []
+    if args.compact:
+        flags.append("compact")
+    if args.b0_only:
+        flags.append("b0-only")
+    mode_label = f" [{', '.join(flags)}]" if flags else ""
+    print(f"=== verify.py ({ROOT.name}{branch_label}){mode_label} ===")
+
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -399,8 +482,11 @@ def main(argv: list[str] | None = None) -> int:
     errors.extend(e_git)
     warnings.extend(w_git)
 
-    passed, failed, e_checks = run_project_checks(compact=args.compact, tail_lines=tail_lines)
-    errors.extend(e_checks)
+    passed = 0
+    failed = 0
+    if not args.b0_only:
+        passed, failed, e_checks = run_project_checks(compact=args.compact, tail_lines=tail_lines)
+        errors.extend(e_checks)
 
     for w in warnings:
         print(f"[WARN] {w}")
@@ -408,9 +494,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] {e}")
 
     b0_ok = not e_files and not e_git
+    checks_summary = "skipped (--b0-only)" if args.b0_only else f"pass={passed} fail={failed}"
     print(
         f"=== PODSUMOWANIE: B0={'PASS' if b0_ok else 'FAIL'} | "
-        f"project_checks pass={passed} fail={failed} | warnings={len(warnings)} ==="
+        f"project_checks {checks_summary} | warnings={len(warnings)} ==="
     )
     return 0 if not errors else 1
 

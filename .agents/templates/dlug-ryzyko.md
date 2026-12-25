@@ -1,4 +1,4 @@
-<!-- harness-version: 2.0 -->
+<!-- harness-version: 2.1 -->
 # Długi techniczne i ryzyka (`docs/dlugi-i-ryzyka.md`)
 
 > Aktywny rejestr **nieblokujących** długów i ryzyk poza zakresem bieżącego taska. Nie jest kolejką pracy (kolejka = `docs/plans.md`).
