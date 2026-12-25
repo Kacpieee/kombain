@@ -50,6 +50,20 @@ const canonicalUrl = new URL("/polityka-prywatnosci", Astro.site ?? Astro.url).t
             do kolekcji <code>contact_messages</code>, w celu obsługi korespondencji i udzielenia odpowiedzi. Możesz również napisać bezpośrednio na
             <a href="mailto:kontakt@kombain.pl">kontakt@kombain.pl</a>.
           </p>
+          <p>
+            Aby chronić formularz kontaktowy przed spamem i automatycznymi botami, korzystamy z usługi
+            <strong>Cloudflare Turnstile</strong> (dostawca: Cloudflare, Inc.), działającej w tle w trybie
+            niewidocznym (dodatkowa weryfikacja może pojawić się jedynie w razie potrzeby). Weryfikacja odróżnia
+            ludzi od botów i nie służy do profilowania reklamowego. W jej ramach przetwarzane są minimalne dane
+            i sygnały techniczne, takie jak adres IP, nagłówek <code>User-Agent</code> oraz parametry techniczne
+            połączenia i przeglądarki. Podstawą przetwarzania jest uzasadniony interes administratora polegający
+            na zapewnieniu bezpieczeństwa serwisu i ochronie przed spamem. Szczegółowe zasady przetwarzania opisuje
+            dokument <a
+              href="https://www.cloudflare.com/turnstile-privacy-policy/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >Cloudflare Turnstile Privacy Addendum</a>.
+          </p>
         </section>
 
         <section aria-labelledby="privacy-cloudflare">
