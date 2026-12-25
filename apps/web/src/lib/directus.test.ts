@@ -31,6 +31,7 @@ import {
   resolveArticleImage,
   resolveCategoryTileImage,
   resolveConfig,
+  resolveHeroAttribution,
   safeSourceUrl,
   sourceHost,
   SITEMAP_FETCH_PAGE_SIZE,
@@ -429,21 +430,66 @@ describe("normalizeExternalRefs", () => {
 });
 
 describe("pola zapytań i paginacja Directusa", () => {
-  it("widok artykułu prosi o external_refs, listingi nie", async () => {
-    const detailFetch = mockFetch({ data: [ARTICLE] });
-    await fetchArticleBySlug(CONFIG, "drony-w-rolnictwie");
+  it("widok artykułu prosi o external_refs i image_attribution, listingi nie; nigdy image_source_url ani media_status", async () => {
+    const detailFetch = mockFetch({
+      data: [{ ...ARTICLE, image_attribution: "Fot. Producent / Pressroom" }],
+    });
+    const detailArticle = await fetchArticleBySlug(CONFIG, "drony-w-rolnictwie");
+    expect(detailArticle?.image_attribution).toBe("Fot. Producent / Pressroom");
     const [detailUrl] = detailFetch.mock.calls[0] as unknown as [URL];
-    expect(detailUrl.searchParams.get("fields")).toContain("external_refs");
+    const detailFields = detailUrl.searchParams.get("fields") ?? "";
+    expect(detailFields).toContain("external_refs");
+    expect(detailFields).toContain("image_attribution");
+    expect(detailFields).not.toContain("image_source_url");
+    expect(detailFields).not.toContain("media_status");
 
     const listFetch = mockFetch({ data: [ARTICLE] });
     await fetchPublishedArticles(CONFIG);
     const [listUrl] = listFetch.mock.calls[0] as unknown as [URL];
-    expect(listUrl.searchParams.get("fields")).not.toContain("external_refs");
+    const listFields = listUrl.searchParams.get("fields") ?? "";
+    expect(listFields).not.toContain("external_refs");
+    expect(listFields).not.toContain("image_attribution");
+    expect(listFields).not.toContain("image_source_url");
+    expect(listFields).not.toContain("media_status");
 
     const pageFetch = mockFetch({ data: [ARTICLE], meta: { filter_count: 1 } });
     await fetchPublishedArticlesPage(CONFIG);
     const [pageUrl] = pageFetch.mock.calls[0] as unknown as [URL];
-    expect(pageUrl.searchParams.get("fields")).not.toContain("external_refs");
+    const pageFields = pageUrl.searchParams.get("fields") ?? "";
+    expect(pageFields).not.toContain("external_refs");
+    expect(pageFields).not.toContain("image_attribution");
+    expect(pageFields).not.toContain("image_source_url");
+    expect(pageFields).not.toContain("media_status");
+
+    const homeFetch = mockFetch({ data: [ARTICLE], meta: { filter_count: 1 } });
+    await fetchHomeArticlesPage(CONFIG);
+    const [homeUrl] = homeFetch.mock.calls[0] as unknown as [URL];
+    const homeFields = homeUrl.searchParams.get("fields") ?? "";
+    expect(homeFields).not.toContain("image_attribution");
+    expect(homeFields).not.toContain("image_source_url");
+    expect(homeFields).not.toContain("media_status");
+  });
+
+  it("resolveHeroAttribution: zwraca przycięty podpis tylko dla realnego zdjęcia, nigdy na fallbacku kategorii", () => {
+    const realImg = { src: "https://media.kombain.pl/articles/ciagnik-12345678.webp", isFallback: false };
+    const fallbackImg = {
+      src: `${DEFAULT_MEDIA_BASE_URL}/defaults/inteligentne-maszyny-i-drony.webp`,
+      isFallback: true,
+    };
+    const explicitDefaultImg = {
+      src: `${DEFAULT_MEDIA_BASE_URL}/defaults/inteligentne-maszyny-i-drony.webp`,
+      isFallback: false,
+    };
+
+    expect(resolveHeroAttribution({ image_attribution: "  Fot. John Deere / Pressroom  " }, realImg)).toBe(
+      "Fot. John Deere / Pressroom"
+    );
+    expect(resolveHeroAttribution({ image_attribution: "Fot. John Deere" }, fallbackImg)).toBeNull();
+    expect(resolveHeroAttribution({ image_attribution: "Fot. John Deere" }, explicitDefaultImg)).toBeNull();
+    expect(resolveHeroAttribution({ image_attribution: "   " }, realImg)).toBeNull();
+    expect(resolveHeroAttribution({ image_attribution: null }, realImg)).toBeNull();
+    expect(resolveHeroAttribution({}, realImg)).toBeNull();
+    expect(resolveHeroAttribution({ image_attribution: "Fot. John Deere" }, null)).toBeNull();
   });
 
   it("fetchPublishedArticlesPage: limit, offset, meta i licznik stron", async () => {

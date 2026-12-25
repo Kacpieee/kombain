@@ -2,11 +2,14 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { QueryResult, QueryResultRow } from "pg";
 import {
+  MEDIA_STATUSES,
   batchCheckKnownUrls,
   checkUrlDuplicate,
   countPublishedLast24h,
   fetchActiveSources,
+  fetchArticleForMediaAttach,
   fetchHistoricalContext30d,
+  fetchPendingMediaArticles,
   getCategoryId,
   insertArticle,
   insertRejected,
@@ -14,6 +17,7 @@ import {
   markSourceChecked,
   recordSourceError,
   syncTags,
+  updateArticleMedia,
   type Queryable,
 } from "./queries.js";
 
@@ -387,14 +391,42 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(sql).toContain("external_refs");
     expect(sql).toContain("$13::jsonb");
     expect(sql).toContain("external_refs = EXCLUDED.external_refs");
+    expect(sql).toContain("image_attribution = EXCLUDED.image_attribution");
+    expect(sql).toContain("image_source_url = EXCLUDED.image_source_url");
+    expect(sql).toContain("media_status = EXCLUDED.media_status");
     const values = calls[0]?.values ?? [];
-    expect(values).toHaveLength(13);
+    expect(values).toHaveLength(16);
     expect(values[12]).toBe(JSON.stringify(externalRefs));
+    expect(values[13]).toBeNull();
+    expect(values[14]).toBeNull();
+    expect(values[15]).toBeNull();
     expect(values[2]).toBe("published");
     expect(values[11]).toBe(false);
   });
 
-  it("insertArticle: brak externalRefs zapisuje NULL (nie znika z VALUES)", async () => {
+  it("insertArticle: przekazuje imageAttribution, imageSourceUrl i mediaStatus jako $14..$16", async () => {
+    const { db, calls } = makeDb([{ id: "a5" }]);
+    await insertArticle(db, {
+      status: "draft",
+      sourceId: "s1",
+      categoryId: "c1",
+      title: "Nowy ciągnik",
+      slug: "nowy-ciagnik",
+      sourceUrl: "https://a.pl/5",
+      imageAttribution: "Fot. Producent / Pressroom",
+      imageSourceUrl: "https://press.example/ciagnik",
+      mediaStatus: "pending_media",
+    });
+
+    const values = calls[0]?.values ?? [];
+    expect(values).toHaveLength(16);
+    expect(values[13]).toBe("Fot. Producent / Pressroom");
+    expect(values[14]).toBe("https://press.example/ciagnik");
+    expect(values[15]).toBe("pending_media");
+    expect(MEDIA_STATUSES).toEqual(["pending_media", "ready", "ai", "default"]);
+  });
+
+  it("insertArticle: brak externalRefs i pól mediów zapisuje NULL (nie znika z VALUES)", async () => {
     const { db, calls } = makeDb([{ id: "a4" }]);
     await insertArticle(db, {
       status: "draft",
@@ -406,6 +438,160 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     });
 
     expect(calls[0]?.values?.[12]).toBeNull();
+    expect(calls[0]?.values?.[13]).toBeNull();
+    expect(calls[0]?.values?.[14]).toBeNull();
+    expect(calls[0]?.values?.[15]).toBeNull();
+  });
+
+  it("fetchPendingMediaArticles: filtruje draft + pending_media, JOIN categories, klamruje limit 1..50", async () => {
+    const { db, calls } = makeDb([
+      {
+        id: "a1",
+        title: "Ciągnik X",
+        slug: "ciagnik-x",
+        source_url: "https://a.pl/x",
+        tech_summary: { podmiot: "X", technologia: "Y", cel_wdrozenia: "Z" },
+        created_at: new Date("2026-12-25T10:00:00Z"),
+        category_name: "Inteligentne Maszyny i Drony",
+      },
+    ]);
+    const rows = await fetchPendingMediaArticles(db);
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.category_name).toBe("Inteligentne Maszyny i Drony");
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("LEFT JOIN categories c ON c.id = a.category_id");
+    expect(sql).toContain("a.status = 'draft' AND a.media_status = 'pending_media'");
+    expect(sql).toContain("ORDER BY a.created_at DESC");
+    expect(sql).toContain("LIMIT $1");
+    expect(calls[0]?.values).toEqual([20]);
+
+    const cases: Array<[number, number]> = [
+      [1, 1],
+      [0, 1],
+      [-5, 1],
+      [35.8, 35],
+      [999, 50],
+      [Number.NaN, 20],
+      [Number.POSITIVE_INFINITY, 20],
+    ];
+    for (const [input, expected] of cases) {
+      const mock = makeDb();
+      await fetchPendingMediaArticles(mock.db, input);
+      expect(mock.calls[0]?.values).toEqual([expected]);
+    }
+  });
+
+  it("fetchArticleForMediaAttach: pobiera rekord po $1 z kategorią albo zwraca null", async () => {
+    const row = {
+      id: "a1",
+      slug: "ciagnik-x",
+      title: "Ciągnik X",
+      source_url: "https://a.pl/x",
+      status: "draft",
+      media_status: "pending_media",
+      needs_human_check: true,
+      tech_summary: null,
+      category_id: "c1",
+      category_name: "Inteligentne Maszyny i Drony",
+    };
+    const found = makeDb([row]);
+    await expect(fetchArticleForMediaAttach(found.db, EVIL)).resolves.toEqual(row);
+    const sql = found.calls[0]?.sql ?? "";
+    expect(sql).toContain("LEFT JOIN categories c ON c.id = a.category_id");
+    expect(sql).toContain("WHERE a.id = $1");
+    expect(sql).not.toContain("DROP TABLE");
+    expect(found.calls[0]?.values).toEqual([EVIL]);
+
+    const missing = makeDb([]);
+    await expect(fetchArticleForMediaAttach(missing.db, "brak")).resolves.toBeNull();
+  });
+
+  it("updateArticleMedia: bez publish=true nie rusza status, published_at ani needs_human_check", async () => {
+    const updatedRow = {
+      id: "a1",
+      slug: "ciagnik-x",
+      status: "draft",
+      image_url: "https://media.kombain.pl/articles/ciagnik-x-12345678.webp",
+      image_attribution: "Fot. Producent",
+      image_source_url: "https://press.example/p1",
+      media_status: "ready",
+      needs_human_check: true,
+      published_at: null,
+    };
+    const { db, calls } = makeDb([updatedRow]);
+    const res = await updateArticleMedia(db, {
+      articleId: "a1",
+      imageUrl: updatedRow.image_url,
+      imageAttribution: updatedRow.image_attribution,
+      imageSourceUrl: updatedRow.image_source_url,
+      mediaStatus: "ready",
+    });
+
+    expect(res).toEqual(updatedRow);
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("SET image_url = $2");
+    expect(sql).toContain("image_attribution = $3");
+    expect(sql).toContain("image_source_url = $4");
+    expect(sql).toContain("media_status = $5");
+    expect(sql).not.toContain("status = 'published'");
+    expect(sql).not.toContain("COALESCE(published_at");
+    expect(sql).not.toContain("needs_human_check = false");
+    expect(calls[0]?.values).toEqual([
+      "a1",
+      updatedRow.image_url,
+      updatedRow.image_attribution,
+      updatedRow.image_source_url,
+      "ready",
+    ]);
+  });
+
+  it("updateArticleMedia: z publish=true publikuje, zachowuje published_at przez COALESCE i zeruje needs_human_check", async () => {
+    const updatedRow = {
+      id: "a1",
+      slug: "ciagnik-x",
+      status: "published",
+      image_url: "https://media.kombain.pl/articles/ciagnik-x-12345678.webp",
+      image_attribution: "Fot. Producent",
+      image_source_url: "https://press.example/p1",
+      media_status: "ready",
+      needs_human_check: false,
+      published_at: new Date("2026-12-25T12:00:00Z"),
+    };
+    const { db, calls } = makeDb([updatedRow]);
+    const res = await updateArticleMedia(db, {
+      articleId: "a1",
+      imageUrl: updatedRow.image_url,
+      imageAttribution: updatedRow.image_attribution,
+      imageSourceUrl: updatedRow.image_source_url,
+      mediaStatus: "ready",
+      publish: true,
+    });
+
+    expect(res).toEqual(updatedRow);
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("status = 'published'");
+    expect(sql).toContain("published_at = COALESCE(published_at, NOW())");
+    expect(sql).toContain("needs_human_check = false");
+    expect(calls[0]?.values).toEqual([
+      "a1",
+      updatedRow.image_url,
+      updatedRow.image_attribution,
+      updatedRow.image_source_url,
+      "ready",
+    ]);
+
+    const missing = makeDb([]);
+    await expect(
+      updateArticleMedia(missing.db, {
+        articleId: "brak",
+        imageUrl: null,
+        imageAttribution: null,
+        imageSourceUrl: null,
+        mediaStatus: "ai",
+        publish: true,
+      })
+    ).resolves.toBeNull();
   });
 
   it("źródło queries.ts nie zawiera interpolacji SQL", () => {

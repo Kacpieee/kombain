@@ -6,7 +6,9 @@ import {
   checkUrlDuplicate,
   countPublishedLast24h,
   fetchActiveSources,
+  fetchArticleForMediaAttach,
   fetchHistoricalContext30d,
+  fetchPendingMediaArticles,
   getCategoryId,
   insertArticle,
   insertRejected,
@@ -14,6 +16,7 @@ import {
   markSourceChecked,
   recordSourceError,
   syncTags,
+  updateArticleMedia,
 } from "./queries.js";
 import {
   expireStaleCandidates,
@@ -1441,6 +1444,323 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
       );
       expect(createdCandidate[0]).toMatchObject({ status: "new" });
       expect(createdCandidate[0]!.id).toMatch(/^[0-9a-f-]{36}$/);
+    } finally {
+      await db.query("RESET search_path");
+      await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    }
+  });
+
+  // ---- MEDIA-1: kolumny mediów, CHECK constraint, zapytania i migracja ----
+
+  it("MEDIA-1: CHECK articles_media_status_check akceptuje NULL i 4 dozwolone stany, odrzuca błędny", async () => {
+    for (const [idx, status] of ([null, "pending_media", "ready", "ai", "default"] as const).entries()) {
+      const id = await insertArticle(db, {
+        ...BASE,
+        status: "draft",
+        categoryId,
+        title: `Media status ${idx}`,
+        slug: `media-status-${idx}`,
+        sourceUrl: `https://a.pl/media-status-${idx}`,
+        mediaStatus: status,
+      });
+      expect(id).toBeTruthy();
+    }
+
+    await expect(
+      db.query(
+        `INSERT INTO articles (category_id, status, title, slug, source_url, media_status)
+         VALUES ($1, 'draft', 'Zły status', 'zly-media-status', 'https://a.pl/bad-media', 'invalid_state')`,
+        [categoryId]
+      )
+    ).rejects.toMatchObject({ code: "23514", constraint: "articles_media_status_check" });
+  });
+
+  it("MEDIA-1: saveArticle zapisuje i aktualizuje image_attribution, image_source_url, media_status", async () => {
+    const first = await saveArticle(txPool, {
+      status: "draft",
+      sourceId: null,
+      sourceUrl: "https://a.pl/media-persist",
+      categoryName: "Inteligentne Maszyny i Drony",
+      title: "Nowy opryskiwacz polowy",
+      contentHtml: "<p>Opis maszyny</p>",
+      needsHumanCheck: true,
+      mediaStatus: "pending_media",
+      imageAttribution: null,
+      imageSourceUrl: null,
+    });
+    expect(first.status).toBe("draft");
+    if (first.status !== "draft") return;
+
+    const afterFirst = await db.query<{
+      image_attribution: string | null;
+      image_source_url: string | null;
+      media_status: string | null;
+    }>("SELECT image_attribution, image_source_url, media_status FROM articles WHERE id = $1", [first.articleId]);
+    expect(afterFirst.rows[0]).toEqual({
+      image_attribution: null,
+      image_source_url: null,
+      media_status: "pending_media",
+    });
+
+    const second = await saveArticle(txPool, {
+      status: "published",
+      sourceId: null,
+      sourceUrl: "https://a.pl/media-persist",
+      categoryName: "Inteligentne Maszyny i Drony",
+      title: "Nowy opryskiwacz polowy",
+      contentHtml: "<p>Opis maszyny v2</p>",
+      imageUrl: "https://media.kombain.pl/articles/nowy-opryskiwacz-12345678.webp",
+      imageAttribution: "Fot. Producent / Pressroom",
+      imageSourceUrl: "https://press.example/opryskiwacz",
+      mediaStatus: "ready",
+    });
+    expect(second.status).toBe("published");
+
+    const afterSecond = await db.query<{
+      image_url: string | null;
+      image_attribution: string | null;
+      image_source_url: string | null;
+      media_status: string | null;
+    }>("SELECT image_url, image_attribution, image_source_url, media_status FROM articles WHERE id = $1", [
+      first.articleId,
+    ]);
+    expect(afterSecond.rows[0]).toEqual({
+      image_url: "https://media.kombain.pl/articles/nowy-opryskiwacz-12345678.webp",
+      image_attribution: "Fot. Producent / Pressroom",
+      image_source_url: "https://press.example/opryskiwacz",
+      media_status: "ready",
+    });
+  });
+
+  it("MEDIA-1: fetchPendingMediaArticles zwraca tylko draft + pending_media posortowane DESC z kategorią", async () => {
+    const olderId = await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Starszy szkic",
+      slug: "starszy-szkic",
+      sourceUrl: "https://a.pl/pm-old",
+      mediaStatus: "pending_media",
+    });
+    const newerId = await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Nowszy szkic",
+      slug: "nowszy-szkic",
+      sourceUrl: "https://a.pl/pm-new",
+      mediaStatus: "pending_media",
+    });
+    // Te nie powinny trafić na listę:
+    await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Szkic gotowy",
+      slug: "szkic-gotowy",
+      sourceUrl: "https://a.pl/pm-ready",
+      mediaStatus: "ready",
+    });
+    await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Szkic bez media_status",
+      slug: "szkic-null",
+      sourceUrl: "https://a.pl/pm-null",
+      mediaStatus: null,
+    });
+    await insertArticle(db, {
+      ...BASE,
+      status: "published",
+      categoryId,
+      title: "Opublikowany",
+      slug: "pm-pub",
+      sourceUrl: "https://a.pl/pm-pub",
+      mediaStatus: "pending_media",
+    });
+
+    await db.query("UPDATE articles SET created_at = NOW() - INTERVAL '2 hours' WHERE id = $1", [olderId]);
+    await db.query("UPDATE articles SET created_at = NOW() - INTERVAL '1 hour' WHERE id = $1", [newerId]);
+
+    const rows = await fetchPendingMediaArticles(db as never);
+    expect(rows.map((r) => r.id)).toEqual([newerId, olderId]);
+    expect(rows[0]).toMatchObject({
+      title: "Nowszy szkic",
+      slug: "nowszy-szkic",
+      source_url: "https://a.pl/pm-new",
+      category_name: "Agroenergetyka",
+    });
+
+    const limited = await fetchPendingMediaArticles(db as never, 1);
+    expect(limited.map((r) => r.id)).toEqual([newerId]);
+  });
+
+  it("MEDIA-1: fetchArticleForMediaAttach i updateArticleMedia (draft vs publish + COALESCE published_at)", async () => {
+    const articleId = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Robot polowy Z1",
+      slug: "robot-polowy-z1",
+      sourceUrl: "https://a.pl/robot-z1",
+      needsHumanCheck: true,
+      mediaStatus: "pending_media",
+    }))!;
+
+    const fetched = await fetchArticleForMediaAttach(db as never, articleId);
+    expect(fetched).toMatchObject({
+      id: articleId,
+      slug: "robot-polowy-z1",
+      title: "Robot polowy Z1",
+      source_url: "https://a.pl/robot-z1",
+      status: "draft",
+      media_status: "pending_media",
+      needs_human_check: true,
+      category_id: categoryId,
+      category_name: "Agroenergetyka",
+    });
+
+    await expect(
+      fetchArticleForMediaAttach(db as never, "00000000-0000-0000-0000-000000000000")
+    ).resolves.toBeNull();
+
+    // 1. Aktualizacja bez publish=true: zostawia status=draft, published_at=null, needs_human_check=true
+    const attached = await updateArticleMedia(db as never, {
+      articleId,
+      imageUrl: "https://media.kombain.pl/articles/robot-polowy-z1-abcd1234.webp",
+      imageAttribution: "Fot. Producent Z1",
+      imageSourceUrl: "https://press.example/z1",
+      mediaStatus: "ready",
+    });
+    expect(attached).toMatchObject({
+      id: articleId,
+      status: "draft",
+      image_url: "https://media.kombain.pl/articles/robot-polowy-z1-abcd1234.webp",
+      image_attribution: "Fot. Producent Z1",
+      image_source_url: "https://press.example/z1",
+      media_status: "ready",
+      needs_human_check: true,
+      published_at: null,
+    });
+
+    // 2. Aktualizacja z publish=true: ustawia status=published, published_at, needs_human_check=false
+    const published = await updateArticleMedia(db as never, {
+      articleId,
+      imageUrl: "https://media.kombain.pl/articles/robot-polowy-z1-efgh5678.webp",
+      imageAttribution: "Fot. Producent Z1 / Biuro prasowe",
+      imageSourceUrl: "https://press.example/z1-v2",
+      mediaStatus: "ready",
+      publish: true,
+    });
+    expect(published).toMatchObject({
+      id: articleId,
+      status: "published",
+      image_url: "https://media.kombain.pl/articles/robot-polowy-z1-efgh5678.webp",
+      image_attribution: "Fot. Producent Z1 / Biuro prasowe",
+      image_source_url: "https://press.example/z1-v2",
+      media_status: "ready",
+      needs_human_check: false,
+    });
+    expect(published?.published_at).toBeInstanceOf(Date);
+
+    // 3. Ponowne publish=true NIE nadpisuje istniejącego published_at (COALESCE)
+    const fixedDate = new Date("2026-11-01T08:30:00.000Z");
+    await db.query("UPDATE articles SET published_at = $2 WHERE id = $1", [articleId, fixedDate]);
+    const republished = await updateArticleMedia(db as never, {
+      articleId,
+      imageUrl: "https://media.kombain.pl/articles/robot-polowy-z1-ai999999.webp",
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: "ai",
+      publish: true,
+    });
+    expect(republished?.published_at?.toISOString()).toBe(fixedDate.toISOString());
+    expect(republished?.media_status).toBe("ai");
+
+    // 4. Nieistniejący UUID zwraca null
+    await expect(
+      updateArticleMedia(db as never, {
+        articleId: "00000000-0000-0000-0000-000000000000",
+        imageUrl: null,
+        imageAttribution: null,
+        imageSourceUrl: null,
+        mediaStatus: "default",
+      })
+    ).resolves.toBeNull();
+  });
+
+  it("migrate-media-workflow.sql: 2× z rzędu na schemacie pre-MEDIA-1 bez błędu, z CHECK i indeksem częściowym", async () => {
+    const migration = readFileSync(new URL("../../deploy/sql/migrate-media-workflow.sql", import.meta.url), "utf8");
+    const schema = "mig_media_test";
+
+    await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    await db.query("CREATE SCHEMA " + schema);
+    await db.query("SET search_path TO " + schema + ", public");
+
+    try {
+      await db.query(
+        `CREATE TABLE articles (
+           id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+           category_id UUID,
+           status VARCHAR(20) NOT NULL CHECK (status IN ('published', 'rejected', 'draft')),
+           title VARCHAR(255) NOT NULL,
+           slug VARCHAR(255) UNIQUE,
+           source_url TEXT NOT NULL UNIQUE,
+           image_url TEXT,
+           text_content TEXT,
+           needs_human_check BOOLEAN NOT NULL DEFAULT false,
+           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+           published_at TIMESTAMPTZ
+         );`
+      );
+
+      await db.query(
+        `INSERT INTO articles (status, title, slug, source_url)
+         VALUES ('published', 'Historyczny wpis', 'historyczny-wpis', 'https://mig.example/hist')`
+      );
+
+      // 2× idempotentne uruchomienie
+      await db.query(migration);
+      await db.query(migration);
+
+      const { rows: columns } = await db.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = 'articles' ORDER BY column_name`,
+        [schema]
+      );
+      expect(columns.map((r) => r.column_name)).toEqual(
+        expect.arrayContaining(["image_attribution", "image_source_url", "media_status"])
+      );
+
+      const { rows: indexes } = await db.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'articles'`,
+        [schema]
+      );
+      expect(indexes.map((r) => r.indexname)).toContain("idx_articles_pending_media");
+
+      const { rows: constraints } = await db.query<{ conname: string }>(
+        `SELECT c.conname FROM pg_constraint c
+         JOIN pg_class t ON t.oid = c.conrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE n.nspname = $1 AND t.relname = 'articles' AND c.contype = 'c'`,
+        [schema]
+      );
+      expect(constraints.map((r) => r.conname)).toContain("articles_media_status_check");
+
+      // Historyczny wiersz nienaruszony (media_status = NULL)
+      const { rows: hist } = await db.query<{ title: string; media_status: string | null }>(
+        "SELECT title, media_status FROM articles WHERE slug = 'historyczny-wpis'"
+      );
+      expect(hist[0]).toEqual({ title: "Historyczny wpis", media_status: null });
+
+      // CHECK constraint realnie działa po migracji
+      await expect(
+        db.query(
+          `INSERT INTO articles (status, title, slug, source_url, media_status)
+           VALUES ('draft', 'Błędny', 'bledny-mig', 'https://mig.example/bad', 'broken')`
+        )
+      ).rejects.toMatchObject({ code: "23514", constraint: "articles_media_status_check" });
     } finally {
       await db.query("RESET search_path");
       await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");

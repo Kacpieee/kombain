@@ -22,6 +22,7 @@ import {
   publishedDate,
   resolveArticleImage,
   resolveConfig,
+  resolveHeroAttribution,
   safeSourceUrl,
   sourceHost,
 } from "../../lib/directus";
@@ -58,6 +59,7 @@ const relatedCards = relatedArticles.map((item) => ({
 
 const category = article ? categoryById(categories, article.category_id) : null;
 const image = article ? resolveArticleImage(article, category?.slug) : null;
+const heroAttribution = article ? resolveHeroAttribution(article, image) : null;
 const sourceUrl = article ? safeSourceUrl(article.source_url) : null;
 const externalRefs = article ? normalizeExternalRefs(article.external_refs, article.source_url) : [];
 const tldr = article ? normalizeTldr(article.tldr) : [];
@@ -168,6 +170,7 @@ const jsonLd =
                     fetchpriority="high"
                     decoding="async"
                   />
+                  {heroAttribution && <figcaption class="article-hero-caption">{heroAttribution}</figcaption>}
                 </figure>
               )}
 

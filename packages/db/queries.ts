@@ -9,6 +9,9 @@ export interface Queryable {
 export type SourceType = "rss" | "scraper";
 export type ArticleStatus = "published" | "rejected" | "draft";
 
+export const MEDIA_STATUSES = ["pending_media", "ready", "ai", "default"] as const;
+export type MediaStatus = (typeof MEDIA_STATUSES)[number];
+
 export interface SourceRow {
   id: string;
   name: string;
@@ -42,12 +45,59 @@ export interface InsertArticleInput {
   slug: string | null;
   sourceUrl: string;
   imageUrl?: string | null;
+  imageAttribution?: string | null;
+  imageSourceUrl?: string | null;
+  mediaStatus?: MediaStatus | null;
   textHtml?: string | null;
   tldr?: unknown;
   techSummary?: unknown;
   rejectionReason?: string | null;
   needsHumanCheck?: boolean;
   externalRefs?: unknown;
+}
+
+export interface PendingMediaArticleRow {
+  id: string;
+  title: string;
+  slug: string | null;
+  source_url: string;
+  tech_summary: unknown;
+  created_at: Date;
+  category_name: string | null;
+}
+
+export interface ArticleForMediaAttachRow {
+  id: string;
+  slug: string | null;
+  title: string;
+  source_url: string;
+  status: ArticleStatus;
+  media_status: MediaStatus | null;
+  needs_human_check: boolean;
+  tech_summary: unknown;
+  category_id: string | null;
+  category_name: string | null;
+}
+
+export interface UpdateArticleMediaInput {
+  articleId: string;
+  imageUrl: string | null;
+  imageAttribution: string | null;
+  imageSourceUrl: string | null;
+  mediaStatus: MediaStatus | null;
+  publish?: boolean;
+}
+
+export interface UpdatedArticleMediaRow {
+  id: string;
+  slug: string | null;
+  status: ArticleStatus;
+  image_url: string | null;
+  image_attribution: string | null;
+  image_source_url: string | null;
+  media_status: MediaStatus | null;
+  needs_human_check: boolean;
+  published_at: Date | null;
 }
 
 const json = (value: unknown): string | null => (value === undefined || value === null ? null : JSON.stringify(value));
@@ -243,13 +293,13 @@ export async function insertArticle(db: Queryable, p: InsertArticleInput): Promi
     `INSERT INTO articles (
        source_id, category_id, status, title, slug, source_url,
        image_url, text_content, tldr, tech_summary, rejection_reason, needs_human_check, published_at,
-       external_refs
+       external_refs, image_attribution, image_source_url, media_status
      )
      VALUES (
        $1, $2, $3::varchar, $4, $5, $6,
        $7, $8, $9::jsonb, $10::jsonb, $11, $12,
        CASE WHEN $3::varchar = 'published' THEN NOW() ELSE NULL END,
-       $13::jsonb
+       $13::jsonb, $14, $15, $16
      )
      ON CONFLICT (source_url) DO UPDATE SET
        source_id = EXCLUDED.source_id,
@@ -264,6 +314,9 @@ export async function insertArticle(db: Queryable, p: InsertArticleInput): Promi
        rejection_reason = EXCLUDED.rejection_reason,
        needs_human_check = EXCLUDED.needs_human_check,
        external_refs = EXCLUDED.external_refs,
+       image_attribution = EXCLUDED.image_attribution,
+       image_source_url = EXCLUDED.image_source_url,
+       media_status = EXCLUDED.media_status,
        published_at = CASE WHEN EXCLUDED.status = 'published' THEN NOW() ELSE articles.published_at END
      WHERE articles.status <> 'rejected'
      RETURNING id`,
@@ -281,9 +334,94 @@ export async function insertArticle(db: Queryable, p: InsertArticleInput): Promi
       p.rejectionReason ?? null,
       p.needsHumanCheck ?? false,
       json(p.externalRefs),
+      p.imageAttribution ?? null,
+      p.imageSourceUrl ?? null,
+      p.mediaStatus ?? null,
     ]
   );
   return rows[0]?.id ?? null;
+}
+
+export const DEFAULT_PENDING_MEDIA_LIMIT = 20;
+export const MAX_PENDING_MEDIA_LIMIT = 50;
+
+/** Szkice oczekujące na dopięcie zdjęcia prasowego (CLI `list-pending-media`). */
+export async function fetchPendingMediaArticles(
+  db: Queryable,
+  limit: number = DEFAULT_PENDING_MEDIA_LIMIT
+): Promise<PendingMediaArticleRow[]> {
+  const safeLimit = Number.isFinite(limit)
+    ? Math.min(MAX_PENDING_MEDIA_LIMIT, Math.max(1, Math.trunc(limit)))
+    : DEFAULT_PENDING_MEDIA_LIMIT;
+  const { rows } = await db.query<PendingMediaArticleRow>(
+    `SELECT a.id, a.title, a.slug, a.source_url, a.tech_summary, a.created_at,
+            c.name AS category_name
+     FROM articles a
+     LEFT JOIN categories c ON c.id = a.category_id
+     WHERE a.status = 'draft' AND a.media_status = 'pending_media'
+     ORDER BY a.created_at DESC
+     LIMIT $1`,
+    [safeLimit]
+  );
+  return rows;
+}
+
+/** Odczyt artykułu na potrzeby dopięcia okładki (`attach-media` / `generate-ai-media`). */
+export async function fetchArticleForMediaAttach(
+  db: Queryable,
+  articleId: string
+): Promise<ArticleForMediaAttachRow | null> {
+  const { rows } = await db.query<ArticleForMediaAttachRow>(
+    `SELECT a.id, a.slug, a.title, a.source_url, a.status, a.media_status,
+            a.needs_human_check, a.tech_summary, a.category_id,
+            c.name AS category_name
+     FROM articles a
+     LEFT JOIN categories c ON c.id = a.category_id
+     WHERE a.id = $1
+     LIMIT 1`,
+    [articleId]
+  );
+  return rows[0] ?? null;
+}
+
+/**
+ * Aktualizacja mediów artykułu (okładka + podpis + audytowy source URL + media_status).
+ * Gdy `publish === true`, dodatkowo publikuje artykuł i zachowuje istniejące `published_at`.
+ * W przeciwnym razie nie modyfikuje `status`, `published_at` ani `needs_human_check`.
+ */
+export async function updateArticleMedia(
+  db: Queryable,
+  input: UpdateArticleMediaInput
+): Promise<UpdatedArticleMediaRow | null> {
+  const sql =
+    input.publish === true
+      ? `UPDATE articles
+         SET image_url = $2,
+             image_attribution = $3,
+             image_source_url = $4,
+             media_status = $5,
+             status = 'published',
+             published_at = COALESCE(published_at, NOW()),
+             needs_human_check = false
+         WHERE id = $1
+         RETURNING id, slug, status, image_url, image_attribution, image_source_url,
+                   media_status, needs_human_check, published_at`
+      : `UPDATE articles
+         SET image_url = $2,
+             image_attribution = $3,
+             image_source_url = $4,
+             media_status = $5
+         WHERE id = $1
+         RETURNING id, slug, status, image_url, image_attribution, image_source_url,
+                   media_status, needs_human_check, published_at`;
+  const { rows } = await db.query<UpdatedArticleMediaRow>(sql, [
+    input.articleId,
+    input.imageUrl,
+    input.imageAttribution,
+    input.imageSourceUrl,
+    input.mediaStatus,
+  ]);
+  return rows[0] ?? null;
 }
 
 // 7. Upsert tagów po slug (lowercase + dedupe po slug)

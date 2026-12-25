@@ -52,6 +52,9 @@ CREATE TABLE articles (
     slug VARCHAR(255) UNIQUE,
     source_url TEXT NOT NULL UNIQUE,
     image_url TEXT,
+    image_attribution TEXT,
+    image_source_url TEXT,
+    media_status VARCHAR(24) CONSTRAINT articles_media_status_check CHECK (media_status IS NULL OR media_status IN ('pending_media', 'ready', 'ai', 'default')),
     text_content TEXT,
     tldr JSONB,
     tech_summary JSONB,
@@ -68,6 +71,8 @@ CREATE INDEX idx_articles_slug ON articles(slug);
 CREATE INDEX idx_articles_category ON articles(category_id);
 -- Partial index pod dzienny cap publikacji (MAX_PUBLISHED_PER_RUN/dzień) i listing web.
 CREATE INDEX IF NOT EXISTS idx_articles_published_at ON articles(published_at DESC) WHERE status = 'published';
+-- Partial index pod kolejkę szkiców oczekujących na zdjęcia prasowe (MEDIA-1).
+CREATE INDEX IF NOT EXISTS idx_articles_pending_media ON articles(created_at DESC) WHERE status = 'draft' AND media_status = 'pending_media';
 
 -- 4. Tabela Tagów
 CREATE TABLE tags (

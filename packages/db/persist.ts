@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 import { withTransaction } from "./index.js";
-import { getCategoryId, insertArticle, insertRejected, linkArticleTags, syncTags } from "./queries.js";
+import { getCategoryId, insertArticle, insertRejected, linkArticleTags, syncTags, type MediaStatus } from "./queries.js";
 import { slugify } from "./slug.js";
 
 export const SLUG_SUFFIX_LENGTH = 4;
@@ -16,6 +16,9 @@ export interface PersistInput {
   tldr?: unknown;
   techSummary?: unknown;
   imageUrl?: string | null;
+  imageAttribution?: string | null;
+  imageSourceUrl?: string | null;
+  mediaStatus?: MediaStatus | null;
   tags?: string[];
   rejectionReason?: string | null;
   needsHumanCheck?: boolean;
@@ -52,6 +55,9 @@ export async function saveArticle(pool: Pool, input: PersistInput): Promise<Pers
           slug,
           sourceUrl: input.sourceUrl,
           imageUrl: input.imageUrl ?? null,
+          imageAttribution: input.imageAttribution ?? null,
+          imageSourceUrl: input.imageSourceUrl ?? null,
+          mediaStatus: input.mediaStatus ?? null,
           textHtml: input.contentHtml,
           tldr: input.tldr,
           techSummary: input.techSummary,

@@ -21,6 +21,8 @@ export interface Article {
   slug: string;
   source_url: string;
   image_url: string | null;
+  /** Podpis/źródło zdjęcia prasowego wyświetlany pod okładką — tylko na widoku artykułu. */
+  image_attribution?: string | null;
   text_content: string | null;
   tldr: unknown;
   tech_summary: unknown;
@@ -57,11 +59,11 @@ export interface ArticleQuery {
   categoryId?: string;
 }
 
-/** Listingi (`/`, `/kategoria/[slug]`) nie ciągną `external_refs` — lżejszy payload i brak zależności od uprawnienia. */
+/** Listingi (`/`, `/kategoria/[slug]`) nie ciągną `external_refs` ani `image_attribution` — lżejszy payload. */
 const ARTICLE_LIST_FIELDS =
   "id,title,slug,source_url,image_url,text_content,tldr,tech_summary,published_at,created_at,category_id";
 
-const ARTICLE_DETAIL_FIELDS = `${ARTICLE_LIST_FIELDS},external_refs`;
+const ARTICLE_DETAIL_FIELDS = `${ARTICLE_LIST_FIELDS},external_refs,image_attribution`;
 
 /** Liczba kart na stronę — podzielna przez 3 (desktop), 2 (tablet) i 1 (mobile). */
 export const ARTICLES_PER_PAGE = 12;
@@ -572,6 +574,16 @@ export function resolveArticleImage(
 /** Sprawdza, czy URL wskazuje na tekstową grafikę domyślną kategorii (defaults/*.webp). */
 export function isDefaultCategoryImageUrl(url: string): boolean {
   return /\/defaults\/[^/]+\.webp(?:[?#]|$)/i.test(url);
+}
+
+/** Podpis/źródło zdjęcia prasowego — wyłącznie dla okładki niebędącej grafiką domyślną kategorii. */
+export function resolveHeroAttribution(
+  article: Pick<Article, "image_attribution">,
+  image: ResolvedArticleImage | null
+): string | null {
+  if (!image || image.isFallback || isDefaultCategoryImageUrl(image.src)) return null;
+  const trimmed = typeof article.image_attribution === "string" ? article.image_attribution.trim() : "";
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /** Tło foto-kafelka kategorii: realne zdjęcie najnowszego artykułu w kategorii (pomija tekstowe defaults/*.webp). */

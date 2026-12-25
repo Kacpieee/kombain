@@ -1038,8 +1038,18 @@ img {
 
 .article-hero img {
   inline-size: 100%;
-  aspect-ratio: 16 / 9;
+  block-size: auto;
+  max-block-size: 36rem;
   object-fit: cover;
+}
+
+.article-hero-caption {
+  padding: 0.65rem 0.9rem;
+  color: var(--color-muted);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  border-block-start: 1px solid var(--color-border);
+  overflow-wrap: anywhere;
 }
 
 .article-summary {
@@ -1935,6 +1945,7 @@ img {
   .card-badge,
   .category-tile,
   .article-surface,
+  .article-hero,
   .article-body figure,
   .external-refs,
   .external-refs-link,

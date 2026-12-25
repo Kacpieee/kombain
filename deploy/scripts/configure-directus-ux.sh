@@ -4,9 +4,11 @@
 #      readonly/required/interface/conditions na articles i sources (m.in. edytowalne i wymagane
 #      articles.source_url pod ręczne tworzenie artykułu; zero DDL, zero nadpisywania 7 pól
 #      z fields.sh, zero input-rich-text-html/TinyMCE na articles.text_content),
-#   2) globalne bookmarki (/presets, user:null, role:null): „Szkice do sprawdzenia” i „Tablica (Kanban)”,
+#   2) globalne bookmarki (/presets, user:null, role:null): „Szkice do sprawdzenia”,
+#      „Czekające na zdjęcia”, „Media gotowe do publikacji” i „Tablica (Kanban)”,
 #   3) 2 Flows (/flows + /operations): „Kombain: auto published_at” (items.create + items.update
-#      z walidacją slug/category_id) oraz „Opublikuj zaznaczone” (tylko poprawne szkice draft).
+#      z walidacją slug/category_id) oraz „Opublikuj zaznaczone” (tylko poprawne szkice draft,
+#      z blokadą szkiców ze statusem media_status=pending_media).
 # Idempotentny; hasło i token nie trafiają do argv, historii ani repo.
 set -euo pipefail
 
@@ -110,6 +112,13 @@ FIELDS_SH_MANAGED = {
 ALLOWED_KEYS_ON_MANAGED = {"width", "sort", "group"}
 FORBIDDEN_KEYS_ON_MANAGED = {"interface", "options", "display", "display_options"}
 
+# Kolumny dodawane przez deploy/sql/migrate-media-workflow.sql (fail-closed z czytelnym komunikatem).
+MEDIA_WORKFLOW_FIELDS = {
+    ("articles", "media_status"),
+    ("articles", "image_attribution"),
+    ("articles", "image_source_url"),
+}
+
 def group_meta(sort: int, label_pl: str) -> dict:
     return {
         "interface": "group-detail",
@@ -174,7 +183,59 @@ COLUMN_FIELD_UPDATES = [
     ("articles", "title", {"group": "grp_content", "sort": 1, "width": "full"}),
     ("articles", "slug", {"group": "grp_content", "sort": 2, "width": "full"}),
     ("articles", "image_url", {"group": "grp_content", "sort": 3, "width": "full"}),
-    ("articles", "text_content", {"group": "grp_content", "sort": 4, "width": "full"}),
+    (
+        "articles",
+        "media_status",
+        {
+            "group": "grp_content",
+            "sort": 4,
+            "width": "half",
+            "interface": "select-dropdown",
+            "options": {
+                "choices": [
+                    {"text": "Czeka na zdjęcie (pending_media)", "value": "pending_media"},
+                    {"text": "Zdjęcie gotowe (ready)", "value": "ready"},
+                    {"text": "Grafika AI (ai)", "value": "ai"},
+                    {"text": "Domyślna grafika (default)", "value": "default"},
+                ],
+                "allowOther": False,
+                "allowNone": True,
+            },
+            "note": (
+                "Status okładki artykułu (pending_media blokuje hurtową publikację w „Opublikuj zaznaczone”; "
+                "puste dla wpisów historycznych)."
+            ),
+        },
+    ),
+    (
+        "articles",
+        "image_attribution",
+        {
+            "group": "grp_content",
+            "sort": 5,
+            "width": "half",
+            "interface": "input",
+            "note": (
+                "Podpis/źródło zdjęcia prasowego wyświetlany pod okładką na stronie artykułu "
+                "(pozostaw puste dla grafik AI i domyślnych)."
+            ),
+        },
+    ),
+    (
+        "articles",
+        "image_source_url",
+        {
+            "group": "grp_content",
+            "sort": 6,
+            "width": "full",
+            "interface": "input",
+            "note": (
+                "Wewnętrzny URL strony pressroomu/press kitu do audytu — "
+                "niewyświetlany na stronie publicznej."
+            ),
+        },
+    ),
+    ("articles", "text_content", {"group": "grp_content", "sort": 7, "width": "full"}),
     # grp_ai
     ("articles", "tldr", {"group": "grp_ai", "sort": 1, "width": "full"}),
     ("articles", "tech_summary", {"group": "grp_ai", "sort": 2, "width": "full"}),
@@ -221,6 +282,65 @@ PRESETS_SPEC = [
                     "category_id",
                     "needs_human_check",
                     "published_at",
+                    "created_at",
+                ],
+                "sort": ["-created_at"],
+                "page": 1,
+            }
+        },
+    },
+    {
+        "collection": "articles",
+        "user": None,
+        "role": None,
+        "bookmark": "Czekające na zdjęcia",
+        "layout": "tabular",
+        "icon": "add_a_photo",
+        "color": "#ea580c",
+        "filter": {
+            "_and": [
+                {"status": {"_eq": "draft"}},
+                {"media_status": {"_eq": "pending_media"}},
+            ]
+        },
+        "layout_query": {
+            "tabular": {
+                "fields": [
+                    "status",
+                    "media_status",
+                    "title",
+                    "category_id",
+                    "needs_human_check",
+                    "created_at",
+                ],
+                "sort": ["-created_at"],
+                "page": 1,
+            }
+        },
+    },
+    {
+        "collection": "articles",
+        "user": None,
+        "role": None,
+        "bookmark": "Media gotowe do publikacji",
+        "layout": "tabular",
+        "icon": "photo_library",
+        "color": "#16a34a",
+        "filter": {
+            "_and": [
+                {"status": {"_eq": "draft"}},
+                {"media_status": {"_in": ["ready", "ai"]}},
+            ]
+        },
+        "layout_query": {
+            "tabular": {
+                "fields": [
+                    "status",
+                    "media_status",
+                    "title",
+                    "category_id",
+                    "image_attribution",
+                    "needs_human_check",
                     "created_at",
                 ],
                 "sort": ["-created_at"],
@@ -454,9 +574,10 @@ FLOWS_SPEC = [
             "requireConfirmation": True,
             "confirmationDescription": (
                 "Opublikować zaznaczone szkice? Opublikowane zostaną wyłącznie wpisy "
-                "ze statusem draft, bez flagi needs_human_check, z ustawioną kategorią "
-                "i niepustym slugiem. Wpisy odrzucone (rejected), już opublikowane oraz "
-                "istniejące daty published_at nie zostaną zmienione."
+                "ze statusem draft, bez flagi needs_human_check, ze statusem mediów innym "
+                "niż pending_media, z ustawioną kategorią i niepustym slugiem. Wpisy "
+                "odrzucone (rejected), czekające na zdjęcia (pending_media), już opublikowane "
+                "oraz istniejące daty published_at nie zostaną zmienione."
             ),
         },
         "root_key": "build_now",
@@ -488,6 +609,12 @@ FLOWS_SPEC = [
                                 {"id": {"_in": "{{$trigger.body.keys}}"}},
                                 {"status": {"_eq": "draft"}},
                                 {"needs_human_check": {"_eq": False}},
+                                {
+                                    "_or": [
+                                        {"media_status": {"_null": True}},
+                                        {"media_status": {"_neq": "pending_media"}},
+                                    ]
+                                },
                                 {"category_id": {"_nnull": True}},
                                 {"slug": {"_nnull": True}},
                                 {"slug": {"_nempty": True}},
@@ -517,6 +644,12 @@ FLOWS_SPEC = [
                                 {"id": {"_in": "{{$trigger.body.keys}}"}},
                                 {"status": {"_eq": "draft"}},
                                 {"needs_human_check": {"_eq": False}},
+                                {
+                                    "_or": [
+                                        {"media_status": {"_null": True}},
+                                        {"media_status": {"_neq": "pending_media"}},
+                                    ]
+                                },
                                 {"category_id": {"_nnull": True}},
                                 {"slug": {"_nnull": True}},
                                 {"slug": {"_nempty": True}},
@@ -752,6 +885,11 @@ def apply_column_fields() -> None:
     print("== moduł 1b: układ i meta pól articles + sources")
     for col, fld, meta in COLUMN_FIELD_UPDATES:
         code, body = api("GET", f"/fields/{col}/{fld}")
+        if code in (403, 404) and (col, fld) in MEDIA_WORKFLOW_FIELDS:
+            fail(
+                f"brak kolumny {col}.{fld} w Directusie (HTTP {code}) — uruchom najpierw "
+                "deploy/sql/migrate-media-workflow.sql i odśwież cache schematu Directusa"
+            )
         require_ok("GET", f"/fields/{col}/{fld}", code, body)
         data = body.get("data") if isinstance(body, dict) else None
         if not isinstance(data, dict):
@@ -1128,7 +1266,7 @@ def main() -> None:
         return
     clear_cache()
     verify_all()
-    print("OK: skonfigurowano UX Directusa (grupy articles, pola, 2 bookmarki, 2 flows)")
+    print("OK: skonfigurowano UX Directusa (grupy articles, pola, 4 bookmarki, 2 flows)")
 
 
 if __name__ == "__main__":

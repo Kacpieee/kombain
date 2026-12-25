@@ -164,6 +164,9 @@ function defaultFields(overrides: Record<string, Record<string, unknown>> = {}):
     ["articles", "title", "string"],
     ["articles", "slug", "string"],
     ["articles", "image_url", "text"],
+    ["articles", "media_status", "string"],
+    ["articles", "image_attribution", "text"],
+    ["articles", "image_source_url", "text"],
     ["articles", "text_content", "text"],
     ["articles", "tldr", "json"],
     ["articles", "tech_summary", "json"],
@@ -703,7 +706,8 @@ function evaluateDirectusFilter(
           if (expected === "") {
             throw new Error("Directus 10 rejects _neq with empty string; use _nempty");
           }
-          if (val === expected) return false;
+          // Semantyka SQL/Directus: NULL <> 'x' jest falsy (wymaga jawnego _or z _null: true).
+          if (val === null || val === undefined || val === expected) return false;
           break;
         case "_null":
           if (expected === true && val !== null && val !== undefined) return false;
@@ -998,10 +1002,65 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
     expect(sourceUrlField?.meta?.width).toBe("half");
     expect(String(sourceUrlField?.meta?.note ?? "")).toContain("unikalny");
 
-    // 3. Brak TinyMCE na articles.text_content
-    expect(activeServer.fields.get("articles.text_content")?.meta?.interface).not.toBe(
-      "input-rich-text-html"
+    // 3. Pola mediów (MEDIA-1) w grp_content + brak TinyMCE na articles.text_content
+    const mediaStatusField = activeServer.fields.get("articles.media_status");
+    expect(mediaStatusField?.meta?.group).toBe("grp_content");
+    expect(mediaStatusField?.meta?.sort).toBe(4);
+    expect(mediaStatusField?.meta?.width).toBe("half");
+    expect(mediaStatusField?.meta?.interface).toBe("select-dropdown");
+    expect(mediaStatusField?.meta?.options).toMatchObject({
+      allowOther: false,
+      allowNone: true,
+    });
+    const mediaChoices = (
+      (mediaStatusField?.meta?.options as Record<string, unknown>)?.choices as Array<{
+        value: string;
+      }>
+    ).map((c) => c.value);
+    expect(mediaChoices).toEqual(["pending_media", "ready", "ai", "default"]);
+
+    const imageAttrField = activeServer.fields.get("articles.image_attribution");
+    expect(imageAttrField?.meta?.group).toBe("grp_content");
+    expect(imageAttrField?.meta?.sort).toBe(5);
+    expect(imageAttrField?.meta?.width).toBe("half");
+    expect(imageAttrField?.meta?.interface).toBe("input");
+    expect(String(imageAttrField?.meta?.note ?? "")).toContain("okładk");
+
+    const imageSourceField = activeServer.fields.get("articles.image_source_url");
+    expect(imageSourceField?.meta?.group).toBe("grp_content");
+    expect(imageSourceField?.meta?.sort).toBe(6);
+    expect(imageSourceField?.meta?.width).toBe("full");
+    expect(imageSourceField?.meta?.interface).toBe("input");
+    expect(String(imageSourceField?.meta?.note ?? "")).toContain("audyt");
+
+    const textContentField = activeServer.fields.get("articles.text_content");
+    expect(textContentField?.meta?.group).toBe("grp_content");
+    expect(textContentField?.meta?.sort).toBe(7);
+    expect(textContentField?.meta?.width).toBe("full");
+    expect(textContentField?.meta?.interface).not.toBe("input-rich-text-html");
+
+    // 3b. 4 globalne bookmarki (w tym 2 nowe MEDIA-1)
+    const presetsByBookmark = new Map(
+      [...activeServer.presets.values()].map((p) => [p.bookmark, p])
     );
+    expect([...presetsByBookmark.keys()].sort()).toEqual([
+      "Czekające na zdjęcia",
+      "Media gotowe do publikacji",
+      "Szkice do sprawdzenia",
+      "Tablica (Kanban)",
+    ]);
+    const pendingPreset = presetsByBookmark.get("Czekające na zdjęcia")!;
+    expect(pendingPreset.user).toBeNull();
+    expect(pendingPreset.role).toBeNull();
+    expect(pendingPreset.filter).toEqual({
+      _and: [{ status: { _eq: "draft" } }, { media_status: { _eq: "pending_media" } }],
+    });
+    const readyPreset = presetsByBookmark.get("Media gotowe do publikacji")!;
+    expect(readyPreset.user).toBeNull();
+    expect(readyPreset.role).toBeNull();
+    expect(readyPreset.filter).toEqual({
+      _and: [{ status: { _eq: "draft" } }, { media_status: { _in: ["ready", "ai"] } }],
+    });
 
     // 4. 7 pól zarządzanych przez configure-directus-fields.sh zachowują swoje interface/options/display/display_options
     for (const [key, baseMeta] of Object.entries(FIELDS_SH_BASE_META)) {
@@ -1120,6 +1179,12 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
       { id: { _in: "{{$trigger.body.keys}}" } },
       { status: { _eq: "draft" } },
       { needs_human_check: { _eq: false } },
+      {
+        _or: [
+          { media_status: { _null: true } },
+          { media_status: { _neq: "pending_media" } },
+        ],
+      },
       { category_id: { _nnull: true } },
       { slug: { _nnull: true } },
       { slug: { _nempty: true } },
@@ -1159,6 +1224,7 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
     );
     expect(activeServer.flows.size).toBe(3); // ext mail + 2 ux flows
     expect(activeServer.operations.size).toBe(9); // 1 ext mail + 5 auto + 3 bulk
+    expect(activeServer.presets.size).toBe(4); // 4 globalne bookmarki bez duplikatów
 
     // 10. --dry-run po apply raportuje skip i robi wyłącznie login + GET
     const reqIdxBeforeDry = activeServer.requests.length;
@@ -1175,6 +1241,23 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
     expect(dryReqs.filter((r) => r.method !== "GET").map((r) => `${r.method} ${r.pathname}`)).toEqual(
       ["POST /auth/login"]
     );
+  });
+
+  it("fail-closed: brak kolumn mediów w niemigrowanym Directusie przerywa z czytelnym komunikatem o migracji", async () => {
+    const unmigratedFields = defaultFields().filter(
+      (f) =>
+        !(
+          f.collection === "articles" &&
+          ["media_status", "image_attribution", "image_source_url"].includes(f.field)
+        )
+    );
+    activeServer = await startMockDirectus({ initialFields: unmigratedFields });
+
+    const res = await runScript(["--dry-run"], { DIRECTUS_URL: activeServer.url });
+    expect(res.code).not.toBe(0);
+    expect(res.stderr).toContain("migrate-media-workflow.sql");
+    expect(res.stderr).toContain("articles.media_status");
+    assertNoSecretLeak(res);
   });
 });
 
@@ -1801,7 +1884,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
     });
   });
 
-  it("Opublikuj zaznaczone: filtry publikują wyłącznie poprawne szkice draft i nie nadpisują published_at ani nie ruszają rejected/needs_human_check", async () => {
+  it("Opublikuj zaznaczone: filtry publikują wyłącznie poprawne szkice draft, blokują pending_media i nie psują historycznych (media_status=null)", async () => {
     const { now } = await runBuildNow({});
     const nowIso = String(now);
 
@@ -1810,6 +1893,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         id: "draft-ok-no-date",
         status: "draft",
         needs_human_check: false,
+        media_status: null,
         category_id: "cat-1",
         slug: "ok-1",
         published_at: null,
@@ -1818,14 +1902,52 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         id: "draft-ok-with-date",
         status: "draft",
         needs_human_check: false,
+        media_status: "ready",
         category_id: "cat-1",
         slug: "ok-2",
         published_at: "2026-07-01T10:00:00.000Z",
       },
       {
+        id: "draft-ok-ai",
+        status: "draft",
+        needs_human_check: false,
+        media_status: "ai",
+        category_id: "cat-1",
+        slug: "ok-ai",
+        published_at: null,
+      },
+      {
+        id: "draft-ok-default",
+        status: "draft",
+        needs_human_check: false,
+        media_status: "default",
+        category_id: "cat-1",
+        slug: "ok-default",
+        published_at: null,
+      },
+      {
+        id: "draft-pending-media-no-date",
+        status: "draft",
+        needs_human_check: false,
+        media_status: "pending_media",
+        category_id: "cat-1",
+        slug: "pending-1",
+        published_at: null,
+      },
+      {
+        id: "draft-pending-media-with-date",
+        status: "draft",
+        needs_human_check: false,
+        media_status: "pending_media",
+        category_id: "cat-1",
+        slug: "pending-2",
+        published_at: "2026-07-05T10:00:00.000Z",
+      },
+      {
         id: "draft-human-check",
         status: "draft",
         needs_human_check: true,
+        media_status: "ready",
         category_id: "cat-1",
         slug: "check-me",
         published_at: null,
@@ -1834,6 +1956,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         id: "draft-null-slug",
         status: "draft",
         needs_human_check: false,
+        media_status: null,
         category_id: "cat-1",
         slug: null,
         published_at: null,
@@ -1842,6 +1965,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         id: "draft-empty-slug",
         status: "draft",
         needs_human_check: false,
+        media_status: null,
         category_id: "cat-1",
         slug: "",
         published_at: null,
@@ -1850,6 +1974,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         id: "draft-no-category",
         status: "draft",
         needs_human_check: false,
+        media_status: null,
         category_id: null,
         slug: "no-cat",
         published_at: null,
@@ -1858,6 +1983,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         id: "already-published",
         status: "published",
         needs_human_check: false,
+        media_status: "ready",
         category_id: "cat-1",
         slug: "already-live",
         published_at: "2026-06-01T09:00:00.000Z",
@@ -1866,6 +1992,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         id: "rejected-article",
         status: "rejected",
         needs_human_check: false,
+        media_status: null,
         category_id: "cat-1",
         slug: "rejected-one",
         published_at: null,
@@ -1874,6 +2001,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         id: "unselected-valid-draft",
         status: "draft",
         needs_human_check: false,
+        media_status: "ready",
         category_id: "cat-1",
         slug: "not-selected",
         published_at: null,
@@ -1905,7 +2033,7 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
 
     const byId = new Map(rows.map((r) => [r.id, r]));
 
-    // Opublikowane wyłącznie dwa poprawne zaznaczone szkice
+    // Opublikowane wyłącznie poprawne zaznaczone szkice (media_status null/ready/ai/default)
     expect(byId.get("draft-ok-no-date")).toMatchObject({
       status: "published",
       published_at: nowIso,
@@ -1913,6 +2041,24 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
     expect(byId.get("draft-ok-with-date")).toMatchObject({
       status: "published",
       published_at: "2026-07-01T10:00:00.000Z",
+    });
+    expect(byId.get("draft-ok-ai")).toMatchObject({
+      status: "published",
+      published_at: nowIso,
+    });
+    expect(byId.get("draft-ok-default")).toMatchObject({
+      status: "published",
+      published_at: nowIso,
+    });
+
+    // Szkice pending_media zablokowane (z datą i bez daty)
+    expect(byId.get("draft-pending-media-no-date")).toMatchObject({
+      status: "draft",
+      published_at: null,
+    });
+    expect(byId.get("draft-pending-media-with-date")).toMatchObject({
+      status: "draft",
+      published_at: "2026-07-05T10:00:00.000Z",
     });
 
     // Pozostałe pozostały całkowicie nietknięte
@@ -1929,5 +2075,31 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
       status: "draft",
       published_at: null,
     });
+  });
+
+  it("bookmarki MEDIA-1: filtry precyzyjnie rozdzielają „Czekające na zdjęcia” od „Media gotowe do publikacji”", () => {
+    const presetsByBookmark = new Map(
+      [...suiteServer!.presets.values()].map((p) => [p.bookmark, p])
+    );
+    const pendingFilter = presetsByBookmark.get("Czekające na zdjęcia")!.filter!;
+    const readyFilter = presetsByBookmark.get("Media gotowe do publikacji")!.filter!;
+
+    const sample = [
+      { id: "d-pending", status: "draft", media_status: "pending_media" },
+      { id: "d-ready", status: "draft", media_status: "ready" },
+      { id: "d-ai", status: "draft", media_status: "ai" },
+      { id: "d-default", status: "draft", media_status: "default" },
+      { id: "d-null", status: "draft", media_status: null },
+      { id: "p-pending", status: "published", media_status: "pending_media" },
+      { id: "p-ready", status: "published", media_status: "ready" },
+    ];
+
+    expect(sample.filter((r) => evaluateDirectusFilter(pendingFilter, r)).map((r) => r.id)).toEqual(
+      ["d-pending"]
+    );
+    expect(sample.filter((r) => evaluateDirectusFilter(readyFilter, r)).map((r) => r.id)).toEqual([
+      "d-ready",
+      "d-ai",
+    ]);
   });
 });

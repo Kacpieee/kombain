@@ -147,11 +147,11 @@ Logowanie działa tak samo jak w `register-collections.sh` (`DIRECTUS_URL`, `DIR
 ### UX panelu Directusa (sekcje formularza, bookmarki i Flows)
 
 Po uruchomieniu `configure-directus-fields.sh` uruchom osobny, idempotentny skrypt `deploy/scripts/configure-directus-ux.sh`, który konfiguruje warstwę UX w Directusie 10.13 w 3 modułach:
-1. **Układ formularza `articles` i pola pomocnicze (`articles` + `sources`):** tworzy 4 aliasy `group-detail` (`grp_publication`, `grp_content`, `grp_ai`, `grp_diagnostics`), porządkuje pola (`group`/`sort`/`width`), konfiguruje `articles.source_url` pod ręczne tworzenie artykułów (`readonly: false`, `required: true`, `interface: "input"` oraz polską notatkę o wymagalności i unikalności — celowo bez warunkowego `readonly` opartego o `id._nnull`, aby nie ryzykować niespójności w formularzu create Directusa 10.13 i umożliwić poprawę literówki w ręcznym szkicu) oraz ustawia `readonly` i `conditions` na pozostałych polach (m.in. ukrycie `articles.rejection_reason` dla `status == 'published'` i `sources.link_selector` dla `type != 'scraper'`).
-2. **Globalne bookmarki (`/presets`, `user: null`, `role: null`):** „Szkice do sprawdzenia” (`tabular`) oraz „Tablica (Kanban)” (`kanban`, bez nadpisywania domyślnego presetu `bookmark: null`).
+1. **Układ formularza `articles` i pola pomocnicze (`articles` + `sources`):** tworzy 4 aliasy `group-detail` (`grp_publication`, `grp_content`, `grp_ai`, `grp_diagnostics`), porządkuje pola (`group`/`sort`/`width`), konfiguruje w `grp_content` pola workflow mediów (`media_status` z listą `pending_media`/`ready`/`ai`/`default` i `allowNone: true`, `image_attribution`, `image_source_url`), konfiguruje `articles.source_url` pod ręczne tworzenie artykułów (`readonly: false`, `required: true`, `interface: "input"` oraz polską notatkę o wymagalności i unikalności — celowo bez warunkowego `readonly` opartego o `id._nnull`, aby nie ryzykować niespójności w formularzu create Directusa 10.13 i umożliwić poprawę literówki w ręcznym szkicu) oraz ustawia `readonly` i `conditions` na pozostałych polach (m.in. ukrycie `articles.rejection_reason` dla `status == 'published'` i `sources.link_selector` dla `type != 'scraper'`).
+2. **Globalne bookmarki (`/presets`, `user: null`, `role: null`):** „Szkice do sprawdzenia” (`tabular`), „Czekające na zdjęcia” (`draft` + `media_status=pending_media`), „Media gotowe do publikacji” (`draft` + `media_status IN (ready, ai)`) oraz „Tablica (Kanban)” (`kanban`, bez nadpisywania domyślnego presetu `bookmark: null`).
 3. **Flows i Operations (`/flows` + `/operations`):**
    - **„Kombain: auto published_at”** (Event Hook `Filter (Blocking)` na `items.create` i `items.update` dla `articles`): root `exec` (`prepare_event`) dla `items.create` od razu waliduje niepusty `slug`/`category_id` przy `status == 'published'` oraz uzupełnia brakujące `published_at`, po czym `condition` (`check_is_update`) kieruje `create` gałęzią `reject` do bezskryptowego `transform` (`return_create_payload`, bez `exec` po `condition.reject` — ochrona przed błędem `isolated-vm` w Directus 10.13.4), a `items.update` gałęzią `resolve` do `existing_article` (`id`, `status`, `published_at`, `slug`, `category_id`) → `set_published_at` (walidacja publikacji i wyzerowania `slug`/`category_id` na opublikowanym artykule oraz uzupełnienie `published_at` wyłącznie przy pojedynczej edycji bez nadpisywania istniejącej daty).
-   - **„Opublikuj zaznaczone”** (Manual Flow, `location: "collection"`, z potwierdzeniem): publikuje wyłącznie poprawne szkice (`status == 'draft'`, `needs_human_check == false`, `category_id._nnull`, `slug._nnull` + `slug._nempty`), nie rusza rekordów `rejected`, już opublikowanych ani nie nadpisuje istniejącego `published_at`.
+   - **„Opublikuj zaznaczone”** (Manual Flow, `location: "collection"`, z potwierdzeniem): publikuje wyłącznie poprawne szkice (`status == 'draft'`, `needs_human_check == false`, `media_status IS NULL OR media_status != 'pending_media'`, `category_id._nnull`, `slug._nnull` + `slug._nempty`), nie rusza rekordów `rejected`, szkiców czekających na zdjęcia (`pending_media`), już opublikowanych ani nie nadpisuje istniejącego `published_at`.
 
 Zasady bezpieczeństwa i rozdziału odpowiedzialności:
 - **Zero zmian w PostgreSQL** — `PATCH` na istniejących kolumnach wysyła wyłącznie `meta` (po weryfikacji `schema != null`), a aliasy grup sprawdzają `schema == null` (ochrona przed kolizją z kolumną PG).
@@ -201,6 +201,29 @@ docker exec n8n-docker-postgres-1 psql -U n8n -d kombain -v ON_ERROR_STOP=1 -c "
 ```
 
 To jedyne miejsce w runbooku, gdzie świadomie usuwamy **constraint** (nie tabelę, nie dane). Po `ALTER` zrestartuj Directusa i uruchom `register-collections.sh`.
+
+### Migracja workflow mediów (MEDIA-1)
+
+Idempotentna migracja `deploy/sql/migrate-media-workflow.sql` (ZERO `DROP`) dodaje na `articles` kolumny `image_attribution`, `image_source_url`, `media_status`, constraint `articles_media_status_check` oraz indeks częściowy `idx_articles_pending_media`.
+
+Kolejność na VPS:
+1. **Backup bazy `kombain`:**
+   ```bash
+   docker exec n8n-docker-postgres-1 pg_dump -U n8n -Fc -d kombain > ~/backups/kombain_$(date +%F_%H%M).dump
+   ```
+2. **Migracja SQL:**
+   ```bash
+   cd ~/kombain-deploy
+   docker exec -i n8n-docker-postgres-1 psql -U kombain_user -d kombain -v ON_ERROR_STOP=1 < deploy/sql/migrate-media-workflow.sql
+   ```
+3. **Odświeżenie schematu Directusa i re-run `configure-directus-ux.sh`:**
+   Jeśli Directus ma w pamięci stary schemat (przed `ALTER TABLE`), wyczyść jego cache (`POST /utils/cache/clear?system=true` lub restart samego kontenera `directus`), a następnie uruchom ponownie:
+   ```bash
+   bash deploy/scripts/configure-directus-ux.sh --dry-run
+   bash deploy/scripts/configure-directus-ux.sh
+   ```
+   Skrypt skonfiguruje nowe pola w `grp_content`, obie zakładki mediów i bezpiecznik `pending_media` w „Opublikuj zaznaczone”, a na końcu automatycznie wyczyści cache schematu Directusa (`POST /utils/cache/clear?system=true`).
+4. **Uprawnienia roli `Public API` (`articles` → Read):** upewnij się, że pole `image_attribution` jest dostępne do odczytu (używane przez frontend pod okładką artykułu), natomiast `image_source_url` i `media_status` pozostają zablokowane (wewnętrzne pola redakcyjne/audytowe).
 
 ## 7. Rola read-only + token (UI)
 
