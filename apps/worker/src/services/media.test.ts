@@ -15,11 +15,13 @@ import {
   LONG_ARTICLE_CHARS_THRESHOLD,
   WEBP_QUALITY,
   buildArticleImageKey,
+  buildContentHashedCoverKey,
   buildEditorialImagePrompt,
   buildInlineArticleImageKey,
   buildInlineImageAlt,
   buildInlineImagePrompt,
   defaultImageFor,
+  generateAiCoverOnly,
   generateFalImage,
   generateGeminiImage,
   injectInlineImages,
@@ -28,6 +30,7 @@ import {
   processArticleMedia,
   redactMediaError,
   renderWebp,
+  uploadOptimizedCoverToR2,
   uploadToR2,
 } from "./media.js";
 import type { GeminiImageRequestParams } from "./media.js";
@@ -1339,5 +1342,110 @@ describe("media — zdjęcia śródtekstowe i DR-7", () => {
     expect(alts[0]).not.toBe(alts[1]);
     expect(alts[1]).toContain("(2)");
     for (const alt of alts) expect(alt.length).toBeLessThanOrEqual(140);
+  });
+});
+
+describe("buildContentHashedCoverKey i uploadOptimizedCoverToR2", () => {
+  it("tworzy klucz articles/{safeSlug}-{contentHash8}.webp i daje różne klucze dla różnych buforów", () => {
+    const bufA = Buffer.from("webp-cover-v1");
+    const bufB = Buffer.from("webp-cover-v2");
+
+    const keyA1 = buildContentHashedCoverKey("John Deere 9RX!", bufA);
+    const keyA2 = buildContentHashedCoverKey("john-deere-9rx", bufA);
+    const keyB = buildContentHashedCoverKey("john-deere-9rx", bufB);
+
+    expect(keyA1).toMatch(/^articles\/john-deere-9rx-[0-9a-f]{8}\.webp$/);
+    expect(keyA1).toBe(keyA2);
+    expect(keyB).not.toBe(keyA1);
+  });
+
+  it("odrzuca pusty bufor i pusty/niepoprawny slug", () => {
+    expect(() => buildContentHashedCoverKey("valid-slug", Buffer.alloc(0))).toThrow(/Pusty bufor/);
+    expect(() => buildContentHashedCoverKey("///", Buffer.from("x"))).toThrow(/Nieprawidłowy slug/);
+  });
+
+  it("uploadOptimizedCoverToR2 wysyła image/webp pod content-hash kluczem i zwraca { key, url, contentHash8 }", async () => {
+    const body = await renderWebp(await png());
+    const upload = vi.fn(async (key: string, _buf: Buffer, contentType: string) => {
+      expect(contentType).toBe("image/webp");
+      return `https://media.kombain.pl/${key}`;
+    });
+
+    const result = await uploadOptimizedCoverToR2(body, { slug: "john-deere-9rx", upload });
+
+    expect(result.contentHash8).toMatch(/^[0-9a-f]{8}$/);
+    expect(result.key).toBe(`articles/john-deere-9rx-${result.contentHash8}.webp`);
+    expect(result.url).toBe(`https://media.kombain.pl/${result.key}`);
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(upload).toHaveBeenCalledWith(result.key, body, "image/webp");
+  });
+});
+
+describe("generateAiCoverOnly (escape hatch)", () => {
+  it("generuje WYŁĄCZNIE jedną okładkę AI, konwertuje do WebP i wgrywa z contentHash8", async () => {
+    const generateImage = vi.fn(async () => png());
+    const upload = vi.fn(async (key: string, body: Buffer, contentType: string) => {
+      expect(contentType).toBe("image/webp");
+      const meta = await sharp(body).metadata();
+      expect(meta.format).toBe("webp");
+      expect(meta.width).toBe(1200);
+      expect(meta.height).toBe(675);
+      return `https://media.kombain.pl/${key}`;
+    });
+
+    const result = await generateAiCoverOnly({
+      slug: "fendt-e107",
+      title: "Fendt e107 Vario w sadach",
+      category: "Inteligentne Maszyny i Drony",
+      techSummary: TECH_SUMMARY,
+      image: { provider: "gemini" },
+      deps: { generateImage, upload },
+    });
+
+    expect(generateImage).toHaveBeenCalledTimes(1);
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(result.provider).toBe("gemini");
+    expect(result.contentHash8).toMatch(/^[0-9a-f]{8}$/);
+    expect(result.key).toBe(`articles/fendt-e107-${result.contentHash8}.webp`);
+    expect(result.url).toBe(`https://media.kombain.pl/${result.key}`);
+    expect(result.bytes).toBeGreaterThan(0);
+  });
+
+  it("działa fail-closed dla IMAGE_PROVIDER=off oraz braku klucza API lub R2 (zero fallbacku na defaults)", async () => {
+    const generateImage = vi.fn(async () => png());
+    const upload = vi.fn(async (key: string) => `https://media.kombain.pl/${key}`);
+
+    await expect(
+      generateAiCoverOnly({
+        slug: "fendt-e107",
+        title: "T",
+        category: "Agroenergetyka",
+        image: { provider: "off" },
+        deps: { generateImage, upload },
+      })
+    ).rejects.toThrow(/IMAGE_PROVIDER=off/);
+    expect(generateImage).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+
+    await expect(
+      generateAiCoverOnly({
+        slug: "fendt-e107",
+        title: "T",
+        category: "Agroenergetyka",
+        image: { provider: "gemini", geminiApiKey: "" },
+        deps: { upload },
+      })
+    ).rejects.toThrow(/Brak GEMINI_API_KEY/);
+
+    await expect(
+      generateAiCoverOnly({
+        slug: "fendt-e107",
+        title: "T",
+        category: "Agroenergetyka",
+        image: { provider: "gemini" },
+        r2: { endpoint: "", bucket: "", accessKeyId: "", secretAccessKey: "" },
+        deps: { generateImage },
+      })
+    ).rejects.toThrow(/Brak konfiguracji R2/);
   });
 });

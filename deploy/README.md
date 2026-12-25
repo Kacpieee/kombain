@@ -468,6 +468,34 @@ Semantyka:
 - `preview-prompt --kind gate|editor|r1|r2|r3` — te same buildery co produkcja; nic nie jest wysyłane do Gemini.
 - `check-env` — tylko `set(len=…)`/`not set`, host DB bez hasła.
 
+### 12.1 Kolejka zdjęć prasowych (`pending_media`)
+
+Artykuły o konkretnych maszynach/pojazdach/dronach/robotach (`needs_real_photo=true`) trafiają do bazy jako `draft` z `media_status='pending_media'` i `needs_human_check=true` (worker nie generuje dla nich grafik AI). Obsługa kolejki odbywa się deterministycznymi komendami CLI (domyślnie **Wariant A — human-in-the-loop**, czyli rekord zostaje w `draft` do zatwierdzenia przez człowieka; opcjonalne `--publish` publikuje od razu):
+
+```bash
+# 1. Lista szkiców czekających na zdjęcie (domyślnie --limit 20, max 50)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts list-pending-media --limit 20 --json
+
+# 2. Dopięcie oficjalnego zdjęcia prasowego (pobranie w RAM z ochroną SSRF/25 MB → WebP ≤1200 px bez EXIF → R2 content-hash → DB)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts attach-media \
+    --article-id "<UUID>" \
+    --image-url "https://press.producent.com/media/maszyna.jpg" \
+    --attribution "Fot. Producent (materiały prasowe)" \
+    --source-page-url "https://press.producent.com/newsroom/premiera" \
+    --json
+
+# 3. Awaryjny escape hatch (gdy brak oficjalnego zdjęcia prasowego): wyłącznie okładka AI (bez inline), media_status='ai'
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts generate-ai-media --article-id "<UUID>" --json
+```
+
+Zasady bezpieczeństwa i kody wyjścia (`0` OK, `2` błąd argumentów/walidacji/stanu, `1` błąd sieci/sharp/R2/DB):
+- `attach-media` i `generate-ai-media` domyślnie zostawiają `status='draft'` i `needs_human_check=true`; opcjonalne `--publish` wymaga niepustego `slug` i `category_id` (ustawia `status='published'`, `published_at = COALESCE(published_at, NOW())`, `needs_human_check=false`).
+- Rekord `status='rejected'` jest zawsze blokowany (nawet z `--force`). Podmiana okładki na już opublikowanym artykule (`status='published'`) wymaga jawnej flagi `--force` (upload pod nowym kluczem `articles/{slug}-{contentHash8}.webp` gwarantuje cache-busting przy `Cache-Control: immutable`).
+- `generate-ai-media` działa fail-closed dla `IMAGE_PROVIDER=off` lub braku klucza/R2 (nie robi cichego fallbacku na `defaults/*.webp`) i zeruje `image_attribution` / `image_source_url` do `NULL`.
+
 ## 13. Alerty i dead man's switch
 
 Worker wysyła **jedno podsumowanie na run** (Telegram) oraz alert w tej samej wiadomości, gdy: `errors >= 3` albo padły wszystkie źródła. `worker_fatal` i timeout (124) idą osobnym alertem.

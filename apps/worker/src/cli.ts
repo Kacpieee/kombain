@@ -1,7 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { createPool } from "@kombain/db";
+import {
+  DEFAULT_PENDING_MEDIA_LIMIT,
+  MAX_PENDING_MEDIA_LIMIT,
+  createPool,
+  fetchArticleForMediaAttach,
+  fetchPendingMediaArticles,
+  updateArticleMedia,
+} from "@kombain/db";
+import type { ArticleForMediaAttachRow } from "@kombain/db";
 import type { Pool } from "pg";
 import {
   CATEGORIES,
@@ -24,7 +32,12 @@ import {
   DEFAULT_GEMINI_IMAGE_MODEL,
   DEFAULT_IMAGE_PROVIDER,
   DEFAULT_IMAGE_TIMEOUT_MS,
+  generateAiCoverOnly,
+  redactMediaError,
+  uploadOptimizedCoverToR2,
 } from "./services/media.js";
+import type { ImageGenerationConfig, ImageProvider, R2Config } from "./services/media.js";
+import { fetchExternalImageBuffer, optimizePressImageWebp } from "./services/press-image.js";
 import {
   completionWebhookConfigFromConfig,
   formatRunSummary,
@@ -43,7 +56,11 @@ type PreviewKind = "gate" | "editor" | "r1" | "r2" | "r3" | "triage";
 const PREVIEW_KINDS: PreviewKind[] = ["gate", "editor", "r1", "r2", "r3", "triage"];
 const RUN_TRIGGERS: RunTrigger[] = ["cron", "zeroclaw", "manual"];
 const NOTIFY_MODES: NotifyMode[] = ["telegram", "webhook", "both", "auto"];
+const IMAGE_PROVIDERS: ImageProvider[] = ["gemini", "fal", "off"];
 const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_ATTRIBUTION_LENGTH = 200;
+const MEDIA_CLI_COMMANDS = new Set(["list-pending-media", "attach-media", "generate-ai-media"]);
 
 export type CliArgs =
   | {
@@ -60,6 +77,24 @@ export type CliArgs =
     }
   | { command: "preview-prompt"; kind: PreviewKind; category: Category; title: string; textFile?: string }
   | { command: "check-env"; json: boolean }
+  | { command: "list-pending-media"; limit: number; json: boolean }
+  | {
+      command: "attach-media";
+      articleId: string;
+      imageUrl: string;
+      attribution: string;
+      sourcePageUrl: string;
+      publish: boolean;
+      force: boolean;
+      json: boolean;
+    }
+  | {
+      command: "generate-ai-media";
+      articleId: string;
+      publish: boolean;
+      force: boolean;
+      json: boolean;
+    }
   | { command: "help" };
 
 export class CliUsageError extends Error {}
@@ -157,6 +192,114 @@ export function parseArgs(argv: string[]): CliArgs {
 
   if (command === "check-env") {
     return { command: "check-env", json: rest.includes("--json") };
+  }
+
+  if (command === "list-pending-media") {
+    let limit = DEFAULT_PENDING_MEDIA_LIMIT;
+    let json = false;
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      if (flag === "--limit") {
+        limit = intValue(rest[++i], "--limit", 1, MAX_PENDING_MEDIA_LIMIT);
+      } else if (flag === "--json") {
+        json = true;
+      } else {
+        throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+    return { command: "list-pending-media", limit, json };
+  }
+
+  if (command === "attach-media") {
+    let articleId: string | undefined;
+    let imageUrl: string | undefined;
+    let attribution: string | undefined;
+    let sourcePageUrl: string | undefined;
+    let publish = false;
+    let force = false;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--article-id":
+          articleId = uuidValue(rest[++i], "--article-id");
+          break;
+        case "--image-url":
+          imageUrl = httpsUrlValue(rest[++i], "--image-url");
+          break;
+        case "--attribution":
+          attribution = attributionValue(rest[++i], "--attribution");
+          break;
+        case "--source-page-url":
+          sourcePageUrl = httpsUrlValue(rest[++i], "--source-page-url");
+          break;
+        case "--publish":
+          publish = true;
+          break;
+        case "--force":
+          force = true;
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    if (!articleId) throw new CliUsageError("Wymagana flaga --article-id <uuid>");
+    if (!imageUrl) throw new CliUsageError("Wymagana flaga --image-url <https-url>");
+    if (!attribution) throw new CliUsageError('Wymagana flaga --attribution "<tekst>"');
+    if (!sourcePageUrl) throw new CliUsageError("Wymagana flaga --source-page-url <https-url>");
+
+    return {
+      command: "attach-media",
+      articleId,
+      imageUrl,
+      attribution,
+      sourcePageUrl,
+      publish,
+      force,
+      json,
+    };
+  }
+
+  if (command === "generate-ai-media") {
+    let articleId: string | undefined;
+    let publish = false;
+    let force = false;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--article-id":
+          articleId = uuidValue(rest[++i], "--article-id");
+          break;
+        case "--publish":
+          publish = true;
+          break;
+        case "--force":
+          force = true;
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    if (!articleId) throw new CliUsageError("Wymagana flaga --article-id <uuid>");
+
+    return {
+      command: "generate-ai-media",
+      articleId,
+      publish,
+      force,
+      json,
+    };
   }
 
   throw new CliUsageError(`Nieznana komenda: ${command}`);
@@ -272,6 +415,13 @@ export interface CliDeps {
   sendTelegramMessage?: typeof sendTelegramMessage;
   notify?: typeof notify;
   pingHealthcheck?: typeof pingHealthcheck;
+  fetchPendingMediaArticles?: typeof fetchPendingMediaArticles;
+  fetchArticleForMediaAttach?: typeof fetchArticleForMediaAttach;
+  updateArticleMedia?: typeof updateArticleMedia;
+  fetchExternalImageBuffer?: typeof fetchExternalImageBuffer;
+  optimizePressImageWebp?: typeof optimizePressImageWebp;
+  uploadOptimizedCoverToR2?: typeof uploadOptimizedCoverToR2;
+  generateAiCoverOnly?: typeof generateAiCoverOnly;
 }
 
 export function resolveEffectiveNotifyMode(
@@ -308,7 +458,9 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   try {
     args = parseArgs(argv);
   } catch (error) {
-    stdout(error instanceof Error ? error.message : String(error));
+    const isMediaJson = MEDIA_CLI_COMMANDS.has(argv[0] ?? "") && argv.includes("--json");
+    const safeMessage = redactCliError(error, env);
+    stdout(isMediaJson ? JSON.stringify({ ok: false, error: safeMessage, code: 2 }) : safeMessage);
     return 2;
   }
 
@@ -319,6 +471,9 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         "  run [--dry-run] [--limit 1..2] [--max-links 1..15] [--source-id UUID] [--url URL] [--run-id ID] [--trigger cron|zeroclaw|manual] [--notify-mode telegram|webhook|both|auto] [--json]",
         "  preview-prompt --kind gate|editor|r1|r2|r3|triage [--category ...] [--title ...] [--text-file PATH]",
         "  check-env [--json]",
+        "  list-pending-media [--limit 1..50] [--json]",
+        '  attach-media --article-id UUID --image-url HTTPS_URL --attribution "<tekst>" --source-page-url HTTPS_URL [--publish] [--force] [--json]',
+        "  generate-ai-media --article-id UUID [--publish] [--force] [--json]",
       ].join("\n")
     );
     return 0;
@@ -342,6 +497,18 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     }
     stdout(renderPreview(args, text));
     return 0;
+  }
+
+  if (args.command === "list-pending-media") {
+    return runListPendingMedia(args, env, stdout, deps);
+  }
+
+  if (args.command === "attach-media") {
+    return runAttachMedia(args, env, stdout, deps);
+  }
+
+  if (args.command === "generate-ai-media") {
+    return runGenerateAiMedia(args, env, stdout, deps);
   }
 
   const sendAlert = deps.notify ?? notify;
@@ -561,9 +728,364 @@ function maskWebhookUrl(raw: string | undefined): string {
   }
 }
 
+async function runListPendingMedia(
+  args: Extract<CliArgs, { command: "list-pending-media" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const fetchPending = deps.fetchPendingMediaArticles ?? fetchPendingMediaArticles;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const items = await fetchPending(pool, args.limit);
+    if (args.json) {
+      stdout(JSON.stringify({ ok: true, count: items.length, items }));
+    } else if (items.length === 0) {
+      stdout("Brak artykułów oczekujących na zdjęcia (pending_media).");
+    } else {
+      stdout(
+        items
+          .map(
+            (item) =>
+              `${item.id} | ${item.category_name ?? "-"} | ${item.slug ?? "-"} | ${item.title} | ${item.source_url}`
+          )
+          .join("\n")
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function runAttachMedia(
+  args: Extract<CliArgs, { command: "attach-media" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const fetchArticle = deps.fetchArticleForMediaAttach ?? fetchArticleForMediaAttach;
+  const updateMedia = deps.updateArticleMedia ?? updateArticleMedia;
+  const fetchImage = deps.fetchExternalImageBuffer ?? fetchExternalImageBuffer;
+  const optimizeImage = deps.optimizePressImageWebp ?? optimizePressImageWebp;
+  const uploadCover = deps.uploadOptimizedCoverToR2 ?? uploadOptimizedCoverToR2;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const article = await fetchArticle(pool, args.articleId);
+    const stateError = validateArticleForMediaAttach(article, {
+      publish: args.publish,
+      force: args.force,
+    });
+    if (stateError) {
+      return emitMediaError(stdout, args.json, stateError, env, 2);
+    }
+
+    const rawBuffer = await fetchImage(args.imageUrl);
+    const optimized = await optimizeImage(rawBuffer);
+    const coverSlug = article!.slug?.trim() || article!.id;
+    const uploaded = await uploadCover(optimized.buffer, {
+      slug: coverSlug,
+      r2: r2ConfigFromEnv(env),
+    });
+
+    const updated = await updateMedia(pool, {
+      articleId: args.articleId,
+      imageUrl: uploaded.url,
+      imageAttribution: args.attribution,
+      imageSourceUrl: args.sourcePageUrl,
+      mediaStatus: "ready",
+      publish: args.publish,
+    });
+    if (!updated) {
+      throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
+    }
+
+    if (args.json) {
+      stdout(
+        JSON.stringify({
+          ok: true,
+          command: "attach-media",
+          article: updated,
+          image: {
+            key: uploaded.key,
+            url: uploaded.url,
+            width: optimized.width,
+            height: optimized.height,
+            bytes: optimized.bytes,
+            quality: optimized.quality,
+            contentHash8: uploaded.contentHash8,
+          },
+        })
+      );
+    } else {
+      stdout(
+        `OK attach-media id=${updated.id} status=${updated.status} media_status=${updated.media_status ?? "-"} needs_human_check=${updated.needs_human_check} url=${uploaded.url} (${optimized.width}x${optimized.height}, ${optimized.bytes} B, q${optimized.quality})`
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function runGenerateAiMedia(
+  args: Extract<CliArgs, { command: "generate-ai-media" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const fetchArticle = deps.fetchArticleForMediaAttach ?? fetchArticleForMediaAttach;
+  const updateMedia = deps.updateArticleMedia ?? updateArticleMedia;
+  const generateAiCover = deps.generateAiCoverOnly ?? generateAiCoverOnly;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const article = await fetchArticle(pool, args.articleId);
+    const stateError = validateArticleForMediaAttach(article, {
+      publish: args.publish,
+      force: args.force,
+    });
+    if (stateError) {
+      return emitMediaError(stdout, args.json, stateError, env, 2);
+    }
+
+    const coverSlug = article!.slug?.trim() || article!.id;
+    const generated = await generateAiCover({
+      slug: coverSlug,
+      title: article!.title,
+      category: resolveArticleCategory(article!.category_name),
+      techSummary: extractTechSummary(article!.tech_summary),
+      image: imageConfigFromEnv(env),
+      r2: r2ConfigFromEnv(env),
+    });
+
+    const updated = await updateMedia(pool, {
+      articleId: args.articleId,
+      imageUrl: generated.url,
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: "ai",
+      publish: args.publish,
+    });
+    if (!updated) {
+      throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
+    }
+
+    if (args.json) {
+      stdout(
+        JSON.stringify({
+          ok: true,
+          command: "generate-ai-media",
+          article: updated,
+          image: {
+            key: generated.key,
+            url: generated.url,
+            bytes: generated.bytes,
+            contentHash8: generated.contentHash8,
+            provider: generated.provider,
+          },
+        })
+      );
+    } else {
+      stdout(
+        `OK generate-ai-media id=${updated.id} status=${updated.status} media_status=${updated.media_status ?? "-"} needs_human_check=${updated.needs_human_check} provider=${generated.provider} url=${generated.url} (${generated.bytes} B)`
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+function validateArticleForMediaAttach(
+  article: ArticleForMediaAttachRow | null,
+  opts: { publish: boolean; force: boolean }
+): string | null {
+  if (!article) {
+    return "Nie znaleziono artykułu o podanym --article-id";
+  }
+  if (article.status === "rejected") {
+    return "Odmowa: nie wolno modyfikować odrzuconego artykułu (status=rejected)";
+  }
+  if (article.status === "published" && !opts.force) {
+    return "Odmowa: artykuł jest już opublikowany (status=published); podaj jawnie --force";
+  }
+  if (opts.publish) {
+    if (!article.slug || article.slug.trim().length === 0) {
+      return "Odmowa: publikacja (--publish) wymaga niepustego pola slug";
+    }
+    if (!article.category_id || article.category_id.trim().length === 0) {
+      return "Odmowa: publikacja (--publish) wymaga przypisanego category_id";
+    }
+  }
+  return null;
+}
+
+function requireDbUrl(env: NodeJS.ProcessEnv): string {
+  const url = env.DIRECT_DATABASE_URL?.trim();
+  if (!url) throw new Error("Brak DIRECT_DATABASE_URL");
+  return url;
+}
+
+function r2ConfigFromEnv(env: NodeJS.ProcessEnv): R2Config {
+  return {
+    endpoint: env.R2_ENDPOINT ?? "",
+    bucket: env.R2_BUCKET?.trim() || "articles",
+    accessKeyId: env.R2_ACCESS_KEY_ID ?? "",
+    secretAccessKey: env.R2_SECRET_ACCESS_KEY ?? "",
+    publicBaseUrl: env.R2_PUBLIC_BASE_URL?.trim() || "https://media.kombain.pl",
+  };
+}
+
+function imageConfigFromEnv(env: NodeJS.ProcessEnv): ImageGenerationConfig {
+  const rawProvider = env.IMAGE_PROVIDER?.trim() || DEFAULT_IMAGE_PROVIDER;
+  if (!IMAGE_PROVIDERS.includes(rawProvider as ImageProvider)) {
+    throw new Error(`Nieprawidłowy IMAGE_PROVIDER: ${rawProvider}`);
+  }
+  let timeoutMs = DEFAULT_IMAGE_TIMEOUT_MS;
+  if (env.IMAGE_TIMEOUT_MS && env.IMAGE_TIMEOUT_MS.trim() !== "") {
+    const parsed = Number(env.IMAGE_TIMEOUT_MS.trim());
+    if (!Number.isInteger(parsed) || parsed < 10_000 || parsed > 120_000) {
+      throw new Error(`Nieprawidłowy IMAGE_TIMEOUT_MS: ${env.IMAGE_TIMEOUT_MS}`);
+    }
+    timeoutMs = parsed;
+  }
+  return {
+    provider: rawProvider as ImageProvider,
+    geminiModel: env.IMAGE_MODEL?.trim() || DEFAULT_GEMINI_IMAGE_MODEL,
+    geminiApiKey: env.GEMINI_API_KEY ?? "",
+    falModel: env.FAL_IMAGE_MODEL?.trim() || DEFAULT_FAL_IMAGE_MODEL,
+    falApiKey: env.FAL_API_KEY ?? "",
+    timeoutMs,
+  };
+}
+
+function resolveArticleCategory(categoryName: string | null): Category {
+  if (categoryName && CATEGORIES.includes(categoryName as Category)) {
+    return categoryName as Category;
+  }
+  return CATEGORIES[0];
+}
+
+function extractTechSummary(
+  raw: unknown
+): { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const podmiot = typeof record.podmiot === "string" ? record.podmiot : undefined;
+  const technologia = typeof record.technologia === "string" ? record.technologia : undefined;
+  const cel_wdrozenia = typeof record.cel_wdrozenia === "string" ? record.cel_wdrozenia : undefined;
+  if (!podmiot && !technologia && !cel_wdrozenia) return null;
+  return { podmiot, technologia, cel_wdrozenia };
+}
+
+function collectCliSecrets(env: NodeJS.ProcessEnv): string[] {
+  const secrets: Array<string | undefined> = [
+    env.GEMINI_API_KEY,
+    env.FAL_API_KEY,
+    env.R2_ACCESS_KEY_ID,
+    env.R2_SECRET_ACCESS_KEY,
+    env.SCRAPINGANT_API_KEY,
+    env.DEEPSEEK_API_KEY,
+    env.TELEGRAM_BOT_TOKEN,
+    env.HEALTHCHECKS_PING_URL,
+    env.COMPLETION_WEBHOOK_SECRET,
+    env.COMPLETION_WEBHOOK_BEARER_TOKEN,
+  ];
+  if (env.DIRECT_DATABASE_URL) {
+    try {
+      const parsed = new URL(env.DIRECT_DATABASE_URL);
+      if (parsed.password) secrets.push(decodeURIComponent(parsed.password), parsed.password);
+    } catch {
+      // Nieparsowalny URL zostanie zredagowany wzorcem Basic Auth.
+    }
+  }
+  return secrets.filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+}
+
+function redactCliError(error: unknown, env: NodeJS.ProcessEnv): string {
+  const secrets = collectCliSecrets(env);
+  const redactedMedia = redactMediaError(error, secrets);
+  return redactText(redactedMedia, secrets);
+}
+
+function emitMediaError(
+  stdout: (line: string) => void,
+  json: boolean,
+  error: unknown,
+  env: NodeJS.ProcessEnv,
+  code: 1 | 2
+): number {
+  const safeError = redactCliError(error, env);
+  stdout(json ? JSON.stringify({ ok: false, error: safeError, code }) : `Błąd: ${safeError}`);
+  return code;
+}
+
 function value(raw: string | undefined, flag: string): string {
   if (!raw || raw.startsWith("--")) throw new CliUsageError(`Brak wartości dla ${flag}`);
   return raw;
+}
+
+function uuidValue(raw: string | undefined, flag: string): string {
+  const v = value(raw, flag).trim();
+  if (!UUID_RE.test(v)) {
+    throw new CliUsageError(`${flag} musi być poprawnym UUID`);
+  }
+  return v;
+}
+
+function httpsUrlValue(raw: string | undefined, flag: string): string {
+  const v = value(raw, flag).trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(v);
+  } catch {
+    throw new CliUsageError(`${flag} musi być poprawnym adresem URL`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new CliUsageError(`${flag} musi używać protokołu https:`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new CliUsageError(`${flag} nie może zawierać danych uwierzytelniających`);
+  }
+  if (!parsed.hostname.trim()) {
+    throw new CliUsageError(`${flag} musi zawierać host`);
+  }
+  return parsed.href;
+}
+
+function attributionValue(raw: string | undefined, flag: string): string {
+  const v = value(raw, flag).trim();
+  if (v.length === 0) {
+    throw new CliUsageError(`${flag} nie może być pusty`);
+  }
+  if (v.length > MAX_ATTRIBUTION_LENGTH) {
+    throw new CliUsageError(`${flag} może mieć maksymalnie ${MAX_ATTRIBUTION_LENGTH} znaków`);
+  }
+  if (/[<>]/.test(v)) {
+    throw new CliUsageError(`${flag} nie może zawierać znaków HTML (< ani >)`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(v)) {
+    throw new CliUsageError(`${flag} nie może zawierać znaków kontrolnych`);
+  }
+  return v;
 }
 
 function intValue(raw: string | undefined, flag: string, min: number, max: number): number {

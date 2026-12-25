@@ -145,13 +145,39 @@ export interface GeminiImageResponse {
 
 export type GeminiImageContentGenerator = (params: GeminiImageRequestParams) => Promise<GeminiImageResponse>;
 
+export type R2Uploader = (key: string, body: Buffer, contentType: string) => Promise<string>;
+
+export interface UploadedOptimizedCover {
+  key: string;
+  url: string;
+  contentHash8: string;
+}
+
+export interface GenerateAiCoverOnlyInput {
+  slug: string;
+  title: string;
+  category: Category;
+  techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
+  image?: ImageGenerationConfig;
+  r2?: R2Config;
+  deps?: MediaDeps;
+}
+
+export interface GeneratedAiCoverResult {
+  key: string;
+  url: string;
+  contentHash8: string;
+  bytes: number;
+  provider: Exclude<ImageProvider, "off">;
+}
+
 export interface MediaDeps {
   /** Wstrzykiwane w testach; domyślnie wybrany provider (`gemini`/`fal`). */
   generateImage?: (prompt: string) => Promise<Buffer>;
   /** Wstrzykiwane w testach (provider `gemini`); domyślnie `new GoogleGenAI().models.generateContent`. */
   generateGeminiContent?: GeminiImageContentGenerator;
   /** Wstrzykiwane w testach; domyślnie S3 SDK → Cloudflare R2. */
-  upload?: (key: string, body: Buffer, contentType: string) => Promise<string>;
+  upload?: R2Uploader;
   /** Wstrzykiwane w testach (provider `fal`). */
   fetchImpl?: typeof fetch;
 }
@@ -169,6 +195,32 @@ export function buildArticleImageKey(slug: string, sourceUrl?: string | null): s
   if (!normalized) return `articles/${slug}.webp`;
   const hash8 = createHash("sha256").update(normalized).digest("hex").slice(0, 8);
   return `articles/${slug}-${hash8}.webp`;
+}
+
+function sanitizeCoverSlug(slug: string): string {
+  const safe = slug
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  if (!safe) {
+    throw new Error("Nieprawidłowy slug dla klucza okładki R2");
+  }
+  return safe;
+}
+
+/**
+ * Klucz obiektu R2 z content-hashem finalnego bufora WebP (`articles/{safeSlug}-{contentHash8}.webp`).
+ * Zapewnia cache-busting przy `Cache-Control: public, max-age=31536000, immutable` po podmianie okładki.
+ */
+export function buildContentHashedCoverKey(slug: string, buffer: Buffer): string {
+  if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
+    throw new Error("Pusty bufor okładki dla klucza R2");
+  }
+  const safeSlug = sanitizeCoverSlug(slug);
+  const contentHash8 = createHash("sha256").update(buffer).digest("hex").slice(0, 8);
+  return `articles/${safeSlug}-${contentHash8}.webp`;
 }
 
 /**
@@ -1151,4 +1203,71 @@ export async function uploadToR2(
   config: R2Config = {}
 ): Promise<string> {
   return createR2Uploader(config)(key, body, contentType);
+}
+
+/**
+ * Wgrywa zoptymalizowaną okładkę WebP na R2 pod kluczem z content-hashem (`articles/{slug}-{contentHash8}.webp`)
+ * z nagłówkiem `Cache-Control: public, max-age=31536000, immutable`.
+ */
+export async function uploadOptimizedCoverToR2(
+  buffer: Buffer,
+  opts: { slug: string; r2?: R2Config; upload?: R2Uploader }
+): Promise<UploadedOptimizedCover> {
+  if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
+    throw new Error("Pusty bufor okładki do wysłania na R2");
+  }
+  const contentHash8 = createHash("sha256").update(buffer).digest("hex").slice(0, 8);
+  const key = buildContentHashedCoverKey(opts.slug, buffer);
+  const uploader = opts.upload ?? createR2Uploader(opts.r2);
+  const url = await uploader(key, buffer, "image/webp");
+  return { key, url, contentHash8 };
+}
+
+/**
+ * Awaryjny escape hatch (`generate-ai-media`): generuje WYŁĄCZNIE okładkę przez skonfigurowany
+ * `IMAGE_PROVIDER` (`gemini` lub `fal`), bez obrazów śródtekstowych i bez cichego fallbacku na `defaults/*.webp`.
+ */
+export async function generateAiCoverOnly(input: GenerateAiCoverOnlyInput): Promise<GeneratedAiCoverResult> {
+  const provider = input.image?.provider ?? DEFAULT_IMAGE_PROVIDER;
+  if (provider === "off") {
+    throw new Error("Generowanie okładki AI jest wyłączone (IMAGE_PROVIDER=off)");
+  }
+
+  const preflightError = checkMediaPreflight(provider, input.image, input.r2, input.deps);
+  if (preflightError) {
+    throw new Error(preflightError);
+  }
+
+  const timeoutMs = input.image?.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS;
+  const prompt = buildEditorialImagePrompt({
+    title: input.title,
+    category: input.category,
+    techSummary: input.techSummary ?? null,
+  });
+
+  const raw = await generateRawImage({
+    prompt,
+    provider,
+    timeoutMs,
+    image: input.image,
+    deps: input.deps,
+  });
+  if (!raw || raw.byteLength === 0) {
+    throw new Error("Generator obrazu zwrócił pusty bufor");
+  }
+
+  const webp = await renderWebp(raw);
+  const uploaded = await uploadOptimizedCoverToR2(webp, {
+    slug: input.slug,
+    r2: input.r2,
+    upload: input.deps?.upload,
+  });
+
+  return {
+    key: uploaded.key,
+    url: uploaded.url,
+    contentHash8: uploaded.contentHash8,
+    bytes: webp.byteLength,
+    provider,
+  };
 }

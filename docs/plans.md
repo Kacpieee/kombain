@@ -8,7 +8,6 @@
 
 ## TERAZ (od góry, jeden na raz)
 
-- [ ] MEDIA-3: bezpieczny moduł RAM `press-image.ts` (SSRF/DNS, limit 25 MB, `limitInputPixels=50M`, ratio `1.1..2.6`, `sharp` ≤1200 px bez upscalingu, WebP 60–150 KB, bez EXIF, content-hash `articles/{slug}-{contentHash8}.webp` na R2) oraz komendy CLI `list-pending-media`, `attach-media` (domyślnie `draft`, audit trail `image_source_url`) i escape hatch `generate-ai-media` (tylko okładka AI) — `[CORE]`
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).
 
 ## KIEDYŚ (luźne — nie ruszać bez zmiany werdyktu)
