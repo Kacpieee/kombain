@@ -33,8 +33,8 @@ export interface Article {
   external_refs?: unknown;
 }
 
-/** Rodzaj linku zewnętrznego zapisywanego przez worker (`cluster` → `verified` → `research`). */
-export type ExternalRefKind = "cluster" | "verified" | "research";
+/** Rodzaj linku zewnętrznego zapisywanego przez worker (`cluster` → `verified` → `research` → `media`). */
+export type ExternalRefKind = "cluster" | "verified" | "research" | "media";
 
 export interface ExternalRef {
   title: string;
@@ -402,14 +402,19 @@ export function safeSourceUrl(value: string): string | null {
 /** Twardy cap linków zewnętrznych — zgodny z `MAX_EXTERNAL_REFS` w workerze. */
 export const MAX_EXTERNAL_REFS = 6;
 
+/** Osobny budżet linków źródeł zdjęć prasowych (`kind: "media"`), wyświetlanych zawsze na końcu listy. */
+export const MAX_MEDIA_EXTERNAL_REFS = 6;
+
 const EXTERNAL_REF_MAX_TITLE = 160;
 const EXTERNAL_REF_MAX_SOURCE = 80;
-const EXTERNAL_REF_KINDS = new Set<ExternalRefKind>(["cluster", "verified", "research"]);
+const EXTERNAL_REF_KINDS = new Set<ExternalRefKind>(["cluster", "verified", "research", "media"]);
 
 /**
  * Bezpieczna normalizacja JSONB `articles.external_refs` do renderu SSR:
  * tylko http(s) bez Basic Auth, dedup po znormalizowanym URL i wariantach językowych (`/zh/...`),
- * bez URL-a głównego źródła, cap 6 wpisów.
+ * bez URL-a głównego źródła; osobne budżety dla wpisów redakcyjnych (`MAX_EXTERNAL_REFS`)
+ * i zdjęć prasowych (`MAX_MEDIA_EXTERNAL_REFS`), z gwarancją kolejności (redakcyjne najpierw,
+ * `kind: "media"` zawsze na końcu) oraz priorytetem wpisu redakcyjnego przy kolizji URL.
  */
 export function normalizeExternalRefs(value: unknown, excludeUrl?: string | null): ExternalRef[] {
   const list = toExternalRefList(value);
@@ -419,48 +424,57 @@ export function normalizeExternalRefs(value: unknown, excludeUrl?: string | null
   const excludedLang = typeof excludeUrl === "string" ? languageVariantKey(excludeUrl) : null;
   const seen = new Set<string>();
   const seenLangKeys = new Map<string, boolean>();
-  const refs: ExternalRef[] = [];
+  const editorialRefs: ExternalRef[] = [];
+  const mediaRefs: ExternalRef[] = [];
 
-  for (const item of list) {
-    if (refs.length >= MAX_EXTERNAL_REFS) break;
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const record = item as Record<string, unknown>;
-    if (typeof record.url !== "string") continue;
+  const collect = (mediaOnly: boolean, target: ExternalRef[], limit: number) => {
+    for (const item of list) {
+      if (target.length >= limit) break;
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const record = item as Record<string, unknown>;
+      if (typeof record.url !== "string") continue;
 
-    const key = externalRefKey(record.url);
-    if (!key) continue;
-    const safeUrl = safeSourceUrl(record.url.trim());
-    if (!safeUrl) continue;
-    if (excludedKey !== null && key === excludedKey) continue;
+      const kind =
+        typeof record.kind === "string" && EXTERNAL_REF_KINDS.has(record.kind as ExternalRefKind)
+          ? (record.kind as ExternalRefKind)
+          : null;
+      if ((kind === "media") !== mediaOnly) continue;
 
-    const lang = languageVariantKey(safeUrl);
-    if (
-      lang &&
-      excludedLang &&
-      lang.key === excludedLang.key &&
-      (lang.hadLocale || excludedLang.hadLocale)
-    ) {
-      continue;
+      const key = externalRefKey(record.url);
+      if (!key) continue;
+      const safeUrl = safeSourceUrl(record.url.trim());
+      if (!safeUrl) continue;
+      if (excludedKey !== null && key === excludedKey) continue;
+
+      const lang = languageVariantKey(safeUrl);
+      if (
+        lang &&
+        excludedLang &&
+        lang.key === excludedLang.key &&
+        (lang.hadLocale || excludedLang.hadLocale)
+      ) {
+        continue;
+      }
+
+      if (seen.has(key)) continue;
+      if (lang && seenLangKeys.has(lang.key) && (lang.hadLocale || seenLangKeys.get(lang.key))) {
+        continue;
+      }
+
+      seen.add(key);
+      if (lang) seenLangKeys.set(lang.key, lang.hadLocale || Boolean(seenLangKeys.get(lang.key)));
+
+      const source = trimmedText(record.source, EXTERNAL_REF_MAX_SOURCE) || sourceHost(safeUrl);
+      const title = trimmedText(record.title, EXTERNAL_REF_MAX_TITLE) || source;
+
+      target.push({ title: title || "źródło", url: safeUrl, source, kind });
     }
+  };
 
-    if (seen.has(key)) continue;
-    if (lang && seenLangKeys.has(lang.key) && (lang.hadLocale || seenLangKeys.get(lang.key))) {
-      continue;
-    }
+  collect(false, editorialRefs, MAX_EXTERNAL_REFS);
+  collect(true, mediaRefs, MAX_MEDIA_EXTERNAL_REFS);
 
-    seen.add(key);
-    if (lang) seenLangKeys.set(lang.key, lang.hadLocale || Boolean(seenLangKeys.get(lang.key)));
-
-    const source = trimmedText(record.source, EXTERNAL_REF_MAX_SOURCE) || sourceHost(safeUrl);
-    const title = trimmedText(record.title, EXTERNAL_REF_MAX_TITLE) || source;
-    const kind = typeof record.kind === "string" && EXTERNAL_REF_KINDS.has(record.kind as ExternalRefKind)
-      ? (record.kind as ExternalRefKind)
-      : null;
-
-    refs.push({ title: title || "źródło", url: safeUrl, source, kind });
-  }
-
-  return refs;
+  return [...editorialRefs, ...mediaRefs];
 }
 
 const LOCALE_PREFIX_RE =

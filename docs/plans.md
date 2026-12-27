@@ -11,7 +11,6 @@
 
 ## TERAZ (aktywna kolejka — od góry, jeden na raz)
 
-- [ ] MEDIA-8: obsługa `kind: "media"` w `apps/web` (`directus.ts`: osobny budżet `MAX_MEDIA_EXTERNAL_REFS` obok `MAX_EXTERNAL_REFS = 6`, gwarantowana kolejność: najpierw źródła redakcyjne, `kind: "media"` zawsze na końcu, bez otwierania pól wewnętrznych w `Public API`; `ExternalRefsBox.astro`: badge `Zdjęcie prasowe`) — `[FAST]`
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).
 
 ## NASTĘPNE (zatwierdzony backlog — nie ruszać bez jawnego polecenia)
