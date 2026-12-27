@@ -71,6 +71,11 @@ import {
   validatePressImageUrl,
 } from "./services/press-image.js";
 import {
+  countPressMediaExternalRefs,
+  reconcilePressMediaExternalRefs,
+} from "./services/press-media-refs.js";
+import type { ReconcilePressMediaExternalRefsResult } from "./services/press-media-refs.js";
+import {
   completionWebhookConfigFromConfig,
   formatRunSummary,
   notify,
@@ -1385,6 +1390,17 @@ async function runAttachMedia(
       }
     }
 
+    const reconciledRefs = reconcilePressMediaExternalRefs({
+      existingExternalRefs: article.external_refs,
+      primarySourceUrl: article.source_url,
+      cover: {
+        sourcePageUrl: args.sourcePageUrl,
+        attribution: args.attribution,
+      },
+      inlineMediaMeta: nextInlineMediaMeta ?? article.inline_media_meta,
+    });
+    const mediaExternalRefs = toMediaExternalRefsSummary(reconciledRefs);
+
     const updated = await persistCoverMediaWithCompat(
       pool,
       {
@@ -1395,6 +1411,7 @@ async function runAttachMedia(
         mediaStatus: "ready",
         ...(nextTextContent !== undefined ? { textContent: nextTextContent } : {}),
         ...(nextInlineMediaMeta !== undefined ? { inlineMediaMeta: nextInlineMediaMeta } : {}),
+        externalRefs: reconciledRefs.externalRefs,
         publish: args.publish,
       },
       Boolean(args.clearInlineAi),
@@ -1431,6 +1448,7 @@ async function runAttachMedia(
             quality: optimized.quality,
             contentHash8: uploaded.contentHash8,
           },
+          mediaExternalRefs,
           cachePurge,
         })
       );
@@ -1586,11 +1604,22 @@ async function runAttachInlineMedia(
       newMetaEntry,
     ];
     const reconciledMeta = reconcileInlineMediaMeta(mergedMeta, nextHtml);
+    const reconciledRefs = reconcilePressMediaExternalRefs({
+      existingExternalRefs: article.external_refs,
+      primarySourceUrl: article.source_url,
+      cover: {
+        sourcePageUrl: article.image_source_url,
+        attribution: article.image_attribution,
+      },
+      inlineMediaMeta: reconciledMeta,
+    });
+    const mediaExternalRefs = toMediaExternalRefsSummary(reconciledRefs);
 
     const updated = await updateContent(pool, {
       articleId: article.id,
       textContent: nextHtml,
       inlineMediaMeta: reconciledMeta,
+      externalRefs: reconciledRefs.externalRefs,
     });
     if (!updated) {
       throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
@@ -1625,6 +1654,7 @@ async function runAttachInlineMedia(
             contentHash8: uploaded.contentHash8,
           },
           inlineCount: finalFigures.length,
+          mediaExternalRefs,
           cachePurge,
         })
       );
@@ -1687,12 +1717,28 @@ async function runRemoveInlineMedia(
     const reconciledMeta = reconcileInlineMediaMeta(article.inline_media_meta, removed.html);
     const remainingInlineCount = inspectArticleMediaHtml(removed.html).figures.length;
 
+    let mediaExternalRefs: CliMediaExternalRefsSummary = {
+      count: countPressMediaExternalRefs(article.external_refs),
+      added: 0,
+      removed: 0,
+    };
     let articleSummary = toArticleMediaSummary(article, article.article_no);
     if (removed.removedCount > 0) {
+      const reconciledRefs = reconcilePressMediaExternalRefs({
+        existingExternalRefs: article.external_refs,
+        primarySourceUrl: article.source_url,
+        cover: {
+          sourcePageUrl: article.image_source_url,
+          attribution: article.image_attribution,
+        },
+        inlineMediaMeta: reconciledMeta,
+      });
+      mediaExternalRefs = toMediaExternalRefsSummary(reconciledRefs);
       const updated = await updateContent(pool, {
         articleId: article.id,
         textContent: removed.html,
         inlineMediaMeta: reconciledMeta,
+        externalRefs: reconciledRefs.externalRefs,
       });
       if (!updated) {
         throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
@@ -1720,6 +1766,7 @@ async function runRemoveInlineMedia(
           mode: args.selector.mode,
           removedCount: removed.removedCount,
           remainingInlineCount,
+          mediaExternalRefs,
           cachePurge,
         })
       );
@@ -1773,6 +1820,17 @@ async function runGenerateAiMedia(
       r2: r2ConfigFromEnv(env),
     });
 
+    const reconciledRefs = reconcilePressMediaExternalRefs({
+      existingExternalRefs: article.external_refs,
+      primarySourceUrl: article.source_url,
+      cover: {
+        sourcePageUrl: null,
+        attribution: null,
+      },
+      inlineMediaMeta: article.inline_media_meta,
+    });
+    const mediaExternalRefs = toMediaExternalRefsSummary(reconciledRefs);
+
     const updated = await persistCoverMediaWithCompat(
       pool,
       {
@@ -1781,6 +1839,7 @@ async function runGenerateAiMedia(
         imageAttribution: null,
         imageSourceUrl: null,
         mediaStatus: "ai",
+        externalRefs: reconciledRefs.externalRefs,
         publish: args.publish,
       },
       false,
@@ -1814,6 +1873,7 @@ async function runGenerateAiMedia(
             contentHash8: generated.contentHash8,
             provider: generated.provider,
           },
+          mediaExternalRefs,
           cachePurge,
         })
       );
@@ -1892,12 +1952,24 @@ async function runRegenerateAiMedia(
         r2,
       });
 
+      const reconciledRefs = reconcilePressMediaExternalRefs({
+        existingExternalRefs: article.external_refs,
+        primarySourceUrl: article.source_url,
+        cover: {
+          sourcePageUrl: null,
+          attribution: null,
+        },
+        inlineMediaMeta: article.inline_media_meta,
+      });
+      const mediaExternalRefs = toMediaExternalRefsSummary(reconciledRefs);
+
       const updated = await updateContent(pool, {
         articleId: article.id,
         imageUrl: generated.url,
         imageAttribution: null,
         imageSourceUrl: null,
         mediaStatus: "ai",
+        externalRefs: reconciledRefs.externalRefs,
       });
       if (!updated) {
         throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
@@ -1929,6 +2001,7 @@ async function runRegenerateAiMedia(
             article: articleSummary,
             provider: generated.provider,
             cover: coverPayload,
+            mediaExternalRefs,
             cachePurge,
           })
         );
@@ -1964,11 +2037,22 @@ async function runRegenerateAiMedia(
         caption: null,
       });
       const reconciledMeta = reconcileInlineMediaMeta(article.inline_media_meta, nextHtml);
+      const reconciledRefs = reconcilePressMediaExternalRefs({
+        existingExternalRefs: article.external_refs,
+        primarySourceUrl: article.source_url,
+        cover: {
+          sourcePageUrl: article.image_source_url,
+          attribution: article.image_attribution,
+        },
+        inlineMediaMeta: reconciledMeta,
+      });
+      const mediaExternalRefs = toMediaExternalRefsSummary(reconciledRefs);
 
       const updated = await updateContent(pool, {
         articleId: article.id,
         textContent: nextHtml,
         inlineMediaMeta: reconciledMeta,
+        externalRefs: reconciledRefs.externalRefs,
       });
       if (!updated) {
         throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
@@ -2006,6 +2090,7 @@ async function runRegenerateAiMedia(
             article: articleSummary,
             provider: generated.provider,
             inline: inlinePayload,
+            mediaExternalRefs,
             cachePurge,
           })
         );
@@ -2030,6 +2115,17 @@ async function runRegenerateAiMedia(
       r2,
     });
 
+    const reconciledRefs = reconcilePressMediaExternalRefs({
+      existingExternalRefs: article.external_refs,
+      primarySourceUrl: article.source_url,
+      cover: {
+        sourcePageUrl: null,
+        attribution: null,
+      },
+      inlineMediaMeta: [],
+    });
+    const mediaExternalRefs = toMediaExternalRefsSummary(reconciledRefs);
+
     const updated = await updateContent(pool, {
       articleId: article.id,
       imageUrl: regenerated.cover.url,
@@ -2038,6 +2134,7 @@ async function runRegenerateAiMedia(
       mediaStatus: "ai",
       textContent: regenerated.textContent,
       inlineMediaMeta: [],
+      externalRefs: reconciledRefs.externalRefs,
     });
     if (!updated) {
       throw new Error("Nie udało się zaktualizować rekordu artykułu w bazie");
@@ -2080,6 +2177,7 @@ async function runRegenerateAiMedia(
           provider: regenerated.provider,
           cover: coverPayload,
           inline: inlinePayload,
+          mediaExternalRefs,
           cachePurge,
         })
       );
@@ -2129,6 +2227,7 @@ function adaptLegacyArticleForMedia(row: ArticleForMediaAttachRow): ArticleForMe
     image_attribution: null,
     image_source_url: null,
     inline_media_meta: [],
+    external_refs: row.external_refs ?? null,
     text_content: null,
     tech_summary: row.tech_summary,
     category_id: row.category_id,
@@ -2149,6 +2248,7 @@ async function persistCoverMediaWithCompat(
     mediaStatus: MediaStatus | null;
     textContent?: string | null;
     inlineMediaMeta?: InlineMediaMetaEntry[];
+    externalRefs?: unknown[] | null;
     publish?: boolean;
   },
   requireContentUpdate: boolean,
@@ -2165,6 +2265,7 @@ async function persistCoverMediaWithCompat(
       imageAttribution: input.imageAttribution,
       imageSourceUrl: input.imageSourceUrl,
       mediaStatus: input.mediaStatus,
+      ...(input.externalRefs !== undefined ? { externalRefs: input.externalRefs } : {}),
       publish: input.publish,
     });
   }
@@ -2249,6 +2350,22 @@ function toArticleMediaSummary(
     media_status: row.media_status,
     needs_human_check: row.needs_human_check,
     published_at: row.published_at,
+  };
+}
+
+export interface CliMediaExternalRefsSummary {
+  count: number;
+  added: number;
+  removed: number;
+}
+
+function toMediaExternalRefsSummary(
+  result: Pick<ReconcilePressMediaExternalRefsResult, "count" | "added" | "removed">
+): CliMediaExternalRefsSummary {
+  return {
+    count: result.count,
+    added: result.added,
+    removed: result.removed,
   };
 }
 

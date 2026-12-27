@@ -760,7 +760,7 @@ const LOCALE_CODES = new Set<string>([
 
 const LOCALE_QUERY_KEYS = new Set<string>(["lang", "hl", "locale"]);
 
-interface PreparedExternalUrl {
+export interface PreparedExternalUrl {
   url: string;
   exactKey: string;
   variantKey: string;
@@ -893,7 +893,7 @@ function localeRank(locale: string | null): number {
   return 0;
 }
 
-function prepareExternalUrl(rawUrl: string | undefined): PreparedExternalUrl | null {
+export function prepareExternalUrl(rawUrl: string | undefined): PreparedExternalUrl | null {
   const trimmed = typeof rawUrl === "string" ? rawUrl.replace(/&amp;/g, "&").trim() : "";
   if (!trimmed) return null;
 
