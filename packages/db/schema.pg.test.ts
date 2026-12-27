@@ -2087,4 +2087,85 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
       await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
     }
   });
+
+  // ---- MEDIA-7: odczyt i warunkowy zapis external_refs w zapytaniach mediowych ----
+
+  it("MEDIA-7: resolveArticleForMedia odczytuje external_refs, a updateArticleMediaContent / updateArticleMedia aktualizują je warunkowo", async () => {
+    const initialRefs = [
+      {
+        title: "Raport FAO",
+        url: "https://fao.org/raport",
+        source: "fao.org",
+        kind: "research",
+      },
+    ];
+    const articleId = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "MEDIA-7 test",
+      slug: "media-7-test",
+      sourceUrl: "https://a.pl/media-7-test",
+      mediaStatus: "pending_media",
+      needsHumanCheck: true,
+      externalRefs: initialRefs,
+    }))!;
+
+    // 1. resolveArticleForMedia oraz fetchArticleForMediaAttach zwracają external_refs
+    const resolved = await resolveArticleForMedia(db as never, "media-7-test");
+    expect(resolved.ok).toBe(true);
+    if (!resolved.ok) return;
+    expect(resolved.article.external_refs).toEqual(initialRefs);
+
+    const legacy = await fetchArticleForMediaAttach(db as never, articleId);
+    expect(legacy?.external_refs).toEqual(initialRefs);
+
+    // 2. updateArticleMediaContent bez externalRefs (undefined) zostawia kolumnę nietkniętą
+    await updateArticleMediaContent(db as never, {
+      articleId,
+      mediaStatus: "ready",
+    });
+    const afterUndefined = await resolveArticleForMedia(db as never, articleId);
+    expect(afterUndefined.ok && afterUndefined.article.external_refs).toEqual(initialRefs);
+
+    // 3. updateArticleMediaContent z externalRefs zapisuje nową tablicę JSONB
+    const withMedia = [
+      ...initialRefs,
+      {
+        title: "Materiały prasowe: Producent",
+        url: "https://press.example/maszyna",
+        source: "press.example",
+        kind: "media",
+      },
+    ];
+    await updateArticleMediaContent(db as never, {
+      articleId,
+      externalRefs: withMedia,
+    });
+    const afterUpdate = await resolveArticleForMedia(db as never, articleId);
+    expect(afterUpdate.ok && afterUpdate.article.external_refs).toEqual(withMedia);
+
+    // 4. updateArticleMedia bez externalRefs (undefined) zachowuje bieżącą wartość
+    await updateArticleMedia(db as never, {
+      articleId,
+      imageUrl: "https://media.kombain.pl/articles/media-7-test-12345678.webp",
+      imageAttribution: "Fot. Producent",
+      imageSourceUrl: "https://press.example/maszyna",
+      mediaStatus: "ready",
+    });
+    const afterLegacyUndefined = await resolveArticleForMedia(db as never, articleId);
+    expect(afterLegacyUndefined.ok && afterLegacyUndefined.article.external_refs).toEqual(withMedia);
+
+    // 5. updateArticleMedia z externalRefs aktualizuję kolumnę (w tym wyczyszczenie do [])
+    await updateArticleMedia(db as never, {
+      articleId,
+      imageUrl: "https://media.kombain.pl/articles/media-7-test-ai123456.webp",
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: "ai",
+      externalRefs: [],
+    });
+    const afterLegacyClear = await resolveArticleForMedia(db as never, articleId);
+    expect(afterLegacyClear.ok && afterLegacyClear.article.external_refs).toEqual([]);
+  });
 });

@@ -538,6 +538,7 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(sql).toContain("image_attribution = $3");
     expect(sql).toContain("image_source_url = $4");
     expect(sql).toContain("media_status = $5");
+    expect(sql).toContain("external_refs = CASE WHEN $6::boolean THEN $7::jsonb ELSE external_refs END");
     expect(sql).not.toContain("status = 'published'");
     expect(sql).not.toContain("COALESCE(published_at");
     expect(sql).not.toContain("needs_human_check = false");
@@ -547,6 +548,8 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
       updatedRow.image_attribution,
       updatedRow.image_source_url,
       "ready",
+      false,
+      null,
     ]);
   });
 
@@ -583,7 +586,48 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
       updatedRow.image_attribution,
       updatedRow.image_source_url,
       "ready",
+      false,
+      null,
     ]);
+
+    const withRefs = makeDb([updatedRow]);
+    const mediaRefs = [
+      {
+        title: "Materiały prasowe: Producent",
+        url: "https://press.example/p1",
+        source: "press.example",
+        kind: "media",
+      },
+    ];
+    await updateArticleMedia(withRefs.db, {
+      articleId: "a1",
+      imageUrl: updatedRow.image_url,
+      imageAttribution: updatedRow.image_attribution,
+      imageSourceUrl: updatedRow.image_source_url,
+      mediaStatus: "ready",
+      externalRefs: mediaRefs,
+    });
+    expect(withRefs.calls[0]?.values).toEqual([
+      "a1",
+      updatedRow.image_url,
+      updatedRow.image_attribution,
+      updatedRow.image_source_url,
+      "ready",
+      true,
+      JSON.stringify(mediaRefs),
+    ]);
+
+    const clearToNull = makeDb([updatedRow]);
+    await updateArticleMedia(clearToNull.db, {
+      articleId: "a1",
+      imageUrl: null,
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: "ai",
+      externalRefs: null,
+    });
+    expect(clearToNull.calls[0]?.values?.[5]).toBe(true);
+    expect(clearToNull.calls[0]?.values?.[6]).toBeNull();
 
     const missing = makeDb([]);
     await expect(
@@ -656,6 +700,7 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
       image_attribution: null,
       image_source_url: null,
       inline_media_meta: [],
+      external_refs: [{ title: "Raport", url: "https://example.com/raport", source: "example.com", kind: "research" }],
       text_content: "<p>Opis</p>",
       tech_summary: null,
       category_id: "c1",
@@ -677,7 +722,11 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     const byUuid = makeDb([sampleRow]);
     const resUuid = await resolveArticleForMedia(byUuid.db, "A1B2C3D4-1111-2222-3333-444455556666");
     expect(resUuid.ok).toBe(true);
-    if (resUuid.ok) expect(resUuid.article.article_no).toBe(14);
+    if (resUuid.ok) {
+      expect(resUuid.article.article_no).toBe(14);
+      expect(resUuid.article.external_refs).toEqual(sampleRow.external_refs);
+    }
+    expect(byUuid.calls[0]?.sql).toContain("a.external_refs");
     expect(byUuid.calls[0]?.sql).toContain("WHERE a.id = $1::uuid LIMIT 1");
 
     // 3. #14
@@ -747,6 +796,7 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(res?.article_no).toBe(7);
     expect(res?.inline_media_meta).toEqual(meta);
     const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("external_refs = CASE WHEN $14::boolean THEN $15::jsonb ELSE external_refs END");
     expect(sql).toContain("WHERE id = $1 AND status <> 'rejected'");
     expect(sql).toContain("COALESCE(published_at, NOW())");
     expect(calls[0]?.values).toEqual([
@@ -764,7 +814,45 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
       true,
       JSON.stringify(meta),
       false,
+      null,
+      false,
     ]);
+
+    const refs = [
+      { title: "Materiały prasowe: Producent", url: "https://press.example/x", source: "press.example", kind: "media" },
+    ];
+    const withRefs = makeDb([
+      {
+        id: "a1",
+        article_no: "7",
+        slug: "x",
+        status: "draft",
+        image_url: "https://media.kombain.pl/articles/x.webp",
+        image_attribution: null,
+        image_source_url: null,
+        media_status: "ready",
+        inline_media_meta: meta,
+        text_content: "<p>Nowy</p>",
+        needs_human_check: true,
+        published_at: null,
+      },
+    ]);
+    await updateArticleMediaContent(withRefs.db, {
+      articleId: "a1",
+      externalRefs: refs,
+      publish: true,
+    });
+    expect(withRefs.calls[0]?.values?.[13]).toBe(true);
+    expect(withRefs.calls[0]?.values?.[14]).toBe(JSON.stringify(refs));
+    expect(withRefs.calls[0]?.values?.[15]).toBe(true);
+
+    const nullRefs = makeDb([]);
+    await updateArticleMediaContent(nullRefs.db, {
+      articleId: "a1",
+      externalRefs: null,
+    });
+    expect(nullRefs.calls[0]?.values?.[13]).toBe(true);
+    expect(nullRefs.calls[0]?.values?.[14]).toBeNull();
   });
 
   it("źródło queries.ts nie zawiera interpolacji SQL", () => {

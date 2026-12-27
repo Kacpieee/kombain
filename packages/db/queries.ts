@@ -77,6 +77,7 @@ export interface ArticleForMediaAttachRow {
   tech_summary: unknown;
   category_id: string | null;
   category_name: string | null;
+  external_refs?: unknown;
 }
 
 export interface UpdateArticleMediaInput {
@@ -85,6 +86,7 @@ export interface UpdateArticleMediaInput {
   imageAttribution: string | null;
   imageSourceUrl: string | null;
   mediaStatus: MediaStatus | null;
+  externalRefs?: unknown[] | null;
   publish?: boolean;
 }
 
@@ -144,6 +146,7 @@ export interface ArticleForMediaRow {
   image_attribution: string | null;
   image_source_url: string | null;
   inline_media_meta: InlineMediaMetaEntry[];
+  external_refs: unknown;
   text_content: string | null;
   tech_summary: unknown;
   category_id: string | null;
@@ -176,6 +179,7 @@ export interface UpdateArticleMediaContentInput {
   mediaStatus?: MediaStatus | null;
   textContent?: string | null;
   inlineMediaMeta?: InlineMediaMetaEntry[];
+  externalRefs?: unknown[] | null;
   publish?: boolean;
 }
 
@@ -467,7 +471,7 @@ export async function fetchArticleForMediaAttach(
 ): Promise<ArticleForMediaAttachRow | null> {
   const { rows } = await db.query<ArticleForMediaAttachRow>(
     `SELECT a.id, a.slug, a.title, a.source_url, a.status, a.media_status,
-            a.needs_human_check, a.tech_summary, a.category_id,
+            a.needs_human_check, a.tech_summary, a.category_id, a.external_refs,
             c.name AS category_name
      FROM articles a
      LEFT JOIN categories c ON c.id = a.category_id
@@ -479,7 +483,7 @@ export async function fetchArticleForMediaAttach(
 }
 
 /**
- * Aktualizacja mediów artykułu (okładka + podpis + audytowy source URL + media_status).
+ * Aktualizacja mediów artykułu (okładka + podpis + audytowy source URL + media_status + opcjonalnie external_refs).
  * Gdy `publish === true`, dodatkowo publikuje artykuł i zachowuje istniejące `published_at`.
  * W przeciwnym razie nie modyfikuje `status`, `published_at` ani `needs_human_check`.
  */
@@ -487,6 +491,7 @@ export async function updateArticleMedia(
   db: Queryable,
   input: UpdateArticleMediaInput
 ): Promise<UpdatedArticleMediaRow | null> {
+  const hasExternalRefs = input.externalRefs !== undefined;
   const sql =
     input.publish === true
       ? `UPDATE articles
@@ -494,6 +499,7 @@ export async function updateArticleMedia(
              image_attribution = $3,
              image_source_url = $4,
              media_status = $5,
+             external_refs = CASE WHEN $6::boolean THEN $7::jsonb ELSE external_refs END,
              status = 'published',
              published_at = COALESCE(published_at, NOW()),
              needs_human_check = false
@@ -504,7 +510,8 @@ export async function updateArticleMedia(
          SET image_url = $2,
              image_attribution = $3,
              image_source_url = $4,
-             media_status = $5
+             media_status = $5,
+             external_refs = CASE WHEN $6::boolean THEN $7::jsonb ELSE external_refs END
          WHERE id = $1
          RETURNING id, slug, status, image_url, image_attribution, image_source_url,
                    media_status, needs_human_check, published_at`;
@@ -514,6 +521,8 @@ export async function updateArticleMedia(
     input.imageAttribution,
     input.imageSourceUrl,
     input.mediaStatus,
+    hasExternalRefs,
+    hasExternalRefs ? json(input.externalRefs) : null,
   ]);
   return rows[0] ?? null;
 }
@@ -572,6 +581,7 @@ function mapArticleForMediaRow(row: RawArticleForMediaRow): ArticleForMediaRow {
     ...row,
     article_no: toArticleNo(row.article_no),
     inline_media_meta: normalizeInlineMediaMeta(row.inline_media_meta),
+    external_refs: row.external_refs ?? null,
   };
 }
 
@@ -650,7 +660,7 @@ function extractUuidPrefix(raw: string): string | null {
 
 const ARTICLE_FOR_MEDIA_SELECT = `SELECT a.id, a.article_no, a.slug, a.title, a.source_url, a.status, a.media_status,
             a.needs_human_check, a.image_url, a.image_attribution, a.image_source_url,
-            a.inline_media_meta, a.text_content, a.tech_summary, a.category_id,
+            a.inline_media_meta, a.external_refs, a.text_content, a.tech_summary, a.category_id,
             c.name AS category_name, c.slug AS category_slug,
             a.published_at, a.created_at
      FROM articles a
@@ -762,6 +772,7 @@ export async function updateArticleMediaContent(
   const hasMediaStatus = input.mediaStatus !== undefined;
   const hasTextContent = input.textContent !== undefined;
   const hasInlineMediaMeta = input.inlineMediaMeta !== undefined;
+  const hasExternalRefs = input.externalRefs !== undefined;
   const shouldPublish = input.publish === true;
 
   const { rows } = await db.query<RawUpdatedArticleMediaContentRow>(
@@ -772,9 +783,10 @@ export async function updateArticleMediaContent(
          media_status = CASE WHEN $8::boolean THEN $9::varchar ELSE media_status END,
          text_content = CASE WHEN $10::boolean THEN $11 ELSE text_content END,
          inline_media_meta = CASE WHEN $12::boolean THEN $13::jsonb ELSE inline_media_meta END,
-         status = CASE WHEN $14::boolean THEN 'published' ELSE status END,
-         published_at = CASE WHEN $14::boolean THEN COALESCE(published_at, NOW()) ELSE published_at END,
-         needs_human_check = CASE WHEN $14::boolean THEN false ELSE needs_human_check END
+         external_refs = CASE WHEN $14::boolean THEN $15::jsonb ELSE external_refs END,
+         status = CASE WHEN $16::boolean THEN 'published' ELSE status END,
+         published_at = CASE WHEN $16::boolean THEN COALESCE(published_at, NOW()) ELSE published_at END,
+         needs_human_check = CASE WHEN $16::boolean THEN false ELSE needs_human_check END
      WHERE id = $1 AND status <> 'rejected'
      RETURNING id, article_no, slug, status, image_url, image_attribution, image_source_url,
                media_status, inline_media_meta, text_content, needs_human_check, published_at`,
@@ -792,6 +804,8 @@ export async function updateArticleMediaContent(
       hasTextContent ? input.textContent : null,
       hasInlineMediaMeta,
       hasInlineMediaMeta ? JSON.stringify(input.inlineMediaMeta) : null,
+      hasExternalRefs,
+      hasExternalRefs ? json(input.externalRefs) : null,
       shouldPublish,
     ]
   );

@@ -1230,6 +1230,14 @@ describe("CLI media — runCli (list-pending-media, attach-media, generate-ai-me
       imageAttribution: "Fot. John Deere (materiały prasowe)",
       imageSourceUrl: "https://press.deere.com/newsroom/9rx",
       mediaStatus: "ready",
+      externalRefs: [
+        {
+          title: "Materiały prasowe: John Deere",
+          url: "https://press.deere.com/newsroom/9rx",
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
       publish: false,
     });
     const payload = JSON.parse(out.join("\n")) as {
@@ -1486,6 +1494,7 @@ describe("CLI media — runCli (list-pending-media, attach-media, generate-ai-me
       imageAttribution: null,
       imageSourceUrl: null,
       mediaStatus: "ai",
+      externalRefs: [],
       publish: false,
     });
     const parsed = JSON.parse(out.join("\n")) as {
@@ -1580,6 +1589,7 @@ function makeFullMediaArticle(overrides: Partial<ArticleForMediaRow> = {}): Arti
         attached_at: "2026-12-25T10:00:00.000Z",
       },
     ],
+    external_refs: null,
     text_content: SAMPLE_HTML_WITH_FIGURES,
     tech_summary: { podmiot: "John Deere", technologia: "ciągnik 9RX 830", cel_wdrozenia: "uprawa wielkoobszarowa" },
     category_id: SAMPLE_CATEGORY_ID,
@@ -2518,6 +2528,14 @@ describe("CLI media v2 (MEDIA-5) — runCli", () => {
       imageAttribution: null,
       imageSourceUrl: null,
       mediaStatus: "ai",
+      externalRefs: [
+        {
+          title: "Materiały prasowe: John Deere",
+          url: "https://press.deere.com/newsroom/9rx-kabina",
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
     });
     const parsedCover = JSON.parse(outCover.join("\n")) as {
       ok: boolean;
@@ -3145,5 +3163,531 @@ describe("CLI media (MEDIA-6) — Cloudflare URL Cache Purge i maskowanie check-
     expect(parsedThrow.cachePurge.attempted).toBe(true);
     expect(parsedThrow.cachePurge.purged).toBe(false);
     expect(parsedThrow.cachePurge.reason).toContain("[REDACTED]");
+  });
+});
+
+describe("CLI media (MEDIA-7) — deterministyczny reconcile kind: 'media' w external_refs", () => {
+  const EDITORIAL_VERIFIED = {
+    title: "Oficjalna specyfikacja",
+    url: "https://specs.example/9rx",
+    source: "specs.example",
+    kind: "verified",
+  };
+  const MANUAL_REF = {
+    title: "Ręczny link redakcji",
+    url: "https://redakcja.example/notatka",
+    source: "redakcja.example",
+    kind: null,
+  };
+
+  it("attach-media: dopisuje źródło okładki, podmienia stare kind:media i chroni wpisy redakcyjne/ręczne oraz źródła inline", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const article = makeFullMediaArticle({
+      image_source_url: "https://press.deere.com/newsroom/old-cover",
+      image_attribution: "Fot. John Deere",
+      external_refs: [
+        EDITORIAL_VERIFIED,
+        MANUAL_REF,
+        {
+          title: "Materiały prasowe: John Deere",
+          url: "https://press.deere.com/newsroom/old-cover",
+          source: "press.deere.com",
+          kind: "media",
+        },
+        {
+          title: "Materiały prasowe: John Deere",
+          url: "https://press.deere.com/newsroom/9rx-kabina",
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
+    });
+    const updateContent = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(article)
+    );
+    const out: string[] = [];
+
+    const code = await runCli(
+      [
+        "attach-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.deere.com/media/new-cover.jpg",
+        "--attribution",
+        "Fot. John Deere (materiały prasowe)",
+        "--source-page-url",
+        "https://press.deere.com/newsroom/new-cover?utm_source=press",
+        "--json",
+      ],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => out.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article })),
+        fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw")),
+        optimizePressImageWebp: vi.fn(async () => ({
+          buffer: Buffer.from("webp"),
+          width: 1200,
+          height: 675,
+          bytes: 80_000,
+          quality: 80,
+          contentHash8: "1122aabb",
+        })),
+        uploadOptimizedCoverToR2: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-1122aabb.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-1122aabb.webp",
+          contentHash8: "1122aabb",
+        })),
+        updateArticleMediaContent: updateContent,
+      }
+    );
+
+    expect(code).toBe(0);
+    const saved = updateContent.mock.calls[0]![1];
+    expect(saved.externalRefs).toEqual([
+      EDITORIAL_VERIFIED,
+      MANUAL_REF,
+      {
+        title: "Materiały prasowe: John Deere",
+        url: "https://press.deere.com/newsroom/new-cover",
+        source: "press.deere.com",
+        kind: "media",
+      },
+      {
+        title: "Materiały prasowe: John Deere",
+        url: "https://press.deere.com/newsroom/9rx-kabina",
+        source: "press.deere.com",
+        kind: "media",
+      },
+    ]);
+    const parsed = JSON.parse(out.join("\n")) as {
+      mediaExternalRefs: { count: number; added: number; removed: number };
+    };
+    expect(parsed.mediaExternalRefs).toEqual({ count: 2, added: 1, removed: 1 });
+  });
+
+  it("attach-inline-media: deduplikuje współdzielony URL z okładką i podmienia źródło przy --replace", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const sharedUrl = "https://press.deere.com/newsroom/9rx-shared";
+
+    // 1. Współdzielony URL z okładką (wariant z www/utm) → brak duplikatu (count=1, added=0, removed=0)
+    const artShared = makeFullMediaArticle({
+      image_attribution: "Fot. John Deere (materiały prasowe)",
+      image_source_url: sharedUrl,
+      inline_media_meta: [],
+      text_content: "<h2>Sekcja 1</h2><p>Akapit opisowy maszyny.</p><h2>Sekcja 2</h2><p>Drugi akapit.</p>",
+      external_refs: [
+        EDITORIAL_VERIFIED,
+        {
+          title: "Materiały prasowe: John Deere",
+          url: sharedUrl,
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
+    });
+    const updShared = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(artShared)
+    );
+    const outShared: string[] = [];
+
+    const codeShared = await runCli(
+      [
+        "attach-inline-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.deere.com/media/kabina.jpg",
+        "--attribution",
+        "Fot. John Deere",
+        "--source-page-url",
+        "https://www.press.deere.com/newsroom/9rx-shared/?utm_medium=social",
+        "--after-section",
+        "1",
+        "--json",
+      ],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outShared.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: artShared })),
+        fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw")),
+        optimizePressImageWebp: vi.fn(async () => ({
+          buffer: Buffer.from("webp"),
+          width: 1200,
+          height: 675,
+          bytes: 82_000,
+          quality: 80,
+          contentHash8: "aa11bb22",
+        })),
+        uploadOptimizedInlineToR2: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-inline-1-aa11bb22.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-inline-1-aa11bb22.webp",
+          contentHash8: "aa11bb22",
+        })),
+        updateArticleMediaContent: updShared,
+      }
+    );
+
+    expect(codeShared).toBe(0);
+    expect(updShared.mock.calls[0]![1].externalRefs).toEqual([
+      EDITORIAL_VERIFIED,
+      {
+        title: "Materiały prasowe: John Deere",
+        url: sharedUrl,
+        source: "press.deere.com",
+        kind: "media",
+      },
+    ]);
+    expect(JSON.parse(outShared.join("\n")).mediaExternalRefs).toEqual({ count: 1, added: 0, removed: 0 });
+
+    // 2. --replace 2 podmienia stary inline press na nowy press → stary link znika, nowy wchodzi
+    const artReplace = makeFullMediaArticle({
+      external_refs: [
+        MANUAL_REF,
+        {
+          title: "Materiały prasowe: John Deere",
+          url: "https://press.deere.com/newsroom/9rx-kabina",
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
+    });
+    const updReplace = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(artReplace)
+    );
+    const outReplace: string[] = [];
+
+    const codeReplace = await runCli(
+      [
+        "attach-inline-media",
+        "--article",
+        "#14",
+        "--image-url",
+        "https://press.claas.com/media/new.jpg",
+        "--attribution",
+        "Zdjęcie: Claas / Pressroom",
+        "--source-page-url",
+        "https://press.claas.com/newsroom/2026",
+        "--replace",
+        "2",
+        "--json",
+      ],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outReplace.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: artReplace })),
+        fetchExternalImageBuffer: vi.fn(async () => Buffer.from("raw")),
+        optimizePressImageWebp: vi.fn(async () => ({
+          buffer: Buffer.from("webp"),
+          width: 1200,
+          height: 675,
+          bytes: 82_000,
+          quality: 80,
+          contentHash8: "cc33dd44",
+        })),
+        uploadOptimizedInlineToR2: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-inline-2-cc33dd44.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-inline-2-cc33dd44.webp",
+          contentHash8: "cc33dd44",
+        })),
+        updateArticleMediaContent: updReplace,
+      }
+    );
+
+    expect(codeReplace).toBe(0);
+    expect(updReplace.mock.calls[0]![1].externalRefs).toEqual([
+      MANUAL_REF,
+      {
+        title: "Materiały prasowe: Claas",
+        url: "https://press.claas.com/newsroom/2026",
+        source: "press.claas.com",
+        kind: "media",
+      },
+    ]);
+    expect(JSON.parse(outReplace.join("\n")).mediaExternalRefs).toEqual({ count: 1, added: 1, removed: 1 });
+  });
+
+  it("remove-inline-media: zachowuje wspólny link okładki, sprząta unikalny link inline i zachowuje no-op bez zapisu DB", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+
+    // 1. Wspólny URL z okładką: usunięcie inline slot 2 zostawia link w external_refs
+    const sharedCoverUrl = "https://press.deere.com/newsroom/9rx-kabina";
+    const artShared = makeFullMediaArticle({
+      image_attribution: "Fot. John Deere (materiały prasowe)",
+      image_source_url: sharedCoverUrl,
+      external_refs: [
+        EDITORIAL_VERIFIED,
+        {
+          title: "Materiały prasowe: John Deere",
+          url: sharedCoverUrl,
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
+    });
+    const updShared = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(artShared)
+    );
+    const outShared: string[] = [];
+    const codeShared = await runCli(["remove-inline-media", "--article", "#14", "--slot", "2", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outShared.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: artShared })),
+      updateArticleMediaContent: updShared,
+    });
+    expect(codeShared).toBe(0);
+    expect(updShared.mock.calls[0]![1].externalRefs).toEqual([
+      EDITORIAL_VERIFIED,
+      {
+        title: "Materiały prasowe: John Deere",
+        url: sharedCoverUrl,
+        source: "press.deere.com",
+        kind: "media",
+      },
+    ]);
+    expect(JSON.parse(outShared.join("\n")).mediaExternalRefs).toEqual({ count: 1, added: 0, removed: 0 });
+
+    // 2. Unikalny URL inline (brak źródła na okładce): usunięcie slot 2 sprząta kind:media, chroni wpisy redakcyjne
+    const artUnique = makeFullMediaArticle({
+      image_source_url: null,
+      external_refs: [
+        EDITORIAL_VERIFIED,
+        MANUAL_REF,
+        {
+          title: "Materiały prasowe: John Deere",
+          url: "https://press.deere.com/newsroom/9rx-kabina",
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
+    });
+    const updUnique = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(artUnique)
+    );
+    const outUnique: string[] = [];
+    const codeUnique = await runCli(["remove-inline-media", "--article", "#14", "--slot", "2", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outUnique.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: artUnique })),
+      updateArticleMediaContent: updUnique,
+    });
+    expect(codeUnique).toBe(0);
+    expect(updUnique.mock.calls[0]![1].externalRefs).toEqual([EDITORIAL_VERIFIED, MANUAL_REF]);
+    expect(JSON.parse(outUnique.join("\n")).mediaExternalRefs).toEqual({ count: 0, added: 0, removed: 1 });
+
+    // 3. No-op (--ai-only gdy brak figur AI): zero zapisu DB, zachowany licznik istniejących kind:media
+    const artNoop = makeFullMediaArticle({
+      text_content: "<h2>Sekcja</h2><p>Tekst bez obrazów AI.</p>",
+      external_refs: [
+        EDITORIAL_VERIFIED,
+        {
+          title: "Materiały prasowe: John Deere",
+          url: sharedCoverUrl,
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
+    });
+    const updNoop = vi.fn();
+    const outNoop: string[] = [];
+    const codeNoop = await runCli(["remove-inline-media", "--article", "#14", "--ai-only", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outNoop.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: artNoop })),
+      updateArticleMediaContent: updNoop,
+    });
+    expect(codeNoop).toBe(0);
+    expect(updNoop).not.toHaveBeenCalled();
+    expect(JSON.parse(outNoop.join("\n")).mediaExternalRefs).toEqual({ count: 1, added: 0, removed: 0 });
+  });
+
+  it("generate-ai-media: sprząta źródło okładki prasowej, zachowuje źródła inline oraz wpisy redakcyjne/ręczne", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const article = makeFullMediaArticle({
+      image_attribution: "Fot. Claas",
+      image_source_url: "https://press.claas.com/cover-page",
+      external_refs: [
+        EDITORIAL_VERIFIED,
+        MANUAL_REF,
+        {
+          title: "Materiały prasowe: Claas",
+          url: "https://press.claas.com/cover-page",
+          source: "press.claas.com",
+          kind: "media",
+        },
+        {
+          title: "Materiały prasowe: John Deere",
+          url: "https://press.deere.com/newsroom/9rx-kabina",
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
+    });
+    const upd = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) =>
+        makeUpdatedContentRow(article, {
+          image_url: "https://media.kombain.pl/articles/john-deere-9rx-face0001.webp",
+          image_attribution: null,
+          image_source_url: null,
+          media_status: "ai",
+        })
+    );
+    const out: string[] = [];
+
+    const code = await runCli(["generate-ai-media", "--article", "#14", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => out.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article })),
+      generateAiCoverOnly: vi.fn(async () => ({
+        key: "articles/john-deere-9rx-face0001.webp",
+        url: "https://media.kombain.pl/articles/john-deere-9rx-face0001.webp",
+        contentHash8: "face0001",
+        bytes: 69_000,
+        provider: "gemini" as const,
+      })),
+      updateArticleMediaContent: upd,
+    });
+
+    expect(code).toBe(0);
+    expect(upd.mock.calls[0]![1].externalRefs).toEqual([
+      EDITORIAL_VERIFIED,
+      MANUAL_REF,
+      {
+        title: "Materiały prasowe: John Deere",
+        url: "https://press.deere.com/newsroom/9rx-kabina",
+        source: "press.deere.com",
+        kind: "media",
+      },
+    ]);
+    expect(JSON.parse(out.join("\n")).mediaExternalRefs).toEqual({ count: 1, added: 0, removed: 1 });
+  });
+
+  it("regenerate-ai-media: target cover, inline:2 oraz all deterministycznie sprzątają wyłącznie zastąpione media", async () => {
+    const makePool = () => ({ end: async () => {} }) as unknown as Pool;
+    const baseArticle = makeFullMediaArticle({
+      image_attribution: "Fot. Claas",
+      image_source_url: "https://press.claas.com/cover-only",
+      external_refs: [
+        EDITORIAL_VERIFIED,
+        MANUAL_REF,
+        {
+          title: "Materiały prasowe: Claas",
+          url: "https://press.claas.com/cover-only",
+          source: "press.claas.com",
+          kind: "media",
+        },
+        {
+          title: "Materiały prasowe: John Deere",
+          url: "https://press.deere.com/newsroom/9rx-kabina",
+          source: "press.deere.com",
+          kind: "media",
+        },
+      ],
+    });
+
+    // 1. --target cover: znika źródło okładki, zostaje źródło inline + redakcyjne
+    const updCover = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(baseArticle)
+    );
+    const outCover: string[] = [];
+    expect(
+      await runCli(["regenerate-ai-media", "--article", "#14", "--target", "cover", "--json"], {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outCover.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: baseArticle })),
+        generateAiCoverOnly: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-11112222.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-11112222.webp",
+          contentHash8: "11112222",
+          bytes: 70_000,
+          provider: "gemini" as const,
+        })),
+        updateArticleMediaContent: updCover,
+      })
+    ).toBe(0);
+    expect(updCover.mock.calls[0]![1].externalRefs).toEqual([
+      EDITORIAL_VERIFIED,
+      MANUAL_REF,
+      {
+        title: "Materiały prasowe: John Deere",
+        url: "https://press.deere.com/newsroom/9rx-kabina",
+        source: "press.deere.com",
+        kind: "media",
+      },
+    ]);
+    expect(JSON.parse(outCover.join("\n")).mediaExternalRefs).toEqual({ count: 1, added: 0, removed: 1 });
+
+    // 2. --target inline:2: znika źródło slotu 2, zostaje źródło okładki + redakcyjne
+    const updInline = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(baseArticle)
+    );
+    const outInline: string[] = [];
+    expect(
+      await runCli(["regenerate-ai-media", "--article", "#14", "--target", "inline:2", "--json"], {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outInline.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: baseArticle })),
+        generateSingleInlineAiImage: vi.fn(async () => ({
+          key: "articles/john-deere-9rx-inline-2-33334444.webp",
+          url: "https://media.kombain.pl/articles/john-deere-9rx-inline-2-33334444.webp",
+          bytes: 68_000,
+          width: 1200,
+          height: 675,
+          contentHash8: "33334444",
+          alt: "Kabina",
+          provider: "gemini" as const,
+        })),
+        updateArticleMediaContent: updInline,
+      })
+    ).toBe(0);
+    expect(updInline.mock.calls[0]![1].externalRefs).toEqual([
+      EDITORIAL_VERIFIED,
+      MANUAL_REF,
+      {
+        title: "Materiały prasowe: Claas",
+        url: "https://press.claas.com/cover-only",
+        source: "press.claas.com",
+        kind: "media",
+      },
+    ]);
+    expect(JSON.parse(outInline.join("\n")).mediaExternalRefs).toEqual({ count: 1, added: 0, removed: 1 });
+
+    // 3. --target all: znikają oba źródła prasowe, zostają wyłącznie wpisy redakcyjne i ręczne
+    const updAll = vi.fn(
+      async (_db: unknown, _input: UpdateArticleMediaContentInput) => makeUpdatedContentRow(baseArticle)
+    );
+    const outAll: string[] = [];
+    expect(
+      await runCli(["regenerate-ai-media", "--article", "#14", "--target", "all", "--json"], {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outAll.push(line),
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: baseArticle })),
+        regenerateAllArticleAiMedia: vi.fn(async () => ({
+          cover: {
+            key: "articles/john-deere-9rx-55556666.webp",
+            url: "https://media.kombain.pl/articles/john-deere-9rx-55556666.webp",
+            contentHash8: "55556666",
+            bytes: 71_000,
+            provider: "gemini" as const,
+          },
+          textContent: "<h2>Konstrukcja</h2><p>Tekst</p>",
+          inline: [],
+          provider: "gemini" as const,
+        })),
+        updateArticleMediaContent: updAll,
+      })
+    ).toBe(0);
+    expect(updAll.mock.calls[0]![1].externalRefs).toEqual([EDITORIAL_VERIFIED, MANUAL_REF]);
+    expect(JSON.parse(outAll.join("\n")).mediaExternalRefs).toEqual({ count: 0, added: 0, removed: 2 });
   });
 });

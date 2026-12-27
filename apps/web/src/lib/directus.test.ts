@@ -4,6 +4,7 @@ import {
   DEFAULT_MEDIA_BASE_URL,
   DirectusError,
   MAX_EXTERNAL_REFS,
+  MAX_MEDIA_EXTERNAL_REFS,
   NO_STORE_CACHE_CONTROL,
   SSR_CACHE_CONTROL,
   applyCacheHeaders,
@@ -427,6 +428,117 @@ describe("normalizeExternalRefs", () => {
       "Niezależne źródło",
     ]);
   });
+
+  it("akceptuje kind: 'media' jako prawidłowy rodzaj wpisu", () => {
+    const refs = normalizeExternalRefs([
+      {
+        title: "Pressroom Claas",
+        url: "https://press.claas.com/trion-740",
+        source: "press.claas.com",
+        kind: "media",
+      },
+    ]);
+
+    expect(refs).toEqual([
+      {
+        title: "Pressroom Claas",
+        url: "https://press.claas.com/trion-740",
+        source: "press.claas.com",
+        kind: "media",
+      },
+    ]);
+  });
+
+  it("utrzymuje osobne budżety 6 redakcyjnych i 6 media — 7. wpis w każdej grupie jest ucinany osobno", () => {
+    const editorial = Array.from({ length: 7 }, (_, index) => ({
+      title: `Redakcyjne ${index + 1}`,
+      url: `https://ed.example/${index + 1}`,
+      kind: index % 2 === 0 ? "verified" : "research",
+    }));
+    const media = Array.from({ length: 7 }, (_, index) => ({
+      title: `Zdjęcie ${index + 1}`,
+      url: `https://press.example/photo-${index + 1}`,
+      kind: "media",
+    }));
+
+    expect(MAX_EXTERNAL_REFS).toBe(6);
+    expect(MAX_MEDIA_EXTERNAL_REFS).toBe(6);
+
+    const refs = normalizeExternalRefs([...editorial, ...media]);
+
+    expect(refs).toHaveLength(12);
+    expect(refs.slice(0, 6).map((ref) => ref.title)).toEqual([
+      "Redakcyjne 1",
+      "Redakcyjne 2",
+      "Redakcyjne 3",
+      "Redakcyjne 4",
+      "Redakcyjne 5",
+      "Redakcyjne 6",
+    ]);
+    expect(refs.slice(6).map((ref) => ref.title)).toEqual([
+      "Zdjęcie 1",
+      "Zdjęcie 2",
+      "Zdjęcie 3",
+      "Zdjęcie 4",
+      "Zdjęcie 5",
+      "Zdjęcie 6",
+    ]);
+    expect(refs.slice(6).every((ref) => ref.kind === "media")).toBe(true);
+  });
+
+  it("gwarantuje kolejność: wszystkie redakcyjne najpierw, kind: 'media' zawsze na końcu (z zachowaniem kolejności wewnątrz grup)", () => {
+    const refs = normalizeExternalRefs([
+      { title: "Media 1", url: "https://press.example/1", kind: "media" },
+      { title: "Verified 1", url: "https://ed.example/v1", kind: "verified" },
+      { title: "Media 2", url: "https://press.example/2", kind: "media" },
+      { title: "Research 1", url: "https://ed.example/r1", kind: "research" },
+      { title: "Cluster 1", url: "https://ed.example/c1", kind: "cluster" },
+      { title: "Bez kind", url: "https://ed.example/n1" },
+      { title: "Media 3", url: "https://press.example/3", kind: "media" },
+    ]);
+
+    expect(refs.map((ref) => ({ title: ref.title, kind: ref.kind }))).toEqual([
+      { title: "Verified 1", kind: "verified" },
+      { title: "Research 1", kind: "research" },
+      { title: "Cluster 1", kind: "cluster" },
+      { title: "Bez kind", kind: null },
+      { title: "Media 1", kind: "media" },
+      { title: "Media 2", kind: "media" },
+      { title: "Media 3", kind: "media" },
+    ]);
+  });
+
+  it("priorytet wpisu redakcyjnego przy kolizji URL (exact i wariant językowy), gdy media stoi przed verified", () => {
+    const refs = normalizeExternalRefs([
+      { title: "Media exact", url: "https://manufacturer.example/press/model-x/", kind: "media" },
+      { title: "Media wariant EN", url: "https://manufacturer.example/en/news/tractor-y", kind: "media" },
+      { title: "Verified exact", url: "https://manufacturer.example/press/model-x", kind: "verified" },
+      { title: "Verified canonical", url: "https://www.manufacturer.example/news/tractor-y/", kind: "verified" },
+      { title: "Media unikalne", url: "https://manufacturer.example/press/photo-z", kind: "media" },
+    ]);
+
+    expect(refs.map((ref) => ({ title: ref.title, kind: ref.kind }))).toEqual([
+      { title: "Verified exact", kind: "verified" },
+      { title: "Verified canonical", kind: "verified" },
+      { title: "Media unikalne", kind: "media" },
+    ]);
+  });
+
+  it("deduplikuje media względem excludeUrl (source_url) i innych duplikatów media", () => {
+    const refs = normalizeExternalRefs(
+      [
+        { title: "Media równe źródłu", url: "https://source.example/press/release/", kind: "media" },
+        { title: "Media wariant źródła", url: "https://www.source.example/de/press/release", kind: "media" },
+        { title: "Media pierwsze", url: "https://press.example/gallery/a", kind: "media" },
+        { title: "Media duplikat exact", url: "https://press.example/gallery/a/", kind: "media" },
+        { title: "Media duplikat językowy", url: "https://www.press.example/en/gallery/a", kind: "media" },
+        { title: "Media drugie", url: "https://press.example/gallery/b", kind: "media" },
+      ],
+      "https://source.example/press/release"
+    );
+
+    expect(refs.map((ref) => ref.title)).toEqual(["Media pierwsze", "Media drugie"]);
+  });
 });
 
 describe("pola zapytań i paginacja Directusa", () => {
@@ -442,6 +554,7 @@ describe("pola zapytań i paginacja Directusa", () => {
     expect(detailFields).toContain("image_attribution");
     expect(detailFields).not.toContain("image_source_url");
     expect(detailFields).not.toContain("media_status");
+    expect(detailFields).not.toContain("inline_media_meta");
 
     const listFetch = mockFetch({ data: [ARTICLE] });
     await fetchPublishedArticles(CONFIG);
@@ -451,6 +564,7 @@ describe("pola zapytań i paginacja Directusa", () => {
     expect(listFields).not.toContain("image_attribution");
     expect(listFields).not.toContain("image_source_url");
     expect(listFields).not.toContain("media_status");
+    expect(listFields).not.toContain("inline_media_meta");
 
     const pageFetch = mockFetch({ data: [ARTICLE], meta: { filter_count: 1 } });
     await fetchPublishedArticlesPage(CONFIG);
@@ -460,6 +574,7 @@ describe("pola zapytań i paginacja Directusa", () => {
     expect(pageFields).not.toContain("image_attribution");
     expect(pageFields).not.toContain("image_source_url");
     expect(pageFields).not.toContain("media_status");
+    expect(pageFields).not.toContain("inline_media_meta");
 
     const homeFetch = mockFetch({ data: [ARTICLE], meta: { filter_count: 1 } });
     await fetchHomeArticlesPage(CONFIG);
@@ -468,6 +583,7 @@ describe("pola zapytań i paginacja Directusa", () => {
     expect(homeFields).not.toContain("image_attribution");
     expect(homeFields).not.toContain("image_source_url");
     expect(homeFields).not.toContain("media_status");
+    expect(homeFields).not.toContain("inline_media_meta");
   });
 
   it("resolveHeroAttribution: zwraca przycięty podpis tylko dla realnego zdjęcia, nigdy na fallbacku kategorii", () => {
