@@ -53,10 +53,11 @@ const REPORT: RunReport = {
 };
 
 describe("parseArgs", () => {
-  it("domyślny run: bez dry-run, trigger=manual, notifyMode=telegram", () => {
+  it("domyślny run: bez dry-run, bez as-draft, trigger=manual, notifyMode=telegram", () => {
     expect(parseArgs(["run"])).toEqual({
       command: "run",
       dryRun: false,
+      asDraft: false,
       json: false,
       trigger: "manual",
       notifyMode: "telegram",
@@ -87,6 +88,7 @@ describe("parseArgs", () => {
     ).toEqual({
       command: "run",
       dryRun: true,
+      asDraft: false,
       json: true,
       limit: 1,
       maxLinks: 5,
@@ -98,12 +100,44 @@ describe("parseArgs", () => {
     });
   });
 
+  it("run --as-draft: dozwolony wyłącznie z domyślnym lub jawnym --trigger manual", () => {
+    expect(parseArgs(["run", "--as-draft"])).toMatchObject({
+      command: "run",
+      asDraft: true,
+      trigger: "manual",
+    });
+    expect(parseArgs(["run", "--as-draft", "--trigger", "manual"])).toMatchObject({
+      command: "run",
+      asDraft: true,
+      trigger: "manual",
+    });
+    expect(() => parseArgs(["run", "--as-draft", "--trigger", "cron"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["run", "--as-draft", "--trigger", "zeroclaw"])).toThrow(CliUsageError);
+  });
+
   it("odrzuca błędne --run-id, --trigger i --notify-mode", () => {
     expect(() => parseArgs(["run", "--run-id", "bad\r\nid"])).toThrow(CliUsageError);
     expect(() => parseArgs(["run", "--run-id", "has space"])).toThrow(CliUsageError);
     expect(() => parseArgs(["run", "--run-id", "a".repeat(129)])).toThrow(CliUsageError);
     expect(() => parseArgs(["run", "--trigger", "bot"])).toThrow(CliUsageError);
     expect(() => parseArgs(["run", "--notify-mode", "email"])).toThrow(CliUsageError);
+  });
+
+  it("run --category: akceptuje slug i pełną nazwę, odrzuca błędną wartość i kolizję z --url", () => {
+    expect(parseArgs(["run", "--category", "agroenergetyka"])).toMatchObject({
+      command: "run",
+      category: "Agroenergetyka",
+    });
+    expect(parseArgs(["run", "--category", "  ai i automatyzacja  "])).toMatchObject({
+      command: "run",
+      category: "AI i Automatyzacja",
+    });
+    expect(parseArgs(["run", "--category", "Biznes AgTech i Prawo"])).toMatchObject({
+      command: "run",
+      category: "Biznes AgTech i Prawo",
+    });
+    expect(() => parseArgs(["run", "--category", "nie-ma"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["run", "--category", "agroenergetyka", "--url", "https://x"])).toThrow(CliUsageError);
   });
 
   it("odrzuca limit > 2 i max-links > 15", () => {
@@ -319,6 +353,43 @@ describe("runCli", () => {
     const out: string[] = [];
     await expect(runCli([], { stdout: (line) => out.push(line) })).resolves.toBe(0);
     expect(out.join("\n")).toContain("preview-prompt");
+    expect(out.join("\n")).toContain("--category SLUG|NAZWA");
+    expect(out.join("\n")).toContain("--as-draft");
+  });
+
+  it("run --as-draft z --trigger cron lub zeroclaw → exit 2", async () => {
+    await expect(runCli(["run", "--as-draft", "--trigger", "cron"], { stdout: () => {} })).resolves.toBe(2);
+    await expect(runCli(["run", "--as-draft", "--trigger", "zeroclaw"], { stdout: () => {} })).resolves.toBe(2);
+  });
+
+  it("run --as-draft przekazuje asDraft do orchestratora i wypisuje asDraft w dry_run_done", async () => {
+    const end = vi.fn(async () => {});
+    const run = vi.fn(async (..._args: Parameters<typeof runOnce>): Promise<RunReport> => ({
+      ...REPORT,
+      as_draft: true,
+      as_draft_ready: 0,
+      dry_run: 1,
+    }));
+    const makePool = vi.fn(() => ({ end }) as unknown as Pool);
+    const out: string[] = [];
+
+    const code = await runCli(["run", "--dry-run", "--as-draft", "--limit", "1"], {
+      env: { DIRECT_DATABASE_URL: "postgres://x", GEMINI_API_KEY: "k" },
+      stdout: (line) => out.push(line),
+      runOnce: run as unknown as typeof runOnce,
+      createPool: makePool as unknown as typeof createPool,
+    });
+
+    expect(code).toBe(0);
+    expect(run.mock.calls[0]?.[2]).toMatchObject({ dryRun: true, asDraft: true, maxProcessed: 1 });
+    expect(JSON.parse(out.at(-1)!)).toMatchObject({ event: "dry_run_done", asDraft: true });
+  });
+
+  it("run --category z błędną kategorią lub z --url → exit 2", async () => {
+    await expect(runCli(["run", "--category", "invalid"], { stdout: () => {} })).resolves.toBe(2);
+    await expect(
+      runCli(["run", "--category", "agroenergetyka", "--url", "https://example.com/a"], { stdout: () => {} })
+    ).resolves.toBe(2);
   });
 
   it("check-env → 0 i brak sekretów w output", async () => {
@@ -398,6 +469,7 @@ describe("runCli", () => {
       {
         command: "run",
         dryRun: true,
+        asDraft: false,
         json: false,
         limit: 1,
         maxLinks: 5,
@@ -412,10 +484,25 @@ describe("runCli", () => {
     expect(dry.options).toMatchObject({ dryRun: true, maxProcessed: 1, maxLinks: 5, sourceId: "src-1", url: "https://x" });
 
     const real = buildRunOptions(
-      { command: "run", dryRun: false, json: false, limit: 2, trigger: "manual", notifyMode: "telegram" },
+      {
+        command: "run",
+        dryRun: false,
+        asDraft: true,
+        json: false,
+        limit: 2,
+        category: "Agroenergetyka",
+        trigger: "manual",
+        notifyMode: "telegram",
+      },
       config
     );
-    expect(real.options).toMatchObject({ dryRun: false, maxProcessed: undefined, maxLinks: 15 });
+    expect(real.options).toMatchObject({
+      dryRun: false,
+      asDraft: true,
+      maxProcessed: undefined,
+      maxLinks: 15,
+      category: "Agroenergetyka",
+    });
   });
 
   it("runCli przekazuje dryRun/maxProcessed i zamyka pool", async () => {

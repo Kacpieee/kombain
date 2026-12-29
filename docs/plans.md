@@ -11,6 +11,11 @@
 
 ## TERAZ (aktywna kolejka — od góry, jeden na raz)
 
+- [ ] SCHED-1 `[CORE]` — schemat PG (`articles.status='scheduled'`), idempotentna migracja `deploy/sql/migrate-scheduled-publishing.sql` (zero `DROP TABLE`), zapytania DB (`scheduleArticle`, `unscheduleArticle`, `listScheduledArticles`, `promoteDueScheduledArticles`, `fetchBlockedDueScheduledArticles`, `fetchHistoricalContext30d`, strażnik `published_at <= NOW()` w `updateArticleMedia*`). Branch: `feat/scheduled-publishing`.
+- [ ] SCHED-2 `[CORE]` — komendy CLI (`schedule-article`, `unschedule-article`, `list-scheduled`, `publish-scheduled`), purge `/sitemap.xml`, domknięcie `DR-15` (`CF_CACHE_PURGE_TOKEN` w `notify.ts` + walidacja `PUBLIC_SITE_URL` w `buildArticlePurgeUrls`), wrapper `deploy/scripts/publish-scheduled-cron.sh` (niezależny od `SCHEDULE_ENABLED`, cron co 5 min, Telegram tylko przy `promoted > 0` lub `blocked > 0`). Branch: `feat/scheduled-publishing`.
+- [ ] SCHED-3 `[CORE]` — Directus UI i Flows (`configure-directus-fields.sh`: status `scheduled` „Zaplanowany”; `configure-directus-ux.sh`: bookmark „Zaplanowane do publikacji”, rozszerzenie Flow „Kombain: auto published_at” o walidację `scheduled` i blokadę `published` z przyszłą datą). Branch: `feat/scheduled-publishing`.
+- [ ] SCHED-4 `[FAST]` — deterministyczny tiebreaker sortowania `sort: "-published_at,-id"` w `apps/web/src/lib/directus.ts` (domknięcie `DR-10`). Branch: `feat/scheduled-publishing`.
+- [ ] OPS (użytkownik, VPS) SCHED-OPS: preflight DB/constraintów/`Public API`/`check-env`, backup PG, migracja `migrate-scheduled-publishing.sql`, Directus fields/UX, `release-worker.sh`, opcjonalnie `CF_ZONE_ID`/`CF_CACHE_PURGE_TOKEN`, cron `publish-scheduled` co 5 min oraz aktualizacja `/srv/ops`.
 - [ ] OPS (użytkownik, VPS) MEDIA-OPS: sprawdzić rzeczywiste `IMAGE_PROVIDER`, `IMAGE_MODEL`, `FAL_IMAGE_MODEL` przez maskowane `check-env`, wdrożyć `MEDIA-10`/`MEDIA-11` (`release-worker.sh`) i wykonać test A/B na 2–3 problematycznych artykułach przed decyzją o ewentualnej rotacji modelu.
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).
 

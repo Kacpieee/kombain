@@ -6,6 +6,8 @@ export interface SummaryReport {
   published: number;
   draft: number;
   pending_media?: number;
+  as_draft?: boolean;
+  as_draft_ready?: number;
   rejected: number;
   dry_run: number;
   dropped_silent: number;
@@ -168,13 +170,14 @@ export function formatRunSummary(report: SummaryReport, durationMs: number, dryR
         : 0;
   const draftRateSuffix = draftTotal > 0 ? ` | draft rate: ${Math.round(draftRate * 100)}%` : "";
   const pendingMedia = report.pending_media ?? 0;
+  const asDraftSuffix = report.as_draft ? ` | as_draft_ready: ${report.as_draft_ready ?? 0}` : "";
   const researchFailed = report.research_failed ?? 0;
 
   const lines = [
     `${dryRun ? "DRY-RUN" : "Worker"} zakończony w ${seconds}s`,
     `źródła: ${report.sources} (błędy: ${report.source_errors})${sourceSuffix.length ? ` | ${sourceSuffix.join(" | ")}` : ""}`,
     `przetworzone: ${report.processed}`,
-    `published: ${report.published} | draft: ${report.draft} | pending_media: ${pendingMedia} | rejected: ${report.rejected}${draftRateSuffix}`,
+    `published: ${report.published} | draft: ${report.draft} | pending_media: ${pendingMedia} | rejected: ${report.rejected}${asDraftSuffix}${draftRateSuffix}`,
     `pominięte: ${report.dropped_silent}${report.dry_run > 0 ? ` | dry-run: ${report.dry_run}` : ""}`,
     `fallback scrape: ${report.fallback_used} | fallback obraz: ${report.image_fallback_used}${researchFailed > 0 ? ` | research fail: ${researchFailed}` : ""}`,
   ];

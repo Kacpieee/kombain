@@ -23,12 +23,14 @@ import {
   type InlineMediaMetaEntry,
 } from "./queries.js";
 import {
+  countNewCandidates,
   expireStaleCandidates,
   fetchClusterCandidates,
   fetchNewCandidates,
   fetchRecentClusters,
   fetchTopScoredCandidates,
   pruneTerminalCandidates,
+  requeueCandidateWithCategory,
   resetStaleProcessingCandidates,
   saveCandidateScores,
   updateCandidateStatus,
@@ -796,18 +798,20 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     sourceId?: string | null;
     status?: string;
     score?: number | null;
+    category?: string | null;
     clusterKey?: string | null;
     pubDate?: string | null;
   }): Promise<string> {
     const { rows } = await db.query<{ id: string }>(
-      `INSERT INTO candidates (source_id, source_url, original_title, status, score, cluster_key, pub_date)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      `INSERT INTO candidates (source_id, source_url, original_title, status, score, category, cluster_key, pub_date)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
       [
         input.sourceId ?? null,
         input.sourceUrl,
         input.originalTitle ?? "Tytuł kandydata",
         input.status ?? "new",
         input.score ?? null,
+        input.category ?? null,
         input.clusterKey ?? null,
         input.pubDate ?? null,
       ]
@@ -1198,6 +1202,74 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     expect(limited.map((row) => row.source_url)).toEqual(["https://a.pl/cl-2", "https://a.pl/cl-3"]);
 
     await expect(fetchClusterCandidates(db as never, "   ")).resolves.toEqual([]);
+  });
+
+  it("DR-4 + CAT-1: filtry sourceId i category działają w SQL przed LIMIT", async () => {
+    const s1 = await insertSourceRow({ name: "cat-s1", priority: 5 });
+    const s2 = await insertSourceRow({ name: "cat-s2", priority: 9 });
+
+    // fetchNewCandidates: sourceId przed LIMIT=1 (s2 ma wyższy priorytet)
+    await insertCandidateRow({ sourceUrl: "https://a.pl/n-s2", sourceId: s2, status: "new" });
+    await insertCandidateRow({ sourceUrl: "https://a.pl/n-s1", sourceId: s1, status: "new" });
+    const newOnlyS1 = await fetchNewCandidates(db as never, 1, { sourceId: s1 });
+    expect(newOnlyS1.map((row) => row.source_url)).toEqual(["https://a.pl/n-s1"]);
+    await expect(countNewCandidates(db as never)).resolves.toBe(2);
+    await expect(countNewCandidates(db as never, { sourceId: s1 })).resolves.toBe(1);
+
+    // fetchTopScoredCandidates: sourceId przed LIMIT=1 (s2 ma wyższy score)
+    await insertCandidateRow({
+      sourceUrl: "https://a.pl/t-s2",
+      sourceId: s2,
+      status: "scored",
+      score: 10,
+      category: "AI i Automatyzacja",
+      clusterKey: "shared-cl",
+    });
+    await insertCandidateRow({
+      sourceUrl: "https://a.pl/t-s1",
+      sourceId: s1,
+      status: "scored",
+      score: 6,
+      category: "Agroenergetyka",
+      clusterKey: "shared-cl",
+    });
+
+    const topS1 = await fetchTopScoredCandidates(db as never, 1, { sourceId: s1 });
+    expect(topS1.map((row) => row.source_url)).toEqual(["https://a.pl/t-s1"]);
+
+    const topAgro = await fetchTopScoredCandidates(db as never, 1, { category: "Agroenergetyka" });
+    expect(topAgro.map((row) => row.source_url)).toEqual(["https://a.pl/t-s1"]);
+
+    // fetchClusterCandidates: filtr sourceId przed LIMIT=1, ale BEZ filtra kategorii
+    const clS1 = await fetchClusterCandidates(db as never, "shared-cl", 1, { sourceId: s1 });
+    expect(clS1.map((row) => row.source_url)).toEqual(["https://a.pl/t-s1"]);
+    const clAll = await fetchClusterCandidates(db as never, "shared-cl", 5);
+    expect(clAll.map((row) => row.source_url)).toEqual(["https://a.pl/t-s2", "https://a.pl/t-s1"]);
+  });
+
+  it("requeueCandidateWithCategory: aktualizuje kategorię i cofa processing/scored do scored bez wskrzeszania done", async () => {
+    const procId = await insertCandidateRow({
+      sourceUrl: "https://a.pl/req-proc",
+      status: "processing",
+      category: "Agroenergetyka",
+    });
+    const doneId = await insertCandidateRow({
+      sourceUrl: "https://a.pl/req-done",
+      status: "done",
+      category: "Agroenergetyka",
+    });
+
+    await expect(requeueCandidateWithCategory(db as never, procId, "AI i Automatyzacja")).resolves.toBe(1);
+    await expect(requeueCandidateWithCategory(db as never, doneId, "AI i Automatyzacja")).resolves.toBe(0);
+
+    const { rows } = await db.query<{ source_url: string; status: string; category: string | null }>(
+      "SELECT source_url, status, category FROM candidates WHERE id = ANY($1::uuid[]) ORDER BY source_url",
+      [[procId, doneId]]
+    );
+    expect(rows).toEqual([
+      { source_url: "https://a.pl/req-done", status: "done", category: "Agroenergetyka" },
+      { source_url: "https://a.pl/req-proc", status: "scored", category: "AI i Automatyzacja" },
+    ]);
   });
 
   it("fetchRecentClusters: tylko scored/processing/done z okna 48h, sort MAX(updated_at) DESC, clamp limitu", async () => {
