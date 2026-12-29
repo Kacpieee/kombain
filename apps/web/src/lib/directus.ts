@@ -128,7 +128,7 @@ export async function fetchPublishedArticles(
   const params: Record<string, string | number> = {
     fields: ARTICLE_LIST_FIELDS,
     "filter[status][_eq]": "published",
-    sort: "-published_at",
+    sort: "-published_at,-id",
     limit,
   };
   if (typeof offset === "number" && Number.isFinite(offset) && offset > 0) params.offset = Math.floor(offset);
@@ -150,7 +150,7 @@ export async function fetchPublishedArticlesPage(
   const params: Record<string, string | number> = {
     fields: ARTICLE_LIST_FIELDS,
     "filter[status][_eq]": "published",
-    sort: "-published_at",
+    sort: "-published_at,-id",
     limit: safePageSize,
     offset,
     meta: "filter_count",
@@ -224,7 +224,7 @@ export async function fetchHomeArticlesPage(
   const body = await request<{ data: Article[]; meta?: { filter_count?: unknown } }>(config, "articles", {
     fields: ARTICLE_LIST_FIELDS,
     "filter[status][_eq]": "published",
-    sort: "-published_at",
+    sort: "-published_at,-id",
     limit,
     offset,
     meta: "filter_count",
@@ -287,7 +287,7 @@ export async function fetchAllPublishedArticlesForSitemap(config: DirectusConfig
       {
         fields: SITEMAP_ARTICLE_FIELDS,
         "filter[status][_eq]": "published",
-        sort: "-published_at",
+        sort: "-published_at,-id",
         limit: SITEMAP_FETCH_PAGE_SIZE,
         offset,
         meta: "filter_count",
@@ -332,7 +332,7 @@ export async function fetchRelatedArticles(
       "filter[status][_eq]": "published",
       "filter[category_id][_eq]": categoryId,
       "filter[id][_neq]": excludeId,
-      sort: "-published_at",
+      sort: "-published_at,-id",
       limit: safeLimit,
     });
     appendUnique(Array.isArray(sameCategory.data) ? sameCategory.data : []);
@@ -343,7 +343,7 @@ export async function fetchRelatedArticles(
       fields: ARTICLE_LIST_FIELDS,
       "filter[status][_eq]": "published",
       "filter[id][_neq]": excludeId,
-      sort: "-published_at",
+      sort: "-published_at,-id",
       limit: safeLimit + collected.length,
     });
     appendUnique(Array.isArray(fallback.data) ? fallback.data : []);
