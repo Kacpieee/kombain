@@ -24,6 +24,7 @@ import {
   buildContentHashedCoverKey,
   buildContentHashedInlineKey,
   buildEditorialImagePrompt,
+  buildFalRequestBody,
   buildInlineArticleImageKey,
   buildInlineImageAlt,
   buildInlineImagePrompt,
@@ -549,6 +550,34 @@ describe("processArticleImage — graceful fallback (nigdy nie blokuje publikacj
   });
 });
 
+describe("buildFalRequestBody", () => {
+  it("dla meta/muse-image-2 i meta/muse-image-2/edit zwraca payload aspect_ratio + webp bez image_size", () => {
+    for (const model of ["meta/muse-image-2", "meta/muse-image-2/edit", " meta/muse-image-2 "]) {
+      const body = buildFalRequestBody(model, "Autonomiczny traktor na polu");
+      expect(body).toEqual({
+        prompt: "Autonomiczny traktor na polu",
+        aspect_ratio: "16:9",
+        num_images: 1,
+        output_format: "webp",
+      });
+      expect(body).not.toHaveProperty("image_size");
+    }
+  });
+
+  it("dla klasycznych modeli flux i nie-pasujących prefiksów zachowuje payload image_size bez aspect_ratio", () => {
+    for (const model of ["fal-ai/flux/schnell", "fal-ai/flux/dev", "fal-ai/flux-2-pro", "meta/muse-image-20"]) {
+      const body = buildFalRequestBody(model, "Drony RTK");
+      expect(body).toEqual({
+        prompt: "Drony RTK",
+        image_size: "landscape_16_9",
+        num_images: 1,
+      });
+      expect(body).not.toHaveProperty("aspect_ratio");
+      expect(body).not.toHaveProperty("output_format");
+    }
+  });
+});
+
 describe("generateFalImage", () => {
   function fetchMock(options: { imageUrl?: string; captured?: { post?: { url: string; init?: RequestInit } } }) {
     const imageUrl = options.imageUrl ?? "https://v3.fal.media/files/out.png";
@@ -588,9 +617,70 @@ describe("generateFalImage", () => {
     expect(headers.Authorization).toBe("Key test-key");
     expect(headers["Content-Type"]).toBe("application/json");
     const body = JSON.parse(String(captured.post?.init?.body)) as Record<string, unknown>;
-    expect(body).toMatchObject({ prompt: "Drony RTK nad polem", image_size: "landscape_16_9", num_images: 1 });
+    expect(body).toEqual({ prompt: "Drony RTK nad polem", image_size: "landscape_16_9", num_images: 1 });
+    expect(body).not.toHaveProperty("aspect_ratio");
 
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("POST dla meta/muse-image-2 wysyła aspect_ratio i output_format bez image_size", async () => {
+    const captured: { post?: { url: string; init?: RequestInit } } = {};
+    const fetchImpl = fetchMock({ captured });
+
+    const buffer = await generateFalImage({
+      prompt: "Panele agrofotowoltaiczne nad uprawą",
+      model: "meta/muse-image-2",
+      apiKey: "test-key",
+      timeoutMs: 10_000,
+      fetchImpl,
+    });
+
+    expect(buffer.length).toBeGreaterThan(0);
+    expect(captured.post?.url).toBe("https://fal.run/meta/muse-image-2");
+    const body = JSON.parse(String(captured.post?.init?.body)) as Record<string, unknown>;
+    expect(body).toEqual({
+      prompt: "Panele agrofotowoltaiczne nad uprawą",
+      aspect_ratio: "16:9",
+      num_images: 1,
+      output_format: "webp",
+    });
+    expect(body).not.toHaveProperty("image_size");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("POST dla meta/muse-image-2/edit i fal-ai/flux-2-pro wybiera właściwy payload", async () => {
+    const capturedEdit: { post?: { url: string; init?: RequestInit } } = {};
+    await generateFalImage({
+      prompt: "Kadr z edycją",
+      model: "meta/muse-image-2/edit",
+      apiKey: "test-key",
+      fetchImpl: fetchMock({ captured: capturedEdit }),
+    });
+    expect(capturedEdit.post?.url).toBe("https://fal.run/meta/muse-image-2/edit");
+    const editBody = JSON.parse(String(capturedEdit.post?.init?.body)) as Record<string, unknown>;
+    expect(editBody).toEqual({
+      prompt: "Kadr z edycją",
+      aspect_ratio: "16:9",
+      num_images: 1,
+      output_format: "webp",
+    });
+    expect(editBody).not.toHaveProperty("image_size");
+
+    const capturedFluxPro: { post?: { url: string; init?: RequestInit } } = {};
+    await generateFalImage({
+      prompt: "Opryskiwacz precyzyjny",
+      model: "fal-ai/flux-2-pro",
+      apiKey: "test-key",
+      fetchImpl: fetchMock({ captured: capturedFluxPro }),
+    });
+    expect(capturedFluxPro.post?.url).toBe("https://fal.run/fal-ai/flux-2-pro");
+    const fluxProBody = JSON.parse(String(capturedFluxPro.post?.init?.body)) as Record<string, unknown>;
+    expect(fluxProBody).toEqual({
+      prompt: "Opryskiwacz precyzyjny",
+      image_size: "landscape_16_9",
+      num_images: 1,
+    });
+    expect(fluxProBody).not.toHaveProperty("aspect_ratio");
   });
 
   it("brak FAL_API_KEY → czytelny błąd", async () => {

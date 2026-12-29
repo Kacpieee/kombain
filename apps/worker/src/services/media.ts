@@ -58,6 +58,8 @@ const NEGATIVE_SCENE_PHRASES_RE = new RegExp(
 const FAL_RUN_BASE = "https://fal.run";
 /** Modele fal.ai: `owner/model`, bez URL-i, zapytań i path traversal. */
 const FAL_MODEL_PATTERN = /^[a-zA-Z0-9._-]+(\/[a-zA-Z0-9._-]+)+$/;
+/** Modele fal.ai przyjmujące `aspect_ratio` + `output_format` zamiast `image_size`. */
+const FAL_ASPECT_RATIO_MODEL_PATTERN = /^meta\/muse-image-2(?:\/|$)/;
 /** Hosty, z których wolno pobrać wygenerowany obraz (ochrona przed SSRF). */
 const FAL_IMAGE_HOSTS = ["fal.media", "fal.ai", "fal.run", "storage.googleapis.com"];
 /** Maks. liczba przekierowań przy pobieraniu obrazu — każdy `Location` walidowany od nowa. */
@@ -962,7 +964,7 @@ export async function generateFalImage(input: {
     // 3xx z modelu też jest odrzucane: bez `manual` fetch poszedłby na nieznany host.
     redirect: "manual",
     headers: { Authorization: `Key ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt: input.prompt, image_size: "landscape_16_9", num_images: 1 }),
+    body: JSON.stringify(buildFalRequestBody(model, input.prompt)),
     signal: AbortSignal.timeout(remainingMs(deadline, timeoutMs)),
   });
   if (!response.ok) throw new Error(`fal.ai HTTP ${response.status} dla modelu ${model}`);
@@ -979,6 +981,22 @@ export async function generateFalImage(input: {
   const buffer = Buffer.from(await image.arrayBuffer());
   if (buffer.length === 0) throw new Error("Pusty obraz z fal.ai");
   return buffer;
+}
+
+function usesFalAspectRatioPayload(model: string): boolean {
+  return FAL_ASPECT_RATIO_MODEL_PATTERN.test(model.trim());
+}
+
+/**
+ * Buduje body żądania POST do `fal.run` zgodnie z kontraktem modelu:
+ * `meta/muse-image-2` (i jego warianty `/...`) przyjmują `aspect_ratio` + `output_format`,
+ * a pozostałe modele (np. `fal-ai/flux/*`) zachowują dotychczasowy payload z `image_size`.
+ */
+export function buildFalRequestBody(model: string, prompt: string): Record<string, unknown> {
+  if (usesFalAspectRatioPayload(model)) {
+    return { prompt, aspect_ratio: "16:9", num_images: 1, output_format: "webp" };
+  }
+  return { prompt, image_size: "landscape_16_9", num_images: 1 };
 }
 
 function isValidFalModel(model: string): boolean {
