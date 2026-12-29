@@ -114,17 +114,74 @@ describe("buildArticleImageKey", () => {
   });
 });
 
+const FORBIDDEN_PROMPT_TRIGGERS = [
+  "no text",
+  "no letters",
+  "no numbers",
+  "no logos",
+  "no brand names",
+  "no watermarks",
+  "no split-screen",
+  "no close-up human faces",
+  "no ui screens",
+  "no readable text",
+  "documents and contracts",
+  "abstract data flows",
+];
+
 describe("buildEditorialImagePrompt", () => {
-  it("każda kategoria daje inny prompt z motywem wizualnym działu", () => {
+  it("każda kategoria daje inny, jednowątkowy prompt z motywem wizualnym działu", () => {
     const prompts = CATEGORIES.map((category) => buildEditorialImagePrompt({ title: "Drony RTK", category }));
+    const byCategory = new Map(CATEGORIES.map((category, idx) => [category, prompts[idx]!]));
 
     expect(new Set(prompts).size).toBe(CATEGORIES.length);
     expect(prompts.every((prompt) => prompt.includes("Drony RTK"))).toBe(true);
-    expect(prompts.some((prompt) => /agrivoltaics|renewable energy/i.test(prompt))).toBe(true);
-    expect(prompts.some((prompt) => /drone/i.test(prompt))).toBe(true);
+
+    const agroenergy = byCategory.get("Agroenergetyka")!;
+    expect(agroenergy).toMatch(/agrivoltaic solar panels/i);
+    expect(agroenergy.toLowerCase()).not.toContain("biogas plant");
+    expect(agroenergy.toLowerCase()).not.toContain("wind turbine");
+
+    expect(byCategory.get("Inteligentne Maszyny i Drony")).toMatch(/drone/i);
+    expect(byCategory.get("AI i Automatyzacja")?.toLowerCase()).not.toContain("abstract data flows");
+    expect(byCategory.get("Biznes AgTech i Prawo")?.toLowerCase()).not.toContain("documents and contracts");
+    expect(byCategory.get("Biznes AgTech i Prawo")?.toLowerCase()).not.toContain("desk");
+
+    for (const prompt of prompts) {
+      const lower = prompt.toLowerCase();
+      for (const trigger of FORBIDDEN_PROMPT_TRIGGERS) {
+        expect(lower).not.toContain(trigger);
+      }
+    }
   });
 
-  it("zawiera styl redakcyjny 16:9, temat i twarde zakazy tekstu/logo/watermarków", () => {
+  it("nie przenosi rekwizytów między kategoriami (brak solar poza Agroenergetyką oraz brak wheel/tramlines/cab w Biotechnologii)", () => {
+    for (const category of CATEGORIES) {
+      const cover = buildEditorialImagePrompt({ title: "Nowa technologia", category });
+      const inline = buildInlineImagePrompt({
+        title: "Nowa technologia",
+        category,
+        slotIndex: 1,
+        sectionHeading: "Szczegóły wdrożenia",
+      });
+
+      for (const prompt of [cover, inline]) {
+        if (category === "Agroenergetyka") {
+          expect(prompt).toMatch(/agrivoltaic solar panels/i);
+          expect(prompt).toMatch(/uniform angle/i);
+        } else {
+          expect(prompt).not.toMatch(/\bsolar\b/i);
+          expect(prompt).not.toMatch(/\bsolar panels?\b/i);
+        }
+
+        if (category === "Biotechnologia i Nauka") {
+          expect(prompt).not.toMatch(/\b(?:wheel|wheels|tramline|tramlines|cab|cabs)\b/i);
+        }
+      }
+    }
+  });
+
+  it("pomija podmiot, zawiera styl 16:9, fizyczne uziemienie/geometrię i pozytywny opis bezmarkowych powierzchni", () => {
     const prompt = buildEditorialImagePrompt({
       title: "Autonomiczny ciągnik na pole",
       category: "Inteligentne Maszyny i Drony",
@@ -133,18 +190,45 @@ describe("buildEditorialImagePrompt", () => {
 
     expect(prompt).toContain("16:9");
     expect(prompt).toContain("Autonomiczny ciągnik na pole");
-    expect(prompt).toContain("AgroDron SA");
+    expect(prompt).not.toContain("AgroDron SA");
     expect(prompt).toContain("drony RTK z LiDAR");
-    for (const banned of ["No text", "no letters", "no numbers", "no logos", "no brand names", "no watermarks", "no split-screen", "no close-up human faces"]) {
-      expect(prompt).toContain(banned);
+    expect(prompt).toContain("mapowanie pola bez operatora");
+    expect(prompt).toContain("contact shadow");
+    expect(prompt).toContain("parallel");
+    expect(prompt).toContain("uniform orientation, and identical angle");
+    expect(prompt).toContain("Unmarked generic industrial agricultural equipment");
+    expect(prompt).toContain("completely smooth, blank, unadorned surfaces, frames, and equipment housings");
+
+    const lower = prompt.toLowerCase();
+    for (const trigger of FORBIDDEN_PROMPT_TRIGGERS) {
+      expect(lower).not.toContain(trigger);
+    }
+
+    for (const brand of ["Doral Renewables", "John Deere", "AgroDron SA"]) {
+      const brandedPrompt = buildEditorialImagePrompt({
+        title: "Nowy sprzęt rolniczy",
+        category: "Rolnictwo Precyzyjne",
+        techSummary: {
+          podmiot: brand,
+          technologia: "agregat uprawowy",
+          cel_wdrozenia: "precyzyjny siew",
+        },
+      });
+      expect(brandedPrompt).not.toContain(brand);
+      expect(brandedPrompt).toContain("agregat uprawowy");
+      expect(brandedPrompt).toContain("precyzyjny siew");
     }
   });
 
-  it("czyści znaki nowej linii, kontrolne i HTML z tematu oraz techSummary", () => {
+  it("czyści znaki nowej linii, kontrolne, HTML i formy prawne spółek z techSummary oraz pomija puste Key elements", () => {
     const prompt = buildEditorialImagePrompt({
       title: "Drony\nRTK\tna\u0007polu",
       category: "Rolnictwo Precyzyjne",
-      techSummary: { podmiot: "<b>Firma</b>\r\nX", technologia: "  \n ", cel_wdrozenia: undefined },
+      techSummary: {
+        podmiot: "<b>Firma</b>\r\nX",
+        technologia: "<b>System</b>\r\nSp. z o.o., Inc., Ltd., LLC, GmbH, Corp., AG, B.V., S.A. do oprysków PWM",
+        cel_wdrozenia: "agregat uprawowy do\tnawożenia",
+      },
     });
 
     expect(prompt).not.toContain("\n");
@@ -152,7 +236,37 @@ describe("buildEditorialImagePrompt", () => {
     expect(prompt).not.toContain("\t");
     expect(prompt).not.toContain("<b>");
     expect(prompt).toContain("Drony RTK na polu");
-    expect(prompt).toContain("Firma X");
+    expect(prompt).not.toContain("Firma X");
+    expect(prompt).toContain("System do oprysków PWM; agregat uprawowy do nawożenia.");
+    for (const suffix of ["Sp. z o.o.", "Inc.", "Ltd.", "LLC", "GmbH", "Corp.", "B.V.", "S.A."]) {
+      expect(prompt).not.toContain(suffix);
+    }
+    expect(prompt).not.toMatch(/\bAG\b/);
+
+    const onlyPodmiot = buildEditorialImagePrompt({
+      title: "Nowa instalacja",
+      category: "Agroenergetyka",
+      techSummary: { podmiot: "Doral Renewables", technologia: "  \n ", cel_wdrozenia: "Sp. z o.o." },
+    });
+    expect(onlyPodmiot).not.toContain("Doral Renewables");
+    expect(onlyPodmiot).not.toContain("Key elements:");
+  });
+
+  it("nie uszkadza zwykłych terminów technicznych przy usuwaniu form prawnych spółek", () => {
+    const terms = ["agricultural", "saturation", "data", "5G SA", "soil incorporation", "crop", "AgTech", "agregat"];
+    const prompt = buildEditorialImagePrompt({
+      title: "Nowa technologia",
+      category: "Rolnictwo Precyzyjne",
+      techSummary: {
+        technologia: terms.slice(0, 4).join(", "),
+        cel_wdrozenia: terms.slice(4).join(", "),
+      },
+    });
+
+    for (const term of terms) {
+      expect(prompt).toContain(term);
+    }
+    expect(prompt).toContain("Key elements: agricultural, saturation, data, 5G SA; soil incorporation, crop, AgTech, agregat.");
   });
 
   it("deterministyczny i odporny na brak tytułu/techSummary", () => {
@@ -247,7 +361,10 @@ describe("processArticleImage — provider gemini", () => {
     const prompt = generateImage.mock.calls[0]?.[0];
     expect(prompt).toContain("Drony RTK w sadzie");
     expect(prompt).toContain("drone");
-    expect(prompt).toContain("no watermarks");
+    expect(prompt).toContain("drony RTK z LiDAR");
+    expect(prompt).not.toContain("AgroDron SA");
+    expect(prompt).toContain("Unmarked generic industrial agricultural equipment");
+    expect(prompt?.toLowerCase()).not.toContain("no watermarks");
   });
 });
 
@@ -955,7 +1072,7 @@ describe("media — zdjęcia śródtekstowe i DR-7", () => {
     expect(slots[0]!.insertAfterBlockIndex).toBeLessThan(slots[1]!.insertAfterBlockIndex);
   });
 
-  it("buildInlineImagePrompt różni się od promptu okładki i między slotami", () => {
+  it("buildInlineImagePrompt różni się od promptu okładki i między slotami, pomija podmiot i negatywne triggery", () => {
     const coverPrompt = buildEditorialImagePrompt({
       title: "Autonomiczny ciągnik",
       category: "Inteligentne Maszyny i Drony",
@@ -964,7 +1081,7 @@ describe("media — zdjęcia śródtekstowe i DR-7", () => {
     const inline1 = buildInlineImagePrompt({
       title: "Autonomiczny ciągnik",
       category: "Inteligentne Maszyny i Drony",
-      techSummary: TECH_SUMMARY,
+      techSummary: { ...TECH_SUMMARY, technologia: "drony RTK GmbH z LiDAR", cel_wdrozenia: "mapowanie pola Inc." },
       sectionHeading: "Sensory LiDAR",
       sectionExcerpt: "Dokładne skanowanie międzyrzędzi.",
       slotIndex: 1,
@@ -972,7 +1089,7 @@ describe("media — zdjęcia śródtekstowe i DR-7", () => {
     const inline2 = buildInlineImagePrompt({
       title: "Autonomiczny ciągnik",
       category: "Inteligentne Maszyny i Drony",
-      techSummary: TECH_SUMMARY,
+      techSummary: { podmiot: "John Deere", technologia: "S.A.", cel_wdrozenia: "  " },
       sectionHeading: "Testy polowe",
       sectionExcerpt: "Praca w warunkach nocnych.",
       slotIndex: 2,
@@ -981,7 +1098,19 @@ describe("media — zdjęcia śródtekstowe i DR-7", () => {
     expect(inline1).not.toBe(inline2);
     expect(inline1).toContain("Sensory LiDAR");
     expect(inline1).toContain("close-up");
+    expect(inline1).not.toContain("AgroDron SA");
+    expect(inline1).toContain("drony RTK z LiDAR; mapowanie pola.");
+    expect(inline1).not.toContain("GmbH");
+    expect(inline1).not.toContain("Inc.");
+    expect(inline1).toContain("contact shadow");
+    expect(inline1).toContain("Unmarked generic industrial agricultural equipment");
     expect(inline2).toContain("wider documentary");
+    expect(inline2).not.toContain("John Deere");
+    expect(inline2).not.toContain("Key elements:");
+    for (const trigger of FORBIDDEN_PROMPT_TRIGGERS) {
+      expect(inline1.toLowerCase()).not.toContain(trigger);
+      expect(inline2.toLowerCase()).not.toContain(trigger);
+    }
   });
 
   it("buildInlineImageAlt buduje unikalny alt różny od tytułu, bez HTML i <= 140 znaków", () => {
@@ -1031,7 +1160,7 @@ describe("media — zdjęcia śródtekstowe i DR-7", () => {
         alt: "Basic auth",
       },
     ]);
-    expect(once.match(/<figure class="article-inline-figure">/g)).toHaveLength(1);
+    expect(once.match(/<figure class="article-inline-figure" data-media-kind="ai">/g)).toHaveLength(1);
     expect(once).toContain('alt="Test &quot;XSS&quot; alert(1) &amp; \'ok\'"');
     expect(once).not.toContain("<script>");
     expect(once).not.toContain("<figcaption");
@@ -1046,7 +1175,7 @@ describe("media — zdjęcia śródtekstowe i DR-7", () => {
         alt: "Nowy alt",
       },
     ]);
-    expect(twice.match(/<figure class="article-inline-figure">/g)).toHaveLength(1);
+    expect(twice.match(/<figure class="article-inline-figure" data-media-kind="ai">/g)).toHaveLength(1);
     expect(twice).toContain('alt="Nowy alt"');
   });
 
@@ -1253,7 +1382,7 @@ describe("media — zdjęcia śródtekstowe i DR-7", () => {
     expect(result.cover.via).toBe("ai");
     expect(result.inlineGenerated).toBe(2);
     expect(result.inlineFailed).toBe(0);
-    expect(result.contentHtml.match(/<figure class="article-inline-figure">/g)).toHaveLength(2);
+    expect(result.contentHtml.match(/<figure class="article-inline-figure" data-media-kind="ai">/g)).toHaveLength(2);
     expect(result.contentHtml).not.toContain(result.cover.url);
   });
 
@@ -1492,7 +1621,7 @@ describe("MEDIA-4: buildContentHashedInlineKey, uploadOptimizedInlineToR2 i prom
     expect(upload).toHaveBeenCalledTimes(1);
   });
 
-  it("promptHint jest sanityzowane (<=200 znaków, bez HTML/newline/kontrolnych) i zachowuje IMAGE_CONSTRAINTS na końcu", async () => {
+  it("promptHint jest sanityzowane (<=200 znaków, bez HTML/newline/kontrolnych) i zachowuje pozytywne reguły czystości na końcu", async () => {
     const rawHint =
       "  <b>Zbliżenie</b> na ramię\nopryskiwacza\t\u0007 w świetle porannym " + "x".repeat(250);
 
@@ -1509,16 +1638,15 @@ describe("MEDIA-4: buildContentHashedInlineKey, uploadOptimizedInlineToR2 i prom
       promptHint: rawHint,
     });
 
+    const trailingCleanliness =
+      "Unmarked generic industrial agricultural equipment finished in neutral matte grey, dark olive, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and equipment housings. Clean open sky and unobstructed, spotless natural frame edges and corners. Raw unedited documentary camera capture with authentic soil, crop foliage, and metal textures, calm open agricultural landscape seen from a realistic field distance.";
+
     for (const prompt of [coverPrompt, inlinePrompt]) {
       expect(prompt).not.toContain("\n");
       expect(prompt).not.toContain("\t");
       expect(prompt).not.toContain("<b>");
       expect(prompt).toContain("Editorial direction: Zbliżenie na ramię opryskiwacza w świetle porannym");
-      expect(
-        prompt.endsWith(
-          "No text, no letters, no numbers, no logos, no brand names, no watermarks, no split-screen, no close-up human faces."
-        )
-      ).toBe(true);
+      expect(prompt.endsWith(trailingCleanliness)).toBe(true);
       const match = prompt.match(/Editorial direction: ([^.]+)\./);
       expect(match?.[1]?.length ?? 0).toBeLessThanOrEqual(200);
     }
@@ -1539,7 +1667,7 @@ describe("MEDIA-4: buildContentHashedInlineKey, uploadOptimizedInlineToR2 i prom
       },
     });
     expect(seenPrompts[0]).toContain("Editorial direction: ujęcie z drona o wschodzie słońca.");
-    expect(seenPrompts[0]?.endsWith("no close-up human faces.")).toBe(true);
+    expect(seenPrompts[0]?.endsWith(trailingCleanliness)).toBe(true);
   });
 });
 

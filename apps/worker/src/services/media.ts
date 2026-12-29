@@ -38,29 +38,34 @@ const PROMPT_MAX_TITLE = 140;
 const PROMPT_MAX_FIELD = 100;
 const PROMPT_MAX_HINT = 200;
 
-/** Scena wizualna per kategoria — prompt musi być wizualnie spójny z działem serwisu. */
+/** Jednowątkowa, fizycznie spójna scena fotograficzna per kategoria (bez kolaży obiektów i bez triggerów tekstu/logo). */
 const CATEGORY_IMAGE_SCENES: Record<Category, string> = {
   "AI i Automatyzacja":
-    "autonomous software systems and sensor networks working over farmland, abstract data flows rendered as light, no UI screens",
+    "single unmarked autonomous field robot with a compact sensor module operating along a straight tramline between parallel rows of green crops",
   "Rolnictwo Precyzyjne":
-    "precision agriculture field work: soil sensors, variable-rate machinery, satellite-guided tramlines and aerial field maps",
+    "single unmarked tractor in neutral matte finish towing a boom sprayer evenly along straight parallel tramlines across a wide arable field",
   "Inteligentne Maszyny i Drony":
-    "intelligent field machinery and agricultural drones: RTK-guided tractor, UAV hovering low over crops, LiDAR and camera payloads",
+    "single unmarked agricultural quadcopter drone of realistic proportions holding a steady low hover directly above straight parallel rows of green crops",
   "Biotechnologia i Nauka":
-    "agricultural biotechnology laboratory and field trial plots: tissue culture, gene-editing research glassware, healthy seedlings",
+    "bright agricultural research greenhouse with neat parallel benches of healthy green seedlings and plain neutral laboratory glassware under natural daylight",
   Agroenergetyka:
-    "agrivoltaics and farm-scale renewable energy: solar panels above crops, biogas plant, wind turbine at the field edge",
+    "parallel rows of agrivoltaic solar panels mounted on sturdy vertical steel posts anchored firmly into the soil, all tilted at the same uniform angle between rows of green crops",
   "Biznes AgTech i Prawo":
-    "modern agribusiness setting: technology handover on a farm, logistics of produce, documents and contracts on a field-facing desk, no readable text",
+    "orderly modern farmstead infrastructure with matte steel grain silos and agricultural storage halls bordering a plowed field in clear morning sunlight",
 };
 
-const DEFAULT_IMAGE_SCENE = "modern agriculture technology: machinery, fields and digital systems working together";
+const DEFAULT_IMAGE_SCENE =
+  "single unmarked modern tractor working steadily along straight parallel crop rows in a sunlit arable field";
 
 const IMAGE_STYLE =
-  "Photorealistic editorial AgTech photograph, wide 16:9 panoramic composition, natural daylight, shallow depth of field, clean and credible documentary agriculture photography suitable for a technology news front page.";
+  "Photorealistic editorial AgTech photograph, single wide 16:9 panoramic frame captured from one natural camera viewpoint, authentic documentary agriculture photography in natural daylight with realistic depth of field.";
 
+const IMAGE_SPATIAL_RULES =
+  "Strict physical grounding and geometry: one coherent scene from a single natural camera viewpoint. Every ground-based object and structural support rests firmly on its surface with a realistic dark contact shadow directly underneath, while any airborne subject maintains a plausible height with a soft shadow below. Vertical structures and supports are anchored straight into the ground. Repeating rows, lines, and aligned structures run parallel toward the horizon with consistent spacing, uniform orientation, and identical angle. Single consistent sunlight direction casts coherent shadows across the entire frame.";
+
+/** Pozytywny opis czystych, bezmarkowych powierzchni — bez negatywnej litanii prowokującej tokeny logo/tekstu w FLUX. */
 const IMAGE_CONSTRAINTS =
-  "No text, no letters, no numbers, no logos, no brand names, no watermarks, no split-screen, no close-up human faces.";
+  "Unmarked generic industrial agricultural equipment finished in neutral matte grey, dark olive, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and equipment housings. Clean open sky and unobstructed, spotless natural frame edges and corners. Raw unedited documentary camera capture with authentic soil, crop foliage, and metal textures, calm open agricultural landscape seen from a realistic field distance.";
 
 const DEFAULT_CATEGORY_SLUGS: Record<Category, string> = {
   "AI i Automatyzacja": "ai-i-automatyzacja",
@@ -459,10 +464,7 @@ export function buildInlineImagePrompt(input: {
   const heading = cleanPromptText(input.sectionHeading, PROMPT_MAX_SECTION_HEADING);
   const excerpt = cleanPromptText(input.sectionExcerpt, PROMPT_MAX_SECTION_EXCERPT);
   const hint = cleanPromptText(input.promptHint ?? undefined, PROMPT_MAX_HINT);
-  const details = [input.techSummary?.podmiot, input.techSummary?.technologia, input.techSummary?.cel_wdrozenia]
-    .map((value) => cleanPromptText(value, PROMPT_MAX_FIELD))
-    .filter((value) => value.length > 0)
-    .join("; ");
+  const details = buildPromptTechDetails(input.techSummary);
 
   const framing =
     input.slotIndex === 1
@@ -480,6 +482,7 @@ export function buildInlineImagePrompt(input: {
     excerpt ? `Context: ${excerpt}.` : "",
     details ? `Key elements: ${details}.` : "",
     hint ? `Editorial direction: ${hint}.` : "",
+    IMAGE_SPATIAL_RULES,
     IMAGE_CONSTRAINTS,
   ]
     .filter((line) => line.length > 0)
@@ -538,7 +541,7 @@ export function injectInlineImages(
   for (const image of valid) {
     const safeSrc = escapeHtmlAttr(image.url.trim());
     const safeAlt = escapeHtmlAttr(cleanPromptText(image.alt, ALT_MAX_LENGTH));
-    const figure = `<figure class="article-inline-figure"><img src="${safeSrc}" alt="${safeAlt}" width="${IMAGE_WIDTH}" height="${IMAGE_HEIGHT}" loading="lazy" decoding="async" /></figure>`;
+    const figure = `<figure class="article-inline-figure" data-media-kind="ai"><img src="${safeSrc}" alt="${safeAlt}" width="${IMAGE_WIDTH}" height="${IMAGE_HEIGHT}" loading="lazy" decoding="async" /></figure>`;
     $(blocks[image.insertAfterBlockIndex]!).after(figure);
   }
 
@@ -604,8 +607,9 @@ export function redactMediaError(error: unknown, secrets: Array<string | undefin
 }
 
 /**
- * Deterministyczny prompt okładki: temat artykułu + scena kategorii + styl redakcyjny
- * i twarde zakazy (tekst/logo/watermarki). Czyszczony z HTML, znaków kontrolnych i nowych linii.
+ * Deterministyczny prompt okładki: temat artykułu + jednowątkowa scena kategorii + reguły fizyki/geometrii
+ * oraz pozytywny opis czystych, bezmarkowych powierzchni. Czyszczony z HTML, znaków kontrolnych, nowych linii
+ * i form prawnych spółek (pole `podmiot` celowo nie trafia do promptu).
  */
 export function buildEditorialImagePrompt(input: {
   title: string;
@@ -617,10 +621,7 @@ export function buildEditorialImagePrompt(input: {
     (CATEGORY_IMAGE_SCENES as Record<string, string | undefined>)[input.category] ?? DEFAULT_IMAGE_SCENE;
   const title = cleanPromptText(input.title, PROMPT_MAX_TITLE);
   const hint = cleanPromptText(input.promptHint ?? undefined, PROMPT_MAX_HINT);
-  const details = [input.techSummary?.podmiot, input.techSummary?.technologia, input.techSummary?.cel_wdrozenia]
-    .map((value) => cleanPromptText(value, PROMPT_MAX_FIELD))
-    .filter((value) => value.length > 0)
-    .join("; ");
+  const details = buildPromptTechDetails(input.techSummary);
 
   return [
     IMAGE_STYLE,
@@ -628,10 +629,47 @@ export function buildEditorialImagePrompt(input: {
     `Topic: ${title || "modern agriculture technology"}.`,
     details ? `Key elements: ${details}.` : "",
     hint ? `Editorial direction: ${hint}.` : "",
+    IMAGE_SPATIAL_RULES,
     IMAGE_CONSTRAINTS,
   ]
     .filter((line) => line.length > 0)
     .join(" ");
+}
+
+function buildPromptTechDetails(
+  techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null
+): string {
+  // Celowo pomijamy `podmiot` (nazwy firm/marek prowokują logo w rogu kadru i zastrzeżoną kolorystykę).
+  return [techSummary?.technologia, techSummary?.cel_wdrozenia]
+    .map((value) => cleanPromptTechDetail(value, PROMPT_MAX_FIELD))
+    .filter((value) => value.length > 0)
+    .join("; ");
+}
+
+function cleanPromptTechDetail(value: string | undefined, maxLength: number): string {
+  if (typeof value !== "string") return "";
+  const cleaned = value
+    .replace(/<[^>]*>/g, " ")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return stripCompanyLegalForms(cleaned).slice(0, maxLength).trim();
+}
+
+/** Usuwa oczywiste sufiksy prawne spółek bez naruszania zwykłych terminów technicznych. */
+function stripCompanyLegalForms(value: string): string {
+  return value
+    .replace(
+      /(?<=^|[\s,;(\[])(?:sp\.?\s*z\s*o\.?\s*o\.?|s\.a\.|b\.v\.|gmbh|llc|inc\.?|ltd\.?|corp\.?)\s*[,;]?(?=$|[\s,;.)\]])/gi,
+      ""
+    )
+    .replace(/(?<=^|[\s,;(\[])AG\.?\s*[,;]?(?=$|[\s,;.)\]])/g, "")
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s*[,;]\s*(?=[,;]|$)/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[,;\s]+|[,;\s]+$/g, "")
+    .trim();
 }
 
 /** Tekst do promptu: bez HTML, bez znaków kontrolnych/nowych linii, przycięty. */
