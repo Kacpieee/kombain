@@ -103,7 +103,7 @@ const IMAGE_BRIEF_STYLE =
   "Photorealistic 16:9 documentary AgTech photograph in natural daylight, single camera viewpoint.";
 
 const IMAGE_BRIEF_TAIL =
-  "Firm ground contact shadows, straight anchored supports, parallel rows at identical angles, consistent sunlight. Unmarked generic neutral matte surfaces, panels, and housings that are smooth, blank, and unadorned; clean backdrop and spotless, unobstructed frame edges and corners, raw natural textures.";
+  "Firm ground contact shadows, straight anchored supports, parallel rows at identical angles, consistent natural daylight. Unmarked generic neutral matte surfaces, panels, and housings that are smooth, blank, and unadorned; clean backdrop and spotless, unobstructed frame edges and corners, raw natural textures.";
 
 const DEFAULT_CATEGORY_SLUGS: Record<Category, string> = {
   "AI i Automatyzacja": "ai-i-automatyzacja",

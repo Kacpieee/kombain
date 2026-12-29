@@ -1976,10 +1976,13 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
     expect(prompt).toContain("parallel rows");
     expect(prompt).toContain("Avoid documents, folders, papers, UI screens, holograms");
     expect(prompt).toContain("Strictly positive wording");
-    // MEDIA-PROMPT-R2/R3: zakaz pojazdów drogowych i maszyn w biznesie, neutralna szara paleta (bez olive/brand colors),
-    // 1 maszyna z tylnego 3/4 w głąb kadru, geometria PV/maszyn, mocniejszy zakaz meta-otwarć
+    // MEDIA-PROMPT-R2/R3 + MUSE2: zakaz pojazdów drogowych i maszyn w biznesie, neutralna paleta niebrandowa (bez olive/brand colors w tym orange),
+    // 1 maszyna z tylnego 3/4 w głąb kadru, geometria PV (ciągła płaska krawędź), uskok łanu dla kombajnu, suwnica nad stołem z roślinami, mocniejszy zakaz meta-otwarć
     expect(prompt).toContain("matte graphite, matte charcoal, or matte slate grey");
-    expect(prompt).toMatch(/Never use green,\s*olive,\s*yellow,\s*red,\s*or blue paint/i);
+    expect(prompt).toContain("brushed galvanized steel");
+    expect(prompt).toContain("muted sand-grey");
+    expect(prompt).toContain("matte off-white industrial metal");
+    expect(prompt).toMatch(/Never use green,\s*olive,\s*yellow,\s*red,\s*orange,\s*or blue paint/i);
     expect(prompt).toMatch(/never depict cars,\s*vans.*pickups,\s*trucks/i);
     expect(prompt).toMatch(/Biznes AgTech i Prawo.*do not add any agricultural machinery/i);
     expect(prompt).toMatch(/at most ONE main working machine/i);
@@ -1987,6 +1990,13 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
     expect(prompt).toMatch(/rear three-quarter angle moving away into the depth of the frame/i);
     expect(prompt).toMatch(/never horizontally across the frame/i);
     expect(prompt).toMatch(/identical tilt angle with clear open spacing between rows/i);
+    expect(prompt).toMatch(/continuous uninterrupted flat planar row with a single unbroken top edge/i);
+    expect(prompt).toMatch(/tall standing uncut crop directly in front of the full-width header/i);
+    expect(prompt).toMatch(/short harvested stubble behind the machine and on the cut side/i);
+    expect(prompt).toMatch(/spanning directly over a wide planting bench filled with seedlings/i);
+    expect(prompt).toMatch(/never along or above an empty aisle or walkway/i);
+    expect(prompt).toMatch(/consistent natural daylight direction/i);
+    expect(prompt).not.toMatch(/consistent sunlight direction/i);
     expect(prompt).toMatch(/strictly parallel to crop rows,\s*tramlines,\s*or a straight cut line/i);
     expect(prompt).toMatch(/Elevated wide documentary frame of\.\.\..*A wide medium-distance documentary view of\.\.\..*A wide documentary photograph of\.\.\..*Photorealistic\.\.\./i);
   });
@@ -2014,6 +2024,8 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
     expect(prompt).toContain("16:9");
     expect(prompt).toContain(scene);
     expect(prompt).toContain("contact shadows");
+    expect(prompt).toContain("consistent natural daylight");
+    expect(prompt).not.toContain("consistent sunlight");
     expect(prompt).toContain("Unmarked generic neutral matte surfaces, panels, and housings");
     expect(prompt).toContain("unobstructed frame edges and corners");
     expect(wordCount).toBeGreaterThanOrEqual(90);
