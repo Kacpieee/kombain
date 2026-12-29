@@ -26,7 +26,20 @@ export interface PurgeCloudflareResult {
 
 function normalizeSiteUrl(siteUrl?: string): string {
   const trimmed = siteUrl?.trim() ?? "";
-  const stripped = trimmed.replace(/\/+$/, "");
+  if (!trimmed) return DEFAULT_PUBLIC_SITE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return DEFAULT_PUBLIC_SITE_URL;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return DEFAULT_PUBLIC_SITE_URL;
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return DEFAULT_PUBLIC_SITE_URL;
+  }
+  const stripped = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
   return stripped.length > 0 ? stripped : DEFAULT_PUBLIC_SITE_URL;
 }
 
@@ -37,7 +50,7 @@ function normalizeSlugSegment(raw?: string | null): string {
 
 /**
  * Buduje deduplikowaną listę publicznych URL-i artykułu do wyczyszczenia w cache Cloudflare:
- * `${siteUrl}/artykul/${slug}`, `${siteUrl}/` oraz (jeśli podano) `${siteUrl}/kategoria/${categorySlug}`.
+ * `${siteUrl}/artykul/${slug}`, `${siteUrl}/`, (jeśli podano) `${siteUrl}/kategoria/${categorySlug}` oraz `${siteUrl}/sitemap.xml`.
  */
 export function buildArticlePurgeUrls(input: BuildArticlePurgeUrlsInput): string[] {
   const baseUrl = normalizeSiteUrl(input.siteUrl);
@@ -52,6 +65,7 @@ export function buildArticlePurgeUrls(input: BuildArticlePurgeUrlsInput): string
   if (categorySlug) {
     urls.add(`${baseUrl}/kategoria/${encodeURIComponent(categorySlug)}`);
   }
+  urls.add(`${baseUrl}/sitemap.xml`);
   return [...urls];
 }
 

@@ -48,6 +48,7 @@ export interface NotifyConfig {
   COMPLETION_WEBHOOK_URL?: string;
   COMPLETION_WEBHOOK_SECRET?: string;
   COMPLETION_WEBHOOK_BEARER_TOKEN?: string;
+  CF_CACHE_PURGE_TOKEN?: string;
 }
 
 export type RunTrigger = "cron" | "zeroclaw" | "manual";
@@ -123,6 +124,7 @@ function collectConfigSecrets(config: NotifyConfig): string[] {
     config.R2_SECRET_ACCESS_KEY,
     config.COMPLETION_WEBHOOK_SECRET,
     config.COMPLETION_WEBHOOK_BEARER_TOKEN,
+    config.CF_CACHE_PURGE_TOKEN,
   ].filter((value): value is string => typeof value === "string" && value.length > 0);
 }
 
@@ -191,6 +193,42 @@ export function formatRunSummary(report: SummaryReport, durationMs: number, dryR
     lines.push(`dzienny cap publikacji osiągnięty (24h: ${report.published_last_24h ?? 0})`);
   }
   if (report.errors.length > 0) lines.push(`błędy: ${report.errors.slice(0, 3).join("; ")}`);
+  return lines.join("\n");
+}
+
+export interface ScheduledPublishNotificationInput {
+  promoted: Array<{
+    article_no?: number;
+    title: string;
+    slug: string | null;
+  }>;
+  blocked: Array<{
+    article_no?: number;
+    title: string;
+    slug: string | null;
+    missing_reasons: string[];
+  }>;
+}
+
+/** Zwięzły komunikat Telegram dla `publish-scheduled` (wypromowane i/lub zablokowane). */
+export function formatScheduledPublishMessage(input: ScheduledPublishNotificationInput): string {
+  const lines: string[] = [];
+  if (input.promoted.length > 0) {
+    lines.push(`Opublikowano zaplanowane artykuły (${input.promoted.length}):`);
+    for (const item of input.promoted) {
+      const ref = item.article_no ? `#${item.article_no} ` : "";
+      const slugPart = item.slug ? ` (${item.slug})` : "";
+      lines.push(`- ${ref}${item.title}${slugPart}`);
+    }
+  }
+  if (input.blocked.length > 0) {
+    lines.push(`Zablokowane zaplanowane publikacje (${input.blocked.length}):`);
+    for (const item of input.blocked) {
+      const ref = item.article_no ? `#${item.article_no} ` : "";
+      const reasons = item.missing_reasons.length > 0 ? item.missing_reasons.join(", ") : "unknown";
+      lines.push(`- ${ref}${item.title} [powody: ${reasons}]`);
+    }
+  }
   return lines.join("\n");
 }
 
@@ -337,6 +375,7 @@ function envSecrets(): string[] {
     process.env.R2_SECRET_ACCESS_KEY,
     process.env.COMPLETION_WEBHOOK_SECRET,
     process.env.COMPLETION_WEBHOOK_BEARER_TOKEN,
+    process.env.CF_CACHE_PURGE_TOKEN,
   ].filter((value): value is string => typeof value === "string" && value.length > 0);
 }
 

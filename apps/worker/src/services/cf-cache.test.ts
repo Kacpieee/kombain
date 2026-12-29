@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { buildArticlePurgeUrls, purgeCloudflareUrls } from "./cf-cache.js";
 
 describe("buildArticlePurgeUrls", () => {
-  it("buduje URL artykułu, strony głównej i kategorii z domyślnym siteUrl", () => {
+  it("buduje URL artykułu, strony głównej, kategorii i /sitemap.xml z domyślnym siteUrl", () => {
     expect(
       buildArticlePurgeUrls({
         slug: "john-deere-9rx",
@@ -12,6 +12,7 @@ describe("buildArticlePurgeUrls", () => {
       "https://kombain.pl/artykul/john-deere-9rx",
       "https://kombain.pl/",
       "https://kombain.pl/kategoria/inteligentne-maszyny-i-drony",
+      "https://kombain.pl/sitemap.xml",
     ]);
   });
 
@@ -25,10 +26,11 @@ describe("buildArticlePurgeUrls", () => {
     ).toEqual([
       "https://staging.kombain.pl/artykul/nowy-dron",
       "https://staging.kombain.pl/",
+      "https://staging.kombain.pl/sitemap.xml",
     ]);
   });
 
-  it("puste siteUrl wraca do https://kombain.pl, a brak slug zostawia stronę główną i kategorię", () => {
+  it("puste siteUrl wraca do https://kombain.pl, a brak slug zostawia stronę główną, kategorię i /sitemap.xml", () => {
     expect(
       buildArticlePurgeUrls({
         siteUrl: "   ",
@@ -38,6 +40,41 @@ describe("buildArticlePurgeUrls", () => {
     ).toEqual([
       "https://kombain.pl/",
       "https://kombain.pl/kategoria/agroenergetyka",
+      "https://kombain.pl/sitemap.xml",
+    ]);
+  });
+
+  it.each([
+    ["javascript:alert(1)"],
+    ["ftp://kombain.pl"],
+    ["https://user:pass@kombain.pl"],
+    ["http://onlyuser@staging.kombain.pl"],
+    ["not-a-valid-url"],
+  ])("DR-15: nieprawidłowe siteUrl (%s) wraca bezpiecznie do https://kombain.pl", (badSiteUrl) => {
+    expect(
+      buildArticlePurgeUrls({
+        siteUrl: badSiteUrl,
+        slug: "nowy-ciagnik",
+        categorySlug: "agroenergetyka",
+      })
+    ).toEqual([
+      "https://kombain.pl/artykul/nowy-ciagnik",
+      "https://kombain.pl/",
+      "https://kombain.pl/kategoria/agroenergetyka",
+      "https://kombain.pl/sitemap.xml",
+    ]);
+  });
+
+  it("DR-15: dopuszcza poprawny protokół http: bez credentials i usuwa query/hash", () => {
+    expect(
+      buildArticlePurgeUrls({
+        siteUrl: "http://localhost:4321/preview/?x=1#top",
+        slug: "test-slug",
+      })
+    ).toEqual([
+      "http://localhost:4321/preview/artykul/test-slug",
+      "http://localhost:4321/preview/",
+      "http://localhost:4321/preview/sitemap.xml",
     ]);
   });
 });

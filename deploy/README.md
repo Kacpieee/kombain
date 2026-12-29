@@ -397,17 +397,19 @@ docker compose -f deploy/worker.compose.yml build
 docker compose -f deploy/worker.compose.yml run --rm worker
 ```
 
-### 11.4 Cron co 6 h (host, z lockiem przeciw nakładaniu)
+### 11.4 Cron (host, z lockiem przeciw nakładaniu)
 
 ```bash
 crontab -e
 ```
 
 ```cron
-0 */6 * * * flock -n /tmp/kombain-worker.lock /home/ubuntu/kombain/deploy/scripts/worker-cron.sh >> /home/ubuntu/kombain-worker.log 2>&1
+0 10 * * * flock -n /tmp/kombain-worker.lock /home/ubuntu/kombain/deploy/scripts/worker-cron.sh >> /home/ubuntu/kombain-worker.log 2>&1
+*/5 * * * * /home/ubuntu/kombain/deploy/scripts/publish-scheduled-cron.sh >> /home/ubuntu/kombain-publish-scheduled.log 2>&1 # KOMBAIN_PUBLISH_SCHEDULED_CRON
 ```
 
-`flock -n` = jeśli poprzedni run trwa, nowy jest pomijany. Wrapper `worker-cron.sh` uruchamia `bun src/cli.ts run --trigger cron --notify-mode <NOTIFY_MODE> --json`, dokłada `timeout 1800`, zachowuje pingi `healthchecks.io` (`/start`, sukces, `/fail`) i przy przekroczeniu 30 min wysyła Telegram + `/fail` (bez przekazywania sekretów w argv). Podmień `/home/ubuntu` na katalog swojego użytkownika.
+- `worker-cron.sh` uruchamia pipeline generowania artykułów raz dziennie (`0 10 * * *`): `bun src/cli.ts run --trigger cron --notify-mode <NOTIFY_MODE> --json`, dokłada `timeout 1800`, zachowuje pingi `healthchecks.io` (`/start`, sukces, `/fail`) i przy przekroczeniu 30 min wysyła Telegram + `/fail` (bez przekazywania sekretów w argv). `flock -n` pomija nowy run, jeśli poprzedni jeszcze trwa.
+- `publish-scheduled-cron.sh` uruchamia się co 5 minut (`*/5 * * * *`), ma własny lock `flock -n /tmp/kombain-publish-scheduled.lock` oraz `timeout 120` i wywołuje `bun src/cli.ts publish-scheduled`. Jest celowo **niezależny od `SCHEDULE_ENABLED` w `deploy/schedule.env`** — pauza automatycznego generowania nie zatrzymuje publikacji artykułów już zaplanowanych przez redakcję. Podmień `/home/ubuntu` na katalog swojego użytkownika.
 
 ### 11.4a Opcjonalny harmonogram (`deploy/schedule.env`)
 
@@ -542,8 +544,9 @@ docker compose -f deploy/worker.compose.yml run --rm worker \
 
 Zasady bezpieczeństwa i kody wyjścia (`0` OK, `2` błąd argumentów/walidacji/stanu/niejednoznacznego `ref`, `1` błąd sieci/AI/sharp/R2/DB):
 - `attach-media` i `generate-ai-media` domyślnie zostawiają `status='draft'` i `needs_human_check=true`; opcjonalne `--publish` wymaga niepustego `slug` i `category_id` (ustawia `status='published'`, `published_at = COALESCE(published_at, NOW())`, `needs_human_check=false`). Komendy `attach-inline-media`, `remove-inline-media` i `regenerate-ai-media` nie obsługują `--publish` (zawsze zachowują bieżący status).
-- Rekord `status='rejected'` jest **zawsze** blokowany (nawet z `--force` → `exit 2`).
-- Każda modyfikacja mediów na już opublikowanym artykule (`status='published'`) wymaga jawnej flagi `--force` (bez `--force` → `exit 2`). Operacja z `--force` zachowuje `status='published'` i nie nadpisuje `published_at`, a upload na R2 pod nowym kluczem z content-hashem (`articles/{slug}-{contentHash8}.webp` / `-inline-{n}-{contentHash8}.webp`) gwarantuje cache-busting przy `Cache-Control: immutable`. Po udanym zapisie w DB dla końcowego statusu `published` (`--force` lub `--publish`) CLI uruchamia opcjonalny, fail-open Cloudflare URL Cache Purge (patrz §15.4).
+- **Lista artykułów** obsługuje również filtr `--status scheduled` (`--status all|published|draft|scheduled`).
+- **Rekord `status='rejected'`** jest **zawsze** blokowany (nawet z `--force` → `exit 2`).
+- Każda modyfikacja mediów na już opublikowanym (`status='published'`) lub zaplanowanym (`status='scheduled'`) artykule wymaga jawnej flagi `--force` (bez `--force` → `exit 2`). Operacja z `--force` zachowuje bieżący status i istniejący `published_at` (dla `scheduled` nie publikuje przedwcześnie i nie wyzwala Cloudflare Cache Purge), a upload na R2 pod nowym kluczem z content-hashem (`articles/{slug}-{contentHash8}.webp` / `-inline-{n}-{contentHash8}.webp`) gwarantuje cache-busting przy `Cache-Control: immutable`. Po udanym zapisie w DB dla końcowego statusu `published` (`--force` lub `--publish`) CLI uruchamia opcjonalny, fail-open Cloudflare URL Cache Purge (patrz §15.4).
 - Fail-fast przed siecią i AI: błędy referencji artykułu (`not_found` / `ambiguous` / `invalid`), stanu artykułu oraz nieistniejącego slotu `--replace`/`--slot`/`inline:<N>` lub sekcji `--after-section` zwracają `exit 2` zanim zostanie pobrany obraz lub wywołany provider AI/R2.
 - `generate-ai-media` oraz `regenerate-ai-media` działają fail-closed dla `IMAGE_PROVIDER=off` lub braku klucza/R2 (bez cichego fallbacku na `defaults/*.webp`). Podmiana okładki na AI zeruje `image_attribution` i `image_source_url` do `NULL`.
 - Wszystkie 5 komend mutujących media (`attach-media`, `attach-inline-media`, `remove-inline-media`, `generate-ai-media`, `regenerate-ai-media`) wykonują atomowy, deterministyczny reconcile źródeł aktywnych zdjęć prasowych (`image_source_url` oraz `inline_media_meta[].source_page_url`) do `articles.external_refs` z `kind: "media"` (deduplikacja względem `source_url` i istniejących wpisów, limit 6, pełna ochrona wpisów redakcyjnych/ręcznych z `kind !== "media"` i automatyczne sprzątanie nieużywanych linków; wynik zwracany w JSON w polu `mediaExternalRefs: { count, added, removed }`).
@@ -555,6 +558,36 @@ docker exec -i n8n-docker-postgres-1 psql -U kombain_user -d kombain -v ON_ERROR
 ```
 
 Następnie uruchom `deploy/scripts/configure-directus-ux.sh` (ustawia `article_no` i `inline_media_meta` jako pola read-only oraz czyści cache schematu) i upewnij się, że `inline_media_meta` pozostaje ukryte dla roli Public API Directusa.
+
+### 12.2 Planowana publikacja artykułów (`status='scheduled'`)
+
+Artykuły w stanie `draft` lub `scheduled` (z niepustym `slug`, przypisanym `category_id`, bez `pending_media` i z `needs_human_check=false`) można zaplanować na konkretną datę z jawnym offsetem strefy czasowej (`Z` lub `±HH:MM`):
+
+```bash
+# 1. Zaplanuj publikację (wymaga ISO-8601 z Z lub ±HH:MM oraz daty w przyszłości)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts schedule-article --article "#14" --at "2026-12-30T10:00:00+01:00" --json
+
+# 2. Podgląd kolejki zaplanowanych publikacji (UTC oraz Europe/Warsaw)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts list-scheduled --limit 20 --json
+
+# 3. Cofnięcie zaplanowanego artykułu do draft (published_at = NULL)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts unschedule-article --article "#14" --json
+
+# 4. Dry-run publikacji przeterminowanych artykułów (zero mutacji DB, purge i Telegrama)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts publish-scheduled --dry-run --json
+
+# 5. Publikacja przeterminowanych artykułów (wywoływana przez crona co 5 min)
+docker compose -f deploy/worker.compose.yml run --rm worker \
+  bun src/cli.ts publish-scheduled
+```
+
+Zachowanie:
+- `schedule-article` i `list-scheduled` zwracają czas jednocześnie w **UTC** i **`Europe/Warsaw`**. Brak offsetu, zły format daty lub data `<= now` → `exit 2`.
+- `publish-scheduled` atomowo promuje kompletne artykuły `scheduled` z `published_at <= NOW()` do `published`, wywołuje fail-open Cloudflare URL Cache Purge (w tym `/sitemap.xml`) dla każdego wypromowanego wpisu i wysyła wiadomość Telegram **wyłącznie** wtedy, gdy `promoted > 0` lub `blocked > 0` (przy `0/0` pozostaje cicho). Błąd purge lub Telegrama nie cofa już zapisanej publikacji w DB.
 
 ## 13. Alerty i dead man's switch
 
@@ -737,7 +770,7 @@ Deploy hook odświeża build Pages. SSR-owe odpowiedzi mają `s-maxage=3600` + S
   - `CF_ZONE_ID` — ID strefy Cloudflare dla `kombain.pl`,
   - `CF_CACHE_PURGE_TOKEN` — sekretny token API z wąskim uprawnieniem wyłącznie `Zone:Cache Purge` (tylko dla strefy `kombain.pl`),
   - `PUBLIC_SITE_URL` — opcjonalny publiczny adres serwisu (domyślnie `https://kombain.pl`).
-- Worker wywołuje `POST /client/v4/zones/:zone_id/purge_cache` wyłącznie po udanym zapisie w DB dla artykułu o końcowym statusie `published` (`--force` lub `--publish`), czyszcząc URL-e `/artykul/{slug}`, `/` oraz `/kategoria/{category_slug}`. Dla `draft` żądanie nie jest wysyłane (`cachePurge.reason = "not_published"`).
+- Worker wywołuje `POST /client/v4/zones/:zone_id/purge_cache` wyłącznie po udanym zapisie w DB dla artykułu o końcowym statusie `published` (`--force`, `--publish` lub promocja przez `publish-scheduled`), czyszcząc URL-e `/artykul/{slug}`, `/`, `/kategoria/{category_slug}` oraz `/sitemap.xml`. Dla `draft` i `scheduled` żądanie nie jest wysyłane (`cachePurge.reason = "not_published"`).
 - Mechanizm jest **fail-open**: brak konfiguracji, timeout lub błąd API Cloudflare nigdy nie cofa zapisu w DB ani nie zmienia `exit 0` (wynik trafia do pola `cachePurge` w JSON bez ujawniania tokenu). Po ręcznych edycjach w samym Directusie nadal możesz dodać purge w Flow lub wykonać ręczny purge po ważnej korekcie.
 
 Uwaga: `uploadToR2` ustawia `Cache-Control: public, max-age=31536000, immutable`. Podmiana defaultu pod tą samą nazwą nie odświeży cache — użyj nowej nazwy/version (wymaga zmiany `DEFAULT_CATEGORY_IMAGES` i deployu workera) albo wykonaj purge R2/CDN.

@@ -3,12 +3,19 @@ import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
   DEFAULT_PENDING_MEDIA_LIMIT,
+  DEFAULT_SCHEDULED_LIMIT,
   MAX_PENDING_MEDIA_LIMIT,
+  MAX_SCHEDULED_LIMIT,
   createPool,
   fetchArticleForMediaAttach,
+  fetchBlockedDueScheduledArticles,
   fetchPendingMediaArticles,
   listArticlesForMedia,
+  listScheduledArticles,
+  promoteDueScheduledArticles,
   resolveArticleForMedia,
+  scheduleArticle,
+  unscheduleArticle,
   updateArticleMedia,
   updateArticleMediaContent,
 } from "@kombain/db";
@@ -16,9 +23,12 @@ import type {
   ArticleForMediaAttachRow,
   ArticleForMediaRow,
   ArticleStatus,
+  BlockedDueScheduledArticleRow,
   InlineMediaMetaEntry,
   MediaStatus,
+  PromotedScheduledArticleRow,
   ResolveArticleForMediaResult,
+  ScheduledArticleRow,
 } from "@kombain/db";
 import type { Pool } from "pg";
 import {
@@ -81,6 +91,7 @@ import type { ReconcilePressMediaExternalRefsResult } from "./services/press-med
 import {
   completionWebhookConfigFromConfig,
   formatRunSummary,
+  formatScheduledPublishMessage,
   notify,
   notifyDepsFromConfig,
   pingHealthcheck,
@@ -97,11 +108,13 @@ const PREVIEW_KINDS: PreviewKind[] = ["gate", "editor", "r1", "r2", "r3", "triag
 const RUN_TRIGGERS: RunTrigger[] = ["cron", "zeroclaw", "manual"];
 const NOTIFY_MODES: NotifyMode[] = ["telegram", "webhook", "both", "auto"];
 const IMAGE_PROVIDERS: ImageProvider[] = ["gemini", "fal", "off"];
-const LIST_ARTICLES_STATUSES = ["all", "published", "draft"] as const;
+const LIST_ARTICLES_STATUSES = ["all", "published", "draft", "scheduled"] as const;
 type ListArticlesStatus = (typeof LIST_ARTICLES_STATUSES)[number];
 const RUN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const INLINE_TARGET_RE = /^inline:([1-9][0-9]*)$/;
+const ISO_WITH_TZ_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))$/;
 const MAX_ATTRIBUTION_LENGTH = 200;
 const MAX_ALT_LENGTH = 200;
 const MAX_PROMPT_HINT_LENGTH = 200;
@@ -116,6 +129,12 @@ const MEDIA_CLI_COMMANDS = new Set([
   "remove-inline-media",
   "generate-ai-media",
   "regenerate-ai-media",
+]);
+const SCHEDULE_CLI_COMMANDS = new Set([
+  "schedule-article",
+  "unschedule-article",
+  "list-scheduled",
+  "publish-scheduled",
 ]);
 
 export type AttachInlinePlacement =
@@ -201,6 +220,28 @@ export type CliArgs =
       promptHint?: string;
       count?: number;
       force: boolean;
+      json: boolean;
+    }
+  | {
+      command: "schedule-article";
+      articleRef: string;
+      atRaw: string;
+      at: Date;
+      json: boolean;
+    }
+  | {
+      command: "unschedule-article";
+      articleRef: string;
+      json: boolean;
+    }
+  | {
+      command: "list-scheduled";
+      limit: number;
+      json: boolean;
+    }
+  | {
+      command: "publish-scheduled";
+      dryRun: boolean;
       json: boolean;
     }
   | { command: "help" };
@@ -349,7 +390,7 @@ export function parseArgs(argv: string[]): CliArgs {
         case "--status": {
           const raw = value(rest[++i], "--status");
           if (!LIST_ARTICLES_STATUSES.includes(raw as ListArticlesStatus)) {
-            throw new CliUsageError(`Nieznany --status: ${raw} (dozwolone: all|published|draft)`);
+            throw new CliUsageError(`Nieznany --status: ${raw} (dozwolone: all|published|draft|scheduled)`);
           }
           status = raw as ListArticlesStatus;
           break;
@@ -715,6 +756,126 @@ export function parseArgs(argv: string[]): CliArgs {
     };
   }
 
+  if (command === "schedule-article") {
+    let articleRef: string | undefined;
+    let parsedAt: { raw: string; date: Date } | undefined;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--article":
+          if (articleRef !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article");
+          }
+          articleRef = articleRefValue(rest[++i], "--article");
+          break;
+        case "--at":
+          if (parsedAt !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --at");
+          }
+          parsedAt = parseIsoWithTimezone(rest[++i], "--at");
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    if (!articleRef) throw new CliUsageError("Wymagana flaga --article <nr|id|slug>");
+    if (!parsedAt) throw new CliUsageError("Wymagana flaga --at <ISO-8601 z Z lub ±HH:MM>");
+
+    return {
+      command: "schedule-article",
+      articleRef,
+      atRaw: parsedAt.raw,
+      at: parsedAt.date,
+      json,
+    };
+  }
+
+  if (command === "unschedule-article") {
+    let articleRef: string | undefined;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--article":
+          if (articleRef !== undefined) {
+            throw new CliUsageError("Podaj tylko jedną flagę --article");
+          }
+          articleRef = articleRefValue(rest[++i], "--article");
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    if (!articleRef) throw new CliUsageError("Wymagana flaga --article <nr|id|slug>");
+
+    return {
+      command: "unschedule-article",
+      articleRef,
+      json,
+    };
+  }
+
+  if (command === "list-scheduled") {
+    let limit = DEFAULT_SCHEDULED_LIMIT;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--limit":
+          limit = intValue(rest[++i], "--limit", 1, MAX_SCHEDULED_LIMIT);
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    return {
+      command: "list-scheduled",
+      limit,
+      json,
+    };
+  }
+
+  if (command === "publish-scheduled") {
+    let dryRun = false;
+    let json = false;
+
+    for (let i = 0; i < rest.length; i++) {
+      const flag = rest[i]!;
+      switch (flag) {
+        case "--dry-run":
+          dryRun = true;
+          break;
+        case "--json":
+          json = true;
+          break;
+        default:
+          throw new CliUsageError(`Nieznana flaga: ${flag}`);
+      }
+    }
+
+    return {
+      command: "publish-scheduled",
+      dryRun,
+      json,
+    };
+  }
+
   throw new CliUsageError(`Nieznana komenda: ${command}`);
 }
 
@@ -846,6 +1007,12 @@ export interface CliDeps {
   generateSingleInlineAiImage?: typeof generateSingleInlineAiImage;
   regenerateAllArticleAiMedia?: typeof regenerateAllArticleAiMedia;
   purgeCache?: typeof purgeCloudflareUrls;
+  scheduleArticle?: typeof scheduleArticle;
+  unscheduleArticle?: typeof unscheduleArticle;
+  listScheduledArticles?: typeof listScheduledArticles;
+  promoteDueScheduledArticles?: typeof promoteDueScheduledArticles;
+  fetchBlockedDueScheduledArticles?: typeof fetchBlockedDueScheduledArticles;
+  now?: () => Date;
 }
 
 export function resolveEffectiveNotifyMode(
@@ -884,9 +1051,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   try {
     args = parseArgs(argv);
   } catch (error) {
-    const isMediaJson = MEDIA_CLI_COMMANDS.has(argv[0] ?? "") && argv.includes("--json");
+    const cmd = argv[0] ?? "";
+    const isJsonErr = (MEDIA_CLI_COMMANDS.has(cmd) || SCHEDULE_CLI_COMMANDS.has(cmd)) && argv.includes("--json");
     const safeMessage = redactCliError(error, env);
-    stdout(isMediaJson ? JSON.stringify({ ok: false, error: safeMessage, code: 2 }) : safeMessage);
+    stdout(isJsonErr ? JSON.stringify({ ok: false, error: safeMessage, code: 2 }) : safeMessage);
     return 2;
   }
 
@@ -898,13 +1066,17 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         "  preview-prompt --kind gate|editor|r1|r2|r3|triage [--category ...] [--title ...] [--text-file PATH]",
         "  check-env [--json]",
         "  list-pending-media [--limit 1..50] [--json]",
-        '  list-articles [--status all|published|draft] [--limit 1..50] [--search "<fraza>"] [--json]',
+        '  list-articles [--status all|published|draft|scheduled] [--limit 1..50] [--search "<fraza>"] [--json]',
         "  inspect-media --article <ref> [--json]",
         '  attach-media --article <ref> --image-url HTTPS_URL --attribution "<tekst>" --source-page-url HTTPS_URL [--clear-inline-ai] [--publish] [--force] [--json]',
         '  attach-inline-media --article <ref> --image-url HTTPS_URL --attribution "<tekst>" --source-page-url HTTPS_URL [--alt "<opis>"] [--replace <1..N> | --after-section <1..M> | --position auto] [--force] [--json]',
         "  remove-inline-media --article <ref> (--slot <1..N> | --all | --ai-only) [--force] [--json]",
         "  generate-ai-media --article <ref> [--publish] [--force] [--json]",
         '  regenerate-ai-media --article <ref> --target <cover|inline:N|all> [--prompt-hint "<≤200 zn.>"] [--count <1..3>] [--force] [--json]',
+        "  schedule-article --article <nr|id|slug> --at <ISO-8601 z Z lub ±HH:MM> [--json]",
+        "  unschedule-article --article <nr|id|slug> [--json]",
+        "  list-scheduled [--limit 1..100] [--json]",
+        "  publish-scheduled [--dry-run] [--json]",
       ].join("\n")
     );
     return 0;
@@ -960,6 +1132,22 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
 
   if (args.command === "regenerate-ai-media") {
     return runRegenerateAiMedia(args, env, stdout, deps);
+  }
+
+  if (args.command === "schedule-article") {
+    return runScheduleArticle(args, env, stdout, deps);
+  }
+
+  if (args.command === "unschedule-article") {
+    return runUnscheduleArticle(args, env, stdout, deps);
+  }
+
+  if (args.command === "list-scheduled") {
+    return runListScheduled(args, env, stdout, deps);
+  }
+
+  if (args.command === "publish-scheduled") {
+    return runPublishScheduled(args, env, stdout, deps);
   }
 
   const sendAlert = deps.notify ?? notify;
@@ -2222,6 +2410,470 @@ async function runRegenerateAiMedia(
   }
 }
 
+async function runScheduleArticle(
+  args: Extract<CliArgs, { command: "schedule-article" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const now = (deps.now ?? (() => new Date()))();
+  if (args.at.getTime() <= now.getTime()) {
+    return emitMediaError(
+      stdout,
+      args.json,
+      "Odmowa: data --at musi być w przyszłości (późniejsza niż obecny czas)",
+      env,
+      2
+    );
+  }
+
+  const makePool = deps.createPool ?? createPool;
+  const resolveArticle = deps.resolveArticleForMedia ?? resolveArticleForMedia;
+  const schedule = deps.scheduleArticle ?? scheduleArticle;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const resolved = await resolveArticle(pool, args.articleRef);
+    if (!resolved.ok) {
+      return emitMediaError(stdout, args.json, formatArticleResolveError(resolved), env, 2);
+    }
+
+    const article = resolved.article;
+    const updated = await schedule(pool, article.id, args.at);
+    if (!updated) {
+      const reasons = collectScheduleRefusalReasons(article);
+      return emitMediaError(
+        stdout,
+        args.json,
+        `Odmowa zaplanowania artykułu #${article.article_no}: ${reasons.join(", ")}`,
+        env,
+        2
+      );
+    }
+
+    const dual = formatDualTimestamp(updated.published_at ?? args.at);
+    const summary = {
+      id: updated.id,
+      article_no: updated.article_no,
+      slug: updated.slug,
+      title: updated.title,
+      status: updated.status,
+      category_slug: updated.category_slug,
+      media_status: updated.media_status,
+      needs_human_check: updated.needs_human_check,
+      published_at: dual?.utc ?? args.at.toISOString(),
+      published_at_utc: dual?.utc ?? args.at.toISOString(),
+      published_at_warsaw: dual?.warsaw ?? null,
+    };
+
+    if (args.json) {
+      stdout(JSON.stringify({ ok: true, command: "schedule-article", article: summary }));
+    } else {
+      stdout(
+        `OK schedule-article #${summary.article_no} (${summary.slug ?? "-"}) | UTC: ${summary.published_at_utc} | Europe/Warsaw: ${summary.published_at_warsaw ?? "-"}`
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function runUnscheduleArticle(
+  args: Extract<CliArgs, { command: "unschedule-article" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const resolveArticle = deps.resolveArticleForMedia ?? resolveArticleForMedia;
+  const unschedule = deps.unscheduleArticle ?? unscheduleArticle;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const resolved = await resolveArticle(pool, args.articleRef);
+    if (!resolved.ok) {
+      return emitMediaError(stdout, args.json, formatArticleResolveError(resolved), env, 2);
+    }
+
+    const article = resolved.article;
+    const updated = await unschedule(pool, article.id);
+    if (!updated) {
+      const reason =
+        article.status !== "scheduled"
+          ? `artykuł ma status=${article.status} (dozwolone wyłącznie scheduled)`
+          : "stan artykułu zmienił się równolegle";
+      return emitMediaError(
+        stdout,
+        args.json,
+        `Odmowa cofnięcia planu publikacji artykułu #${article.article_no}: ${reason}`,
+        env,
+        2
+      );
+    }
+
+    const summary = {
+      id: updated.id,
+      article_no: updated.article_no,
+      slug: updated.slug,
+      title: updated.title,
+      status: updated.status,
+      category_slug: updated.category_slug,
+      media_status: updated.media_status,
+      needs_human_check: updated.needs_human_check,
+      published_at: null,
+    };
+
+    if (args.json) {
+      stdout(JSON.stringify({ ok: true, command: "unschedule-article", article: summary }));
+    } else {
+      stdout(
+        `OK unschedule-article #${summary.article_no} (${summary.slug ?? "-"}) -> status=draft, published_at=NULL`
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function runListScheduled(
+  args: Extract<CliArgs, { command: "list-scheduled" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const listScheduled = deps.listScheduledArticles ?? listScheduledArticles;
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+    const rows = await listScheduled(pool, args.limit);
+    const items = rows.map(formatScheduledListItem);
+
+    if (args.json) {
+      stdout(JSON.stringify({ ok: true, command: "list-scheduled", count: items.length, items }));
+    } else if (items.length === 0) {
+      stdout("Brak zaplanowanych artykułów (status=scheduled).");
+    } else {
+      stdout(
+        items
+          .map(
+            (item) =>
+              `#${item.article_no} | UTC: ${item.published_at_utc ?? "-"} | Europe/Warsaw: ${item.published_at_warsaw ?? "-"} | ${item.category_slug ?? "-"} | ${item.slug ?? "-"} | ${item.title}`
+          )
+          .join("\n")
+      );
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+async function runPublishScheduled(
+  args: Extract<CliArgs, { command: "publish-scheduled" }>,
+  env: NodeJS.ProcessEnv,
+  stdout: (line: string) => void,
+  deps: CliDeps
+): Promise<number> {
+  const makePool = deps.createPool ?? createPool;
+  const listScheduled = deps.listScheduledArticles ?? listScheduledArticles;
+  const promote = deps.promoteDueScheduledArticles ?? promoteDueScheduledArticles;
+  const fetchBlocked = deps.fetchBlockedDueScheduledArticles ?? fetchBlockedDueScheduledArticles;
+  const sendTelegram = deps.sendTelegramMessage ?? sendTelegramMessage;
+  const now = (deps.now ?? (() => new Date()))();
+  let pool: Pool | null = null;
+
+  try {
+    const dbUrl = requireDbUrl(env);
+    pool = makePool(dbUrl);
+
+    if (args.dryRun) {
+      const [scheduledRows, blockedRows] = await Promise.all([
+        listScheduled(pool, MAX_SCHEDULED_LIMIT),
+        fetchBlocked(pool),
+      ]);
+      const blockedIds = new Set(blockedRows.map((row) => row.id));
+      const wouldPromote = scheduledRows
+        .filter((row) => {
+          if (blockedIds.has(row.id) || !row.published_at) return false;
+          const ts = new Date(row.published_at).getTime();
+          if (Number.isNaN(ts) || ts > now.getTime()) return false;
+          if (!row.slug || row.slug.trim().length === 0) return false;
+          if ((row.media_status ?? "ready") === "pending_media") return false;
+          if (row.needs_human_check) return false;
+          return true;
+        })
+        .map(formatScheduledListItem);
+      const blocked = blockedRows.map(formatBlockedScheduledItem);
+
+      if (args.json) {
+        stdout(
+          JSON.stringify({
+            ok: true,
+            command: "publish-scheduled",
+            dryRun: true,
+            wouldPromote,
+            blocked,
+          })
+        );
+      } else {
+        const lines = [
+          `DRY-RUN publish-scheduled: wouldPromote=${wouldPromote.length} blocked=${blocked.length}`,
+          ...wouldPromote.map(
+            (item) =>
+              `  [wouldPromote] #${item.article_no} | ${item.slug ?? "-"} | UTC: ${item.published_at_utc ?? "-"} | Europe/Warsaw: ${item.published_at_warsaw ?? "-"}`
+          ),
+          ...blocked.map(
+            (item) =>
+              `  [blocked] #${item.article_no} | ${item.slug ?? "-"} | powody: ${item.missing_reasons.join(", ")}`
+          ),
+        ];
+        stdout(lines.join("\n"));
+      }
+      return 0;
+    }
+
+    const promotedRows = await promote(pool);
+    const blockedRows = await fetchBlocked(pool);
+
+    const cachePurge: Array<{
+      id: string;
+      article_no: number;
+      slug: string | null;
+      attempted: boolean;
+      purged: boolean;
+      reason?: string;
+    }> = [];
+
+    for (const item of promotedRows) {
+      const purgeRes = await maybePurgePublishedArticleCache(
+        {
+          status: "published",
+          slug: item.slug,
+          categorySlug: item.category_slug,
+        },
+        env,
+        deps
+      );
+      cachePurge.push({
+        id: item.id,
+        article_no: item.article_no,
+        slug: item.slug,
+        ...purgeRes,
+      });
+    }
+
+    let telegramNotified = false;
+    let telegramSent = false;
+    if (promotedRows.length > 0 || blockedRows.length > 0) {
+      telegramNotified = true;
+      const text = formatScheduledPublishMessage({
+        promoted: promotedRows,
+        blocked: blockedRows,
+      });
+      try {
+        telegramSent = await sendTelegram(text, notifyDepsFromConfig(env));
+      } catch {
+        telegramSent = false;
+      }
+    }
+
+    const promoted = promotedRows.map(formatPromotedScheduledItem);
+    const blocked = blockedRows.map(formatBlockedScheduledItem);
+
+    if (args.json) {
+      stdout(
+        JSON.stringify({
+          ok: true,
+          command: "publish-scheduled",
+          dryRun: false,
+          promoted,
+          blocked,
+          cachePurge,
+          telegramNotified,
+          telegramSent,
+        })
+      );
+    } else if (promoted.length === 0 && blocked.length === 0) {
+      stdout("Brak zaplanowanych artykułów gotowych do publikacji.");
+    } else {
+      const purgeById = new Map(cachePurge.map((p) => [p.id, p]));
+      const lines = [
+        `OK publish-scheduled: promoted=${promoted.length} blocked=${blocked.length} telegram=${telegramNotified ? (telegramSent ? "sent" : "failed") : "skipped"}`,
+        ...promoted.map((item) => {
+          const p = purgeById.get(item.id);
+          const label = p ? formatCachePurgeLabel(p) : "skipped";
+          return `  [promoted] #${item.article_no} | ${item.slug ?? "-"} | cache_purge=${label}`;
+        }),
+        ...blocked.map(
+          (item) =>
+            `  [blocked] #${item.article_no} | ${item.slug ?? "-"} | powody: ${item.missing_reasons.join(", ")}`
+        ),
+      ];
+      stdout(lines.join("\n"));
+    }
+    return 0;
+  } catch (error) {
+    return emitMediaError(stdout, args.json, error, env, 1);
+  } finally {
+    await pool?.end();
+  }
+}
+
+const WARSAW_FORMATTER = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Europe/Warsaw",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+  timeZoneName: "shortOffset",
+});
+
+function formatDualTimestamp(value: Date | string | null): { utc: string; warsaw: string } | null {
+  if (value === null) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const parts = WARSAW_FORMATTER.formatToParts(date);
+  const pick = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((p) => p.type === type)?.value ?? "";
+  const rawHour = pick("hour");
+  const hour = rawHour === "24" ? "00" : rawHour;
+  const tzName = pick("timeZoneName");
+  return {
+    utc: date.toISOString(),
+    warsaw: `${pick("year")}-${pick("month")}-${pick("day")} ${hour}:${pick("minute")}:${pick("second")}${tzName ? ` ${tzName}` : ""}`,
+  };
+}
+
+function collectScheduleRefusalReasons(
+  article: Pick<ArticleForMediaRow, "status" | "slug" | "category_id" | "media_status" | "needs_human_check">
+): string[] {
+  const reasons: string[] = [];
+  if (article.status === "rejected" || article.status === "published") {
+    reasons.push(`status=${article.status}`);
+  }
+  if (!article.slug || article.slug.trim().length === 0) {
+    reasons.push("brak slug");
+  }
+  if (!article.category_id || article.category_id.trim().length === 0) {
+    reasons.push("brak category_id");
+  }
+  if ((article.media_status ?? "ready") === "pending_media") {
+    reasons.push("media_status=pending_media");
+  }
+  if (article.needs_human_check) {
+    reasons.push("needs_human_check=true");
+  }
+  if (reasons.length === 0) {
+    reasons.push("stan artykułu nie pozwala na zaplanowanie (możliwa równoległa zmiana)");
+  }
+  return reasons;
+}
+
+function formatScheduledListItem(row: ScheduledArticleRow) {
+  const dual = formatDualTimestamp(row.published_at);
+  return {
+    id: row.id,
+    article_no: row.article_no,
+    slug: row.slug,
+    title: row.title,
+    category_slug: row.category_slug,
+    media_status: row.media_status,
+    needs_human_check: row.needs_human_check,
+    published_at: dual?.utc ?? null,
+    published_at_utc: dual?.utc ?? null,
+    published_at_warsaw: dual?.warsaw ?? null,
+  };
+}
+
+function formatPromotedScheduledItem(row: PromotedScheduledArticleRow) {
+  const dual = formatDualTimestamp(row.published_at);
+  return {
+    id: row.id,
+    article_no: row.article_no,
+    slug: row.slug,
+    title: row.title,
+    category_slug: row.category_slug,
+    published_at: dual?.utc ?? null,
+    published_at_utc: dual?.utc ?? null,
+    published_at_warsaw: dual?.warsaw ?? null,
+  };
+}
+
+function formatBlockedScheduledItem(row: BlockedDueScheduledArticleRow) {
+  const dual = formatDualTimestamp(row.published_at);
+  return {
+    id: row.id,
+    article_no: row.article_no,
+    slug: row.slug,
+    title: row.title,
+    category_id: row.category_id,
+    category_slug: row.category_slug,
+    media_status: row.media_status,
+    needs_human_check: row.needs_human_check,
+    published_at: dual?.utc ?? null,
+    published_at_utc: dual?.utc ?? null,
+    published_at_warsaw: dual?.warsaw ?? null,
+    missing_reasons: row.missing_reasons,
+  };
+}
+
+function parseIsoWithTimezone(raw: string | undefined, flag: string): { raw: string; date: Date } {
+  const v = value(raw, flag).trim();
+  const match = ISO_WITH_TZ_RE.exec(v);
+  if (!match) {
+    throw new CliUsageError(
+      `${flag} musi być datą ISO-8601 z jawnym offsetem strefy czasowej (Z lub ±HH:MM), np. 2026-12-30T10:00:00+01:00`
+    );
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw new CliUsageError(`${flag} zawiera nieprawidłową datę lub godzinę`);
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    throw new CliUsageError(`${flag} zawiera nieistniejącą datę kalendarzową`);
+  }
+  if (match[8] !== "Z") {
+    const tzHour = Number(match[10]);
+    const tzMinute = Number(match[11]);
+    if (tzHour > 23 || tzMinute > 59) {
+      throw new CliUsageError(`${flag} zawiera nieprawidłowy offset strefy czasowej`);
+    }
+  }
+  const parsed = new Date(v);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new CliUsageError(`${flag} nie jest poprawną datą ISO-8601`);
+  }
+  return { raw: v, date: parsed };
+}
+
 async function resolveArticleWithCompat(
   pool: Pool,
   ref: string,
@@ -2327,7 +2979,13 @@ function validateArticleForMediaMutation(
   if (article.status === "published" && !opts.force) {
     return "Odmowa: artykuł jest już opublikowany (status=published); podaj jawnie --force";
   }
+  if (article.status === "scheduled" && !opts.force) {
+    return "Odmowa: artykuł jest zaplanowany do publikacji (status=scheduled); podaj jawnie --force";
+  }
   if (opts.publish) {
+    if (article.status === "scheduled") {
+      return "Odmowa: nie można użyć --publish na artykule ze status=scheduled (najpierw użyj unschedule-article)";
+    }
     if (!article.slug || article.slug.trim().length === 0) {
       return "Odmowa: publikacja (--publish) wymaga niepustego pola slug";
     }

@@ -3070,6 +3070,7 @@ describe("CLI media (MEDIA-6) — Cloudflare URL Cache Purge i maskowanie check-
       "https://kombain.pl/artykul/john-deere-9rx",
       "https://kombain.pl/",
       "https://kombain.pl/kategoria/inteligentne-maszyny-i-drony",
+      "https://kombain.pl/sitemap.xml",
     ];
     const env = {
       DIRECT_DATABASE_URL: "postgres://db/kombain",
@@ -3791,5 +3792,490 @@ describe("CLI media (MEDIA-7) — deterministyczny reconcile kind: 'media' w ext
     ).toBe(0);
     expect(updAll.mock.calls[0]![1].externalRefs).toEqual([EDITORIAL_VERIFIED, MANUAL_REF]);
     expect(JSON.parse(outAll.join("\n")).mediaExternalRefs).toEqual({ count: 0, added: 0, removed: 2 });
+  });
+});
+
+describe("SCHED-2: komendy CLI schedule-article, unschedule-article, list-scheduled, publish-scheduled oraz scheduled w media CLI", () => {
+  const FIXED_NOW = new Date("2026-12-29T18:00:00.000Z");
+
+  function makePool() {
+    return { end: vi.fn(async () => {}) };
+  }
+
+  it("parseArgs obsługuje nowe komendy, --status scheduled oraz odrzuca błędne daty ISO-8601", () => {
+    expect(parseArgs(["list-articles", "--status", "scheduled"])).toEqual({
+      command: "list-articles",
+      status: "scheduled",
+      limit: 20,
+      json: false,
+    });
+
+    const withZ = parseArgs(["schedule-article", "--article", "#14", "--at", "2026-12-30T10:00:00Z", "--json"]);
+    expect(withZ).toEqual({
+      command: "schedule-article",
+      articleRef: "#14",
+      atRaw: "2026-12-30T10:00:00Z",
+      at: new Date("2026-12-30T10:00:00.000Z"),
+      json: true,
+    });
+
+    const withOffset = parseArgs(["schedule-article", "--article", "moj-slug", "--at", "2026-12-30T11:00:00+01:00"]);
+    expect(withOffset).toEqual({
+      command: "schedule-article",
+      articleRef: "moj-slug",
+      atRaw: "2026-12-30T11:00:00+01:00",
+      at: new Date("2026-12-30T10:00:00.000Z"),
+      json: false,
+    });
+
+    expect(() =>
+      parseArgs(["schedule-article", "--article", "#14", "--at", "2026-12-30T10:00:00"])
+    ).toThrow(CliUsageError);
+    expect(() =>
+      parseArgs(["schedule-article", "--article", "#14", "--at", "2026-12-30T10:00:00+0100"])
+    ).toThrow(CliUsageError);
+    expect(() =>
+      parseArgs(["schedule-article", "--article", "#14", "--at", "2026-02-30T10:00:00Z"])
+    ).toThrow(CliUsageError);
+    expect(() =>
+      parseArgs(["schedule-article", "--article", "#14", "--at", "nie-data"])
+    ).toThrow(CliUsageError);
+
+    expect(parseArgs(["unschedule-article", "--article", "#14", "--json"])).toEqual({
+      command: "unschedule-article",
+      articleRef: "#14",
+      json: true,
+    });
+
+    expect(parseArgs(["list-scheduled", "--limit", "10", "--json"])).toEqual({
+      command: "list-scheduled",
+      limit: 10,
+      json: true,
+    });
+    expect(() => parseArgs(["list-scheduled", "--limit", "0"])).toThrow(CliUsageError);
+    expect(() => parseArgs(["list-scheduled", "--limit", "101"])).toThrow(CliUsageError);
+
+    expect(parseArgs(["publish-scheduled", "--dry-run", "--json"])).toEqual({
+      command: "publish-scheduled",
+      dryRun: true,
+      json: true,
+    });
+  });
+
+  it("schedule-article: sukces (UTC + Europe/Warsaw), odrzucenie przeszłości i odmowa dla niekompletnego artykułu", async () => {
+    const draftArticle = makeFullMediaArticle({ status: "draft", media_status: "ready", needs_human_check: false });
+    const outPast: string[] = [];
+    const pastCode = await runCli(
+      ["schedule-article", "--article", "#14", "--at", "2026-12-29T17:59:59Z", "--json"],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outPast.push(line),
+        now: () => FIXED_NOW,
+        createPool: makePool as unknown as typeof createPool,
+      }
+    );
+    expect(pastCode).toBe(2);
+    expect(JSON.parse(outPast.join("\n"))).toMatchObject({ ok: false, code: 2 });
+
+    const outNoTz: string[] = [];
+    const noTzCode = await runCli(
+      ["schedule-article", "--article", "#14", "--at", "2026-12-30T10:00:00", "--json"],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outNoTz.push(line),
+        now: () => FIXED_NOW,
+      }
+    );
+    expect(noTzCode).toBe(2);
+    expect(JSON.parse(outNoTz.join("\n"))).toMatchObject({ ok: false, code: 2 });
+
+    const outOk: string[] = [];
+    const scheduleMock = vi.fn(async () => ({
+      id: draftArticle.id,
+      article_no: draftArticle.article_no,
+      slug: draftArticle.slug,
+      title: draftArticle.title,
+      status: "scheduled" as const,
+      category_slug: "inteligentne-maszyny-i-drony",
+      media_status: "ready" as const,
+      needs_human_check: false,
+      published_at: new Date("2026-12-30T09:00:00.000Z"),
+    }));
+    const okCode = await runCli(
+      ["schedule-article", "--article", "#14", "--at", "2026-12-30T10:00:00+01:00", "--json"],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outOk.push(line),
+        now: () => FIXED_NOW,
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: draftArticle })),
+        scheduleArticle: scheduleMock,
+      }
+    );
+    expect(okCode).toBe(0);
+    expect(scheduleMock).toHaveBeenCalledTimes(1);
+    const okPayload = JSON.parse(outOk.join("\n"));
+    expect(okPayload.article.published_at_utc).toBe("2026-12-30T09:00:00.000Z");
+    expect(okPayload.article.published_at_warsaw).toContain("2026-12-30 10:00:00");
+    expect(okPayload.article.published_at_warsaw).toContain("GMT+1");
+
+    const incomplete = makeFullMediaArticle({
+      status: "draft",
+      slug: null,
+      media_status: "pending_media",
+      needs_human_check: true,
+    });
+    const outRefuse: string[] = [];
+    const refuseCode = await runCli(
+      ["schedule-article", "--article", "#14", "--at", "2026-12-30T10:00:00Z", "--json"],
+      {
+        env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+        stdout: (line) => outRefuse.push(line),
+        now: () => FIXED_NOW,
+        createPool: makePool as unknown as typeof createPool,
+        resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: incomplete })),
+        scheduleArticle: vi.fn(async () => null),
+      }
+    );
+    expect(refuseCode).toBe(2);
+    const refusePayload = JSON.parse(outRefuse.join("\n"));
+    expect(refusePayload.error).toContain("brak slug");
+    expect(refusePayload.error).toContain("pending_media");
+    expect(refusePayload.error).toContain("needs_human_check=true");
+  });
+
+  it("unschedule-article: sukces i odmowa dla statusu innego niż scheduled", async () => {
+    const scheduled = makeFullMediaArticle({ status: "scheduled", media_status: "ready" });
+    const outOk: string[] = [];
+    const okCode = await runCli(["unschedule-article", "--article", "#14", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outOk.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: scheduled })),
+      unscheduleArticle: vi.fn(async () => ({
+        id: scheduled.id,
+        article_no: scheduled.article_no,
+        slug: scheduled.slug,
+        title: scheduled.title,
+        status: "draft" as const,
+        category_slug: "inteligentne-maszyny-i-drony",
+        media_status: "ready" as const,
+        needs_human_check: false,
+        published_at: null,
+      })),
+    });
+    expect(okCode).toBe(0);
+    expect(JSON.parse(outOk.join("\n")).article).toMatchObject({ status: "draft", published_at: null });
+
+    const draft = makeFullMediaArticle({ status: "draft" });
+    const outRefuse: string[] = [];
+    const refuseCode = await runCli(["unschedule-article", "--article", "#14", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outRefuse.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: draft })),
+      unscheduleArticle: vi.fn(async () => null),
+    });
+    expect(refuseCode).toBe(2);
+    expect(JSON.parse(outRefuse.join("\n")).error).toContain("status=draft");
+  });
+
+  it("list-scheduled zwraca listę z limitem oraz czasem UTC i Europe/Warsaw", async () => {
+    const listMock = vi.fn(async () => [
+      {
+        id: SAMPLE_UUID,
+        article_no: 14,
+        slug: "john-deere-9rx",
+        title: "John Deere 9RX",
+        category_slug: "inteligentne-maszyny-i-drony",
+        media_status: "ready" as const,
+        needs_human_check: false,
+        published_at: new Date("2026-07-01T09:00:00.000Z"),
+      },
+    ]);
+    const out: string[] = [];
+    const code = await runCli(["list-scheduled", "--limit", "5", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => out.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      listScheduledArticles: listMock,
+    });
+    expect(code).toBe(0);
+    expect(listMock).toHaveBeenCalledWith(expect.anything(), 5);
+    const parsed = JSON.parse(out.join("\n"));
+    expect(parsed.count).toBe(1);
+    expect(parsed.items[0].published_at_utc).toBe("2026-07-01T09:00:00.000Z");
+    expect(parsed.items[0].published_at_warsaw).toContain("2026-07-01 11:00:00");
+    expect(parsed.items[0].published_at_warsaw).toContain("GMT+2");
+  });
+
+  it("publish-scheduled: --dry-run bez mutacji/purge/Telegram; normalny 0/0 cicho; promoted+blocked z purge /sitemap.xml i Telegramem", async () => {
+    const promoteMock = vi.fn();
+    const purgeMock = vi.fn(async (urls: string[]) => ({ attempted: true, purged: true, urls }));
+    const tgMock = vi.fn(async (_text: string) => true);
+
+    // 1. --dry-run
+    const outDry: string[] = [];
+    const dryCode = await runCli(["publish-scheduled", "--dry-run", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain", CF_ZONE_ID: "z", CF_CACHE_PURGE_TOKEN: "t" },
+      stdout: (line) => outDry.push(line),
+      now: () => FIXED_NOW,
+      createPool: makePool as unknown as typeof createPool,
+      listScheduledArticles: vi.fn(async () => [
+        {
+          id: "due-ok",
+          article_no: 10,
+          slug: "due-ok",
+          title: "Gotowy",
+          category_slug: "agroenergetyka",
+          media_status: "ready" as const,
+          needs_human_check: false,
+          published_at: new Date("2026-12-29T17:55:00.000Z"),
+        },
+        {
+          id: "future-ok",
+          article_no: 11,
+          slug: "future-ok",
+          title: "Przyszły",
+          category_slug: "agroenergetyka",
+          media_status: "ready" as const,
+          needs_human_check: false,
+          published_at: new Date("2026-12-30T10:00:00.000Z"),
+        },
+      ]),
+      fetchBlockedDueScheduledArticles: vi.fn(async () => [
+        {
+          id: "due-blocked",
+          article_no: 12,
+          slug: null,
+          title: "Zablokowany",
+          category_id: "cat-1",
+          category_slug: "agroenergetyka",
+          media_status: "pending_media" as const,
+          needs_human_check: true,
+          published_at: new Date("2026-12-29T17:50:00.000Z"),
+          missing_reasons: ["slug", "pending_media", "needs_human_check"],
+        },
+      ]),
+      promoteDueScheduledArticles: promoteMock,
+      purgeCache: purgeMock,
+      sendTelegramMessage: tgMock,
+    });
+    expect(dryCode).toBe(0);
+    expect(promoteMock).not.toHaveBeenCalled();
+    expect(purgeMock).not.toHaveBeenCalled();
+    expect(tgMock).not.toHaveBeenCalled();
+    const dryPayload = JSON.parse(outDry.join("\n"));
+    expect(dryPayload.dryRun).toBe(true);
+    expect(dryPayload.wouldPromote.map((x: { id: string }) => x.id)).toEqual(["due-ok"]);
+    expect(dryPayload.blocked.map((x: { id: string }) => x.id)).toEqual(["due-blocked"]);
+
+    // 2. Normalny 0/0 — całkowicie cicho
+    const outEmpty: string[] = [];
+    const emptyCode = await runCli(["publish-scheduled", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outEmpty.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      promoteDueScheduledArticles: vi.fn(async () => []),
+      fetchBlockedDueScheduledArticles: vi.fn(async () => []),
+      purgeCache: purgeMock,
+      sendTelegramMessage: tgMock,
+    });
+    expect(emptyCode).toBe(0);
+    expect(purgeMock).not.toHaveBeenCalled();
+    expect(tgMock).not.toHaveBeenCalled();
+    expect(JSON.parse(outEmpty.join("\n")).telegramNotified).toBe(false);
+
+    // 3. Promoted > 0 — purge (w tym /sitemap.xml) + Telegram
+    const tgFailMock = vi.fn(async () => {
+      throw new Error("telegram down");
+    });
+    const outPromoted: string[] = [];
+    const promotedCode = await runCli(["publish-scheduled", "--json"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://db/kombain",
+        CF_ZONE_ID: "zone-1",
+        CF_CACHE_PURGE_TOKEN: "tok-1",
+        TELEGRAM_BOT_TOKEN: "bot",
+        TELEGRAM_CHAT_ID: "chat",
+      },
+      stdout: (line) => outPromoted.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      promoteDueScheduledArticles: vi.fn(async () => [
+        {
+          id: "p1",
+          article_no: 21,
+          slug: "nowy-robot",
+          title: "Nowy robot",
+          category_slug: "ai-i-automatyzacja",
+          published_at: new Date("2026-12-29T17:55:00.000Z"),
+        },
+      ]),
+      fetchBlockedDueScheduledArticles: vi.fn(async () => []),
+      purgeCache: purgeMock,
+      sendTelegramMessage: tgFailMock,
+    });
+    expect(promotedCode).toBe(0);
+    expect(purgeMock).toHaveBeenCalledWith(
+      [
+        "https://kombain.pl/artykul/nowy-robot",
+        "https://kombain.pl/",
+        "https://kombain.pl/kategoria/ai-i-automatyzacja",
+        "https://kombain.pl/sitemap.xml",
+      ],
+      { zoneId: "zone-1", apiToken: "tok-1" }
+    );
+    expect(tgFailMock).toHaveBeenCalledTimes(1);
+    const promotedPayload = JSON.parse(outPromoted.join("\n"));
+    expect(promotedPayload.promoted).toHaveLength(1);
+    expect(promotedPayload.telegramNotified).toBe(true);
+    expect(promotedPayload.telegramSent).toBe(false);
+
+    // 4. Tylko blocked > 0 — wysyła Telegram bez purge
+    purgeMock.mockClear();
+    const outBlocked: string[] = [];
+    const blockedCode = await runCli(["publish-scheduled", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outBlocked.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      promoteDueScheduledArticles: vi.fn(async () => []),
+      fetchBlockedDueScheduledArticles: vi.fn(async () => [
+        {
+          id: "b1",
+          article_no: 22,
+          slug: "zablokowany",
+          title: "Zablokowany",
+          category_id: "cat-1",
+          category_slug: "agroenergetyka",
+          media_status: "pending_media" as const,
+          needs_human_check: false,
+          published_at: new Date("2026-12-29T17:50:00.000Z"),
+          missing_reasons: ["pending_media"],
+        },
+      ]),
+      purgeCache: purgeMock,
+      sendTelegramMessage: tgMock,
+    });
+    expect(blockedCode).toBe(0);
+    expect(purgeMock).not.toHaveBeenCalled();
+    expect(tgMock).toHaveBeenCalledTimes(1);
+    expect(tgMock.mock.calls[0]![0]).toContain("pending_media");
+  });
+
+  it("list-articles --status scheduled przekazuje filtr status=scheduled", async () => {
+    const listMock = vi.fn(async () => []);
+    const out: string[] = [];
+    const code = await runCli(["list-articles", "--status", "scheduled", "--json"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => out.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      listArticlesForMedia: listMock,
+    });
+    expect(code).toBe(0);
+    expect(listMock).toHaveBeenCalledWith(expect.anything(), {
+      status: "scheduled",
+      limit: 20,
+      search: undefined,
+    });
+  });
+
+  it("mutacja mediów na artykule status=scheduled wymaga --force, blokuje --publish, zachowuje status/published_at i NIE wyzwala purge", async () => {
+    const scheduledAt = new Date("2026-12-30T10:00:00.000Z");
+    const scheduledArticle = makeFullMediaArticle({
+      status: "scheduled",
+      published_at: scheduledAt,
+      media_status: "ready",
+    });
+    const fetchMock = vi.fn(async () => Buffer.from("img"));
+    const optimizeMock = vi.fn(async () => ({
+      buffer: Buffer.from("webp"),
+      width: 1200,
+      height: 675,
+      bytes: 70_000,
+      quality: 80,
+      contentHash8: "deadbeef",
+    }));
+    const uploadMock = vi.fn(async () => ({
+      key: "articles/john-deere-9rx-deadbeef.webp",
+      url: "https://media.kombain.pl/articles/john-deere-9rx-deadbeef.webp",
+      contentHash8: "deadbeef",
+    }));
+    const purgeMock = vi.fn(async (urls: string[]) => ({ attempted: true, purged: true, urls }));
+
+    const baseArgs = [
+      "attach-media",
+      "--article",
+      "#14",
+      "--image-url",
+      "https://press.deere.com/photo.jpg",
+      "--attribution",
+      "Fot. John Deere",
+      "--source-page-url",
+      "https://press.deere.com/news",
+      "--json",
+    ];
+
+    // Bez --force → exit 2, zero sieci
+    const outNoForce: string[] = [];
+    const noForceCode = await runCli(baseArgs, {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outNoForce.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: scheduledArticle })),
+      fetchExternalImageBuffer: fetchMock,
+      purgeCache: purgeMock,
+    });
+    expect(noForceCode).toBe(2);
+    expect(JSON.parse(outNoForce.join("\n")).error).toContain("status=scheduled");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Z --publish → exit 2 (nie można przedwcześnie publikować)
+    const outPublish: string[] = [];
+    const publishCode = await runCli([...baseArgs, "--force", "--publish"], {
+      env: { DIRECT_DATABASE_URL: "postgres://db/kombain" },
+      stdout: (line) => outPublish.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: scheduledArticle })),
+      fetchExternalImageBuffer: fetchMock,
+      purgeCache: purgeMock,
+    });
+    expect(publishCode).toBe(2);
+    expect(JSON.parse(outPublish.join("\n")).error).toContain("--publish");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Z --force (bez --publish) → sukces, zachowuje status=scheduled i published_at, bez Cloudflare purge
+    const updMock = vi.fn(async (_db: unknown, _input: UpdateArticleMediaContentInput) =>
+      makeUpdatedContentRow(scheduledArticle, {
+        status: "scheduled",
+        published_at: scheduledAt,
+      })
+    );
+    const outForced: string[] = [];
+    const forcedCode = await runCli([...baseArgs, "--force"], {
+      env: {
+        DIRECT_DATABASE_URL: "postgres://db/kombain",
+        CF_ZONE_ID: "zone-1",
+        CF_CACHE_PURGE_TOKEN: "tok-1",
+      },
+      stdout: (line) => outForced.push(line),
+      createPool: makePool as unknown as typeof createPool,
+      resolveArticleForMedia: vi.fn(async () => ({ ok: true as const, article: scheduledArticle })),
+      fetchExternalImageBuffer: fetchMock,
+      optimizePressImageWebp: optimizeMock,
+      uploadOptimizedCoverToR2: uploadMock,
+      updateArticleMediaContent: updMock,
+      purgeCache: purgeMock,
+    });
+    expect(forcedCode).toBe(0);
+    expect(updMock.mock.calls[0]![1].publish).toBe(false);
+    expect(purgeMock).not.toHaveBeenCalled();
+    const forcedPayload = JSON.parse(outForced.join("\n"));
+    expect(forcedPayload.article.status).toBe("scheduled");
+    expect(forcedPayload.article.published_at).toBe(scheduledAt.toISOString());
+    expect(forcedPayload.cachePurge).toEqual({
+      attempted: false,
+      purged: false,
+      reason: "not_published",
+    });
   });
 });
