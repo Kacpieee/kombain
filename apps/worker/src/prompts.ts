@@ -9,6 +9,29 @@ export const CATEGORIES = [
   "Biznes AgTech i Prawo",
 ] as const;
 
+export const CATEGORY_SLUGS: Record<(typeof CATEGORIES)[number], string> = {
+  "AI i Automatyzacja": "ai-i-automatyzacja",
+  "Rolnictwo Precyzyjne": "rolnictwo-precyzyjne",
+  "Inteligentne Maszyny i Drony": "inteligentne-maszyny-i-drony",
+  "Biotechnologia i Nauka": "biotechnologia-i-nauka",
+  "Agroenergetyka": "agroenergetyka",
+  "Biznes AgTech i Prawo": "biznes-agtech-i-prawo",
+};
+
+/** Rozwiązuje slug (np. `agroenergetyka`) lub pełną nazwę kategorii; odporne na spacje i wielkość liter. */
+export function resolveCategoryInput(input: string): (typeof CATEGORIES)[number] | null {
+  if (typeof input !== "string") return null;
+  const normalized = input.trim().toLocaleLowerCase("pl");
+  if (!normalized) return null;
+  return (
+    CATEGORIES.find(
+      (category) =>
+        CATEGORY_SLUGS[category] === normalized ||
+        category.toLocaleLowerCase("pl") === normalized
+    ) ?? null
+  );
+}
+
 export const GatekeeperSchema = z.object({
   is_duplicate: z.boolean(),
   is_relevant: z.boolean(),

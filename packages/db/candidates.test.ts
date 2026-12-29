@@ -3,12 +3,14 @@ import { describe, expect, it } from "vitest";
 import type { QueryResult, QueryResultRow } from "pg";
 import type { Queryable } from "./queries.js";
 import {
+  countNewCandidates,
   expireStaleCandidates,
   fetchClusterCandidates,
   fetchNewCandidates,
   fetchRecentClusters,
   fetchTopScoredCandidates,
   pruneTerminalCandidates,
+  requeueCandidateWithCategory,
   resetStaleProcessingCandidates,
   saveCandidateScores,
   updateCandidateStatus,
@@ -97,7 +99,7 @@ describe("candidates: parametryzacja i sanityzacja wejść", () => {
     expect(pubDates[2]).toBeInstanceOf(Date);
   });
 
-  it("fetchNewCandidates: kolejność wg priorytetu źródła, LEFT JOIN, LIMIT $1", async () => {
+  it("fetchNewCandidates: kolejność wg priorytetu źródła, LEFT JOIN, filtr sourceId przed LIMIT $1", async () => {
     const { db, calls } = makeDb();
     await fetchNewCandidates(db);
 
@@ -105,9 +107,14 @@ describe("candidates: parametryzacja i sanityzacja wejść", () => {
     expect(sql).toContain("LEFT JOIN sources s ON s.id = c.source_id");
     expect(sql).toContain("COALESCE(s.priority, 5) AS source_priority");
     expect(sql).toContain("WHERE c.status = 'new'");
+    expect(sql).toContain("AND ($2::uuid IS NULL OR c.source_id = $2::uuid)");
     expect(sql).toContain("ORDER BY COALESCE(s.priority, 5) DESC");
     expect(sql).toContain("LIMIT $1");
-    expect(calls[0]?.values).toEqual([100]);
+    expect(calls[0]?.values).toEqual([100, null]);
+
+    const filtered = makeDb();
+    await fetchNewCandidates(filtered.db, 25, { sourceId: " 00000000-0000-0000-0000-000000000001 " });
+    expect(filtered.calls[0]?.values).toEqual([25, "00000000-0000-0000-0000-000000000001"]);
   });
 
   it("fetchNewCandidates: limit klamrowany 1..500 z fallbackiem 100", async () => {
@@ -122,8 +129,23 @@ describe("candidates: parametryzacja i sanityzacja wejść", () => {
     for (const [input, expected] of cases) {
       const { db, calls } = makeDb();
       await fetchNewCandidates(db, input);
-      expect(calls[0]?.values).toEqual([expected]);
+      expect(calls[0]?.values).toEqual([expected, null]);
     }
+  });
+
+  it("countNewCandidates: liczy kandydatów 'new' z opcjonalnym sourceId", async () => {
+    const { db, calls } = makeDb([{ count: "7" }]);
+    await expect(countNewCandidates(db)).resolves.toBe(7);
+    expect(calls[0]?.sql).toContain("WHERE status = 'new'");
+    expect(calls[0]?.sql).toContain("($1::uuid IS NULL OR source_id = $1::uuid)");
+    expect(calls[0]?.values).toEqual([null]);
+
+    const filtered = makeDb([{ count: "2" }]);
+    await expect(countNewCandidates(filtered.db, { sourceId: "00000000-0000-0000-0000-000000000001" })).resolves.toBe(2);
+    expect(filtered.calls[0]?.values).toEqual(["00000000-0000-0000-0000-000000000001"]);
+
+    const invalid = makeDb([{ count: "abc" }]);
+    await expect(countNewCandidates(invalid.db)).resolves.toBe(0);
   });
 
   it("saveCandidateScores: pusta tablica nie odpytuje bazy", async () => {
@@ -178,15 +200,24 @@ describe("candidates: parametryzacja i sanityzacja wejść", () => {
     expect((calls[0]?.values?.[4] as string[])[0]).toHaveLength(120);
   });
 
-  it("fetchTopScoredCandidates: DISTINCT ON per klaster + wykluczenie done/processing", async () => {
+  it("fetchTopScoredCandidates: DISTINCT ON per klaster + filtry sourceId/category przed LIMIT", async () => {
     const { db, calls } = makeDb();
     await fetchTopScoredCandidates(db);
 
     const sql = calls[0]?.sql ?? "";
     expect(sql).toContain("DISTINCT ON (COALESCE(c.cluster_key, c.id::text))");
+    expect(sql).toContain("AND ($2::uuid IS NULL OR c.source_id = $2::uuid)");
+    expect(sql).toContain("AND ($3::varchar IS NULL OR c.category = $3::varchar)");
     expect(sql).toContain("c2.status IN ('done', 'processing')");
     expect(sql).toContain("LIMIT $1");
-    expect(calls[0]?.values).toEqual([10]);
+    expect(calls[0]?.values).toEqual([10, null, null]);
+
+    const filtered = makeDb();
+    await fetchTopScoredCandidates(filtered.db, 5, {
+      sourceId: "00000000-0000-0000-0000-000000000002",
+      category: " Agroenergetyka ",
+    });
+    expect(filtered.calls[0]?.values).toEqual([5, "00000000-0000-0000-0000-000000000002", "Agroenergetyka"]);
   });
 
   it("fetchTopScoredCandidates: limit klamrowany 1..100 z fallbackiem 10", async () => {
@@ -199,7 +230,7 @@ describe("candidates: parametryzacja i sanityzacja wejść", () => {
     for (const [input, expected] of cases) {
       const { db, calls } = makeDb();
       await fetchTopScoredCandidates(db, input);
-      expect(calls[0]?.values).toEqual([expected]);
+      expect(calls[0]?.values).toEqual([expected, null, null]);
     }
   });
 
@@ -209,17 +240,22 @@ describe("candidates: parametryzacja i sanityzacja wejść", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("fetchClusterCandidates: normalizuje klaster i klamruje limit 1..20", async () => {
+  it("fetchClusterCandidates: normalizuje klaster, klamruje limit 1..20 i przekazuje sourceId (bez filtra kategorii)", async () => {
     const { db, calls } = makeDb();
     await fetchClusterCandidates(db, "  Agri-PV  ", 9999);
 
     const sql = calls[0]?.sql ?? "";
-    expect(sql).toContain("WHERE c.cluster_key = $1 AND c.status = 'scored'");
-    expect(calls[0]?.values).toEqual(["agri-pv", 20]);
+    expect(sql).toContain("WHERE c.cluster_key = $1");
+    expect(sql).toContain("AND c.status = 'scored'");
+    expect(sql).toContain("AND ($3::uuid IS NULL OR c.source_id = $3::uuid)");
+    expect(sql).not.toContain("c.category =");
+    expect(calls[0]?.values).toEqual(["agri-pv", 20, null]);
 
     const fallback = makeDb();
-    await fetchClusterCandidates(fallback.db, "agri-pv", Number.NaN);
-    expect(fallback.calls[0]?.values).toEqual(["agri-pv", 3]);
+    await fetchClusterCandidates(fallback.db, "agri-pv", Number.NaN, {
+      sourceId: "00000000-0000-0000-0000-000000000003",
+    });
+    expect(fallback.calls[0]?.values).toEqual(["agri-pv", 3, "00000000-0000-0000-0000-000000000003"]);
   });
 
   it("fetchRecentClusters: zwraca klucze klastrów z parametryzowanym oknem czasu i limitem", async () => {
@@ -276,6 +312,19 @@ describe("candidates: parametryzacja i sanityzacja wejść", () => {
     await updateCandidateStatus(byUrls.db, { urls: ["https://a.pl/1", "https://a.pl/1"] }, "done");
     expect(byUrls.calls[0]?.sql).toContain("WHERE source_url = ANY($2::text[])");
     expect(byUrls.calls[0]?.values).toEqual(["done", ["https://a.pl/1"]]);
+  });
+
+  it("requeueCandidateWithCategory: guard processing/scored, puste wejście nie odpytuje DB", async () => {
+    const empty = makeDb();
+    await expect(requeueCandidateWithCategory(empty.db, " ", "Agroenergetyka")).resolves.toBe(0);
+    await expect(requeueCandidateWithCategory(empty.db, "c1", " ")).resolves.toBe(0);
+    expect(empty.calls).toHaveLength(0);
+
+    const { db, calls } = makeDb([{ id: "c1" }]);
+    await expect(requeueCandidateWithCategory(db, "c1", " Agroenergetyka ")).resolves.toBe(1);
+    expect(calls[0]?.sql).toContain("SET category = $2::varchar, status = 'scored'");
+    expect(calls[0]?.sql).toContain("WHERE id = $1::uuid AND status IN ('processing', 'scored')");
+    expect(calls[0]?.values).toEqual(["c1", "Agroenergetyka"]);
   });
 
   it("resetStaleProcessingCandidates: klamruje minuty i odzyskuje 'processing'", async () => {

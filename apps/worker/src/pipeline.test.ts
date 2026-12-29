@@ -1807,4 +1807,25 @@ describe("processArticle — needs_real_photo / pending_media (MEDIA-2)", () => 
     );
     expect(editorErrOutcome).toMatchObject({ status: "draft", mediaStatus: null });
   });
+
+  it("targetCategory mismatch po Bramkarzu → dropped/category_mismatch bez research/Redaktora/media/save/reject", async () => {
+    const deps = base({
+      targetCategory: "Agroenergetyka",
+      additionalCandidates: [{ sourceId: "s2", originalTitle: "Dodatek", sourceUrl: "https://example.com/extra" }],
+    });
+    const result = await processArticle(POOL, CANDIDATE, deps);
+
+    expect(result).toEqual({
+      status: "dropped",
+      reason: "category_mismatch",
+      actualCategory: "Inteligentne Maszyny i Drony",
+    });
+    expect(deps.scrape).toHaveBeenCalledTimes(1);
+    expect(deps.research).not.toHaveBeenCalled();
+    expect(deps.synthesize).not.toHaveBeenCalled();
+    expect(deps.review).not.toHaveBeenCalled();
+    expect(deps.media).not.toHaveBeenCalled();
+    expect(deps.save).not.toHaveBeenCalled();
+    expect(deps.reject).not.toHaveBeenCalled();
+  });
 });

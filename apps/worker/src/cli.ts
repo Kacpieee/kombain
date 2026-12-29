@@ -23,12 +23,14 @@ import type {
 import type { Pool } from "pg";
 import {
   CATEGORIES,
+  CATEGORY_SLUGS,
   buildEditorPrompt,
   buildGatekeeperPrompt,
   buildR1Prompt,
   buildR2Prompt,
   buildR3Prompt,
   buildTriagePrompt,
+  resolveCategoryInput,
 } from "./prompts.js";
 import type { Category, EditorOut } from "./prompts.js";
 import { loadConfig } from "./config.js";
@@ -134,6 +136,7 @@ export type CliArgs =
       limit?: number;
       maxLinks?: number;
       sourceId?: string;
+      category?: Category;
       url?: string;
       runId?: string;
       trigger: RunTrigger;
@@ -233,6 +236,16 @@ export function parseArgs(argv: string[]): CliArgs {
         case "--source-id":
           args.sourceId = value(rest[++i], "--source-id");
           break;
+        case "--category": {
+          const raw = value(rest[++i], "--category");
+          const resolved = resolveCategoryInput(raw);
+          if (!resolved) {
+            const allowed = CATEGORIES.map((category) => `${CATEGORY_SLUGS[category]} | "${category}"`).join(", ");
+            throw new CliUsageError(`Nieznana kategoria --category: ${raw} (dozwolone: ${allowed})`);
+          }
+          args.category = resolved;
+          break;
+        }
         case "--url":
           args.url = value(rest[++i], "--url");
           break;
@@ -263,6 +276,9 @@ export function parseArgs(argv: string[]): CliArgs {
         default:
           throw new CliUsageError(`Nieznana flaga: ${flag}`);
       }
+    }
+    if (args.category && args.url) {
+      throw new CliUsageError("Nie można łączyć flag --category i --url");
     }
     return args;
   }
@@ -843,6 +859,7 @@ export function buildRunOptions(
     options: {
       dryRun: args.dryRun,
       sourceId: args.sourceId,
+      ...(args.category ? { category: args.category } : {}),
       url: args.url,
       maxLinks: args.maxLinks ?? config.MAX_LINKS_PER_SOURCE,
       maxProcessed: args.dryRun ? limit : undefined,
@@ -868,7 +885,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     stdout(
       [
         "Użycie:",
-        "  run [--dry-run] [--limit 1..2] [--max-links 1..15] [--source-id UUID] [--url URL] [--run-id ID] [--trigger cron|zeroclaw|manual] [--notify-mode telegram|webhook|both|auto] [--json]",
+        "  run [--dry-run] [--limit 1..2] [--max-links 1..15] [--source-id UUID] [--category SLUG|NAZWA] [--url URL] [--run-id ID] [--trigger cron|zeroclaw|manual] [--notify-mode telegram|webhook|both|auto] [--json]",
         "  preview-prompt --kind gate|editor|r1|r2|r3|triage [--category ...] [--title ...] [--text-file PATH]",
         "  check-env [--json]",
         "  list-pending-media [--limit 1..50] [--json]",

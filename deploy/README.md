@@ -461,10 +461,14 @@ docker compose -f deploy/worker.compose.yml run --rm worker bun src/cli.ts run -
 
 # 4. Dry-run na źródłach, max 1 artykuł
 docker compose -f deploy/worker.compose.yml run --rm worker bun src/cli.ts run --dry-run --limit 1
+
+# 5. Uruchomienie dla pojedynczej kategorii (slug lub pełna nazwa; nie łączy się z --url)
+docker compose -f deploy/worker.compose.yml run --rm worker bun src/cli.ts run --category agroenergetyka --limit 1
 ```
 
 Semantyka:
 - `--dry-run` — scrape + Bramkarz + Redaktor + review, **bez** media i bez `saveArticle`/`rejectArticle`; wynik `wouldBe: published|draft|rejected`.
+- `--category <slug|nazwa>` — filtruje kolejkę `candidates` po kategorii w SQL przed `LIMIT` (akceptuje slug np. `agroenergetyka` lub pełną nazwę z `CATEGORIES`, odporne na spacje na brzegach i wielkość liter). Przy niezgodności decyzji Bramkarza z docelową kategorią lider dostaje poprawioną `category`, a lider i dodatki klastra cicho wracają do `status='scored'` (bez zapisu do `articles` i bez zużycia budżetu publikacji). Gdy brak kandydatów `scored` w tej kategorii, logowany jest event `category_queue_empty` z licznikiem pozostałych `status='new'`. W trybie `--dry-run --category` interwały źródeł (`isSourceDue`) pozostają respektowane (event `dry_run_category_sources`). Nie można łączyć `--category` z `--url` (`exit 2`).
 - `--url` — pojedynczy link, pomija ingestion (najtańszy test). Bez `--dry-run` wykona normalny zapis z `source_id = NULL` (CLI ostrzega).
 - Dry-run **nie podgląda** URL-i już zapisanych w DB — dedup zwróci `dropped/url_duplicate` przed scrapem.
 - `--limit` — 1..2 (limit publikacji; w dry-run limit przetworzonych), `--max-links` 1..15.

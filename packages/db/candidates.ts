@@ -45,6 +45,19 @@ export interface CandidateScoreInput {
 
 export type CandidateSelector = { ids: string[] } | { urls: string[] };
 
+export interface FetchNewCandidatesOptions {
+  sourceId?: string | null;
+}
+
+export interface FetchTopScoredCandidatesOptions {
+  sourceId?: string | null;
+  category?: string | null;
+}
+
+export interface FetchClusterCandidatesOptions {
+  sourceId?: string | null;
+}
+
 const MAX_TITLE_LENGTH = 500;
 const MAX_SNIPPET_LENGTH = 2000;
 const MAX_REASON_LENGTH = 1000;
@@ -146,7 +159,11 @@ export async function upsertCandidates(db: Queryable, items: CandidateInput[]): 
 }
 
 /** Kolejka do scoringu: najpierw priorytet źródła, potem świeżość materiału. */
-export async function fetchNewCandidates(db: Queryable, limit = 100): Promise<ScoredCandidateRow[]> {
+export async function fetchNewCandidates(
+  db: Queryable,
+  limit = 100,
+  options: FetchNewCandidatesOptions = {}
+): Promise<ScoredCandidateRow[]> {
   const safeLimit = clampLimit(limit, 100, 1, 500);
   const { rows } = await db.query<ScoredCandidateRow>(
     `SELECT c.id, c.source_id, c.source_url, c.original_title, c.snippet, c.pub_date, c.status, c.score,
@@ -155,11 +172,28 @@ export async function fetchNewCandidates(db: Queryable, limit = 100): Promise<Sc
      FROM candidates c
      LEFT JOIN sources s ON s.id = c.source_id
      WHERE c.status = 'new'
+       AND ($2::uuid IS NULL OR c.source_id = $2::uuid)
      ORDER BY COALESCE(s.priority, 5) DESC, c.pub_date DESC NULLS LAST, c.created_at DESC
      LIMIT $1`,
-    [safeLimit]
+    [safeLimit, normalizeUuid(options.sourceId)]
   );
   return rows;
+}
+
+/** Liczba kandydatów oczekujących na triage (`status = 'new'`). */
+export async function countNewCandidates(
+  db: Queryable,
+  options: FetchNewCandidatesOptions = {}
+): Promise<number> {
+  const { rows } = await db.query<{ count: string }>(
+    `SELECT COUNT(*)::text AS count
+     FROM candidates
+     WHERE status = 'new'
+       AND ($1::uuid IS NULL OR source_id = $1::uuid)`,
+    [normalizeUuid(options.sourceId)]
+  );
+  const parsed = Number.parseInt(rows[0]?.count ?? "0", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 /**
@@ -211,7 +245,11 @@ export async function saveCandidateScores(db: Queryable, scores: CandidateScoreI
  * Najlepsi kandydaci do pipeline'u: max 1 reprezentant na klaster, z pominięciem klastrów,
  * które już mają temat w `processing`/`done` (nie płacimy drugi raz za ten sam temat).
  */
-export async function fetchTopScoredCandidates(db: Queryable, limit = 10): Promise<ScoredCandidateRow[]> {
+export async function fetchTopScoredCandidates(
+  db: Queryable,
+  limit = 10,
+  options: FetchTopScoredCandidatesOptions = {}
+): Promise<ScoredCandidateRow[]> {
   const safeLimit = clampLimit(limit, 10, 1, 100);
   const { rows } = await db.query<ScoredCandidateRow>(
     `SELECT ranked.id, ranked.source_id, ranked.source_url, ranked.original_title, ranked.snippet,
@@ -225,6 +263,8 @@ export async function fetchTopScoredCandidates(db: Queryable, limit = 10): Promi
        FROM candidates c
        LEFT JOIN sources s ON s.id = c.source_id
        WHERE c.status = 'scored'
+         AND ($2::uuid IS NULL OR c.source_id = $2::uuid)
+         AND ($3::varchar IS NULL OR c.category = $3::varchar)
          AND NOT EXISTS (
            SELECT 1 FROM candidates c2
            WHERE c2.cluster_key IS NOT NULL
@@ -242,7 +282,7 @@ export async function fetchTopScoredCandidates(db: Queryable, limit = 10): Promi
               ranked.pub_date DESC NULLS LAST,
               ranked.created_at DESC
      LIMIT $1`,
-    [safeLimit]
+    [safeLimit, normalizeUuid(options.sourceId), normalizeText(options.category, MAX_CATEGORY_LENGTH)]
   );
   return rows;
 }
@@ -251,7 +291,8 @@ export async function fetchTopScoredCandidates(db: Queryable, limit = 10): Promi
 export async function fetchClusterCandidates(
   db: Queryable,
   clusterKey: string,
-  limit = 3
+  limit = 3,
+  options: FetchClusterCandidatesOptions = {}
 ): Promise<ScoredCandidateRow[]> {
   const key = normalizeClusterKey(clusterKey);
   if (!key) return [];
@@ -262,10 +303,12 @@ export async function fetchClusterCandidates(
             COALESCE(s.priority, 5) AS source_priority
      FROM candidates c
      LEFT JOIN sources s ON s.id = c.source_id
-     WHERE c.cluster_key = $1 AND c.status = 'scored'
+     WHERE c.cluster_key = $1
+       AND c.status = 'scored'
+       AND ($3::uuid IS NULL OR c.source_id = $3::uuid)
      ORDER BY c.score DESC NULLS LAST, COALESCE(s.priority, 5) DESC, c.pub_date DESC NULLS LAST, c.created_at DESC
      LIMIT $2`,
-    [key, safeLimit]
+    [key, safeLimit, normalizeUuid(options.sourceId)]
   );
   return rows;
 }
@@ -312,6 +355,27 @@ export async function updateCandidateStatus(
   const result = await db.query(
     `UPDATE candidates SET status = $1::varchar, updated_at = NOW() WHERE source_url = ANY($2::text[])`,
     [status, urls]
+  );
+  return result.rowCount ?? 0;
+}
+
+/**
+ * Cicha korekta po Bramkarzu: aktualizuje kategorię kandydata i cofa go do `scored`
+ * (guard `processing`/`scored`, żeby nie wskrzesić `done`/`rejected`/`skipped`).
+ */
+export async function requeueCandidateWithCategory(
+  db: Queryable,
+  id: string,
+  actualCategory: string
+): Promise<number> {
+  const normalizedId = normalizeUuid(id);
+  const category = normalizeText(actualCategory, MAX_CATEGORY_LENGTH);
+  if (!normalizedId || !category) return 0;
+  const result = await db.query(
+    `UPDATE candidates
+     SET category = $2::varchar, status = 'scored', updated_at = NOW()
+     WHERE id = $1::uuid AND status IN ('processing', 'scored')`,
+    [normalizedId, category]
   );
   return result.rowCount ?? 0;
 }

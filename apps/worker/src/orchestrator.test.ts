@@ -100,11 +100,14 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
 
   const strip = ({ order: _order, ...row }: FakeCandidateRow): ScoredCandidateRow => row;
 
-  const fetchNewCandidates: Dep<"fetchNewCandidates"> = async (_db, limit = 100) =>
+  const fetchNewCandidates: Dep<"fetchNewCandidates"> = async (_db, limit = 100, options) =>
     rows
-      .filter((row) => row.status === "new")
+      .filter((row) => row.status === "new" && (!options?.sourceId || row.source_id === options.sourceId))
       .slice(0, limit)
       .map(strip);
+
+  const countNewCandidates: Dep<"countNewCandidates"> = async (_db, options) =>
+    rows.filter((row) => row.status === "new" && (!options?.sourceId || row.source_id === options.sourceId)).length;
 
   const saveCandidateScores: Dep<"saveCandidateScores"> = async (_db, scores) => {
     let updated = 0;
@@ -121,10 +124,15 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
     return updated;
   };
 
-  const fetchTopScoredCandidates: Dep<"fetchTopScoredCandidates"> = async (_db, limit = 10) => {
+  const fetchTopScoredCandidates: Dep<"fetchTopScoredCandidates"> = async (_db, limit = 10, options) => {
     const clusters = new Set<string>();
     const ranked = rows
-      .filter((row) => row.status === "scored")
+      .filter(
+        (row) =>
+          row.status === "scored" &&
+          (!options?.sourceId || row.source_id === options.sourceId) &&
+          (!options?.category || row.category === options.category)
+      )
       .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.order - b.order);
     const out: ScoredCandidateRow[] = [];
     for (const row of ranked) {
@@ -136,10 +144,15 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
     return out.slice(0, limit);
   };
 
-  const fetchClusterCandidates: Dep<"fetchClusterCandidates"> = async (_db, clusterKey, limit = 3) => {
+  const fetchClusterCandidates: Dep<"fetchClusterCandidates"> = async (_db, clusterKey, limit = 3, options) => {
     const key = clusterKey.trim().toLowerCase();
     return rows
-      .filter((row) => row.cluster_key === key && row.status === "scored")
+      .filter(
+        (row) =>
+          row.cluster_key === key &&
+          row.status === "scored" &&
+          (!options?.sourceId || row.source_id === options.sourceId)
+      )
       .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.order - b.order)
       .slice(0, limit)
       .map(strip);
@@ -154,11 +167,20 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
     return targets.length;
   };
 
+  const requeueCandidateWithCategory: Dep<"requeueCandidateWithCategory"> = async (_db, id, actualCategory) => {
+    const row = rows.find((entry) => entry.id === id);
+    if (!row || (row.status !== "processing" && row.status !== "scored")) return 0;
+    row.category = actualCategory;
+    row.status = "scored";
+    return 1;
+  };
+
   const seed = (input: {
     sourceId: string | null;
     sourceUrl: string;
     status: CandidateStatus;
     score?: number;
+    category?: string | null;
     originalTitle?: string;
     clusterKey?: string | null;
   }): FakeCandidateRow => {
@@ -174,7 +196,7 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
       status: input.status,
       score: input.score ?? null,
       score_reason: "seed",
-      category: null,
+      category: input.category ?? null,
       cluster_key: input.clusterKey ?? null,
       created_at: stamp,
       updated_at: stamp,
@@ -194,10 +216,12 @@ function fakeStore(options: { publishedLast24h?: number; triageScore?: number } 
     deps: {
       upsertCandidates,
       fetchNewCandidates,
+      countNewCandidates,
       saveCandidateScores,
       fetchTopScoredCandidates,
       fetchClusterCandidates,
       updateCandidateStatus,
+      requeueCandidateWithCategory,
     },
   };
 }
@@ -2562,5 +2586,235 @@ describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
     expect(report.repair_attempts).toBe(1);
     expect(report.repair_success).toBe(1);
     expect(report.repair_failed).toBe(0);
+  });
+
+  it("CAT-1 + DR-4: przekazuje category i sourceId do SQL (bez filtra category w fetchClusterCandidates)", async () => {
+    const store = fakeStore();
+    const leader = store.seed({
+      sourceId: "s1",
+      sourceUrl: "https://x/agro-lead",
+      status: "scored",
+      score: 9,
+      category: "Agroenergetyka",
+      clusterKey: "biogaz-1",
+    });
+    store.seed({
+      sourceId: "s1",
+      sourceUrl: "https://x/agro-extra",
+      status: "scored",
+      score: 7,
+      category: "AI i Automatyzacja",
+      clusterKey: "biogaz-1",
+    });
+    const fetchNewSpy = vi.fn(store.deps.fetchNewCandidates!);
+    const fetchTopSpy = vi.fn(store.deps.fetchTopScoredCandidates!);
+    const fetchClusterSpy = vi.fn(store.deps.fetchClusterCandidates!);
+    const process = vi.fn(async (): Promise<ArticleOutcome> => published());
+
+    await runOnce(POOL, CONFIG, {
+      ...store.deps,
+      sourceId: "s1",
+      category: "Agroenergetyka",
+      loadSources: async () => [SOURCES[0]!],
+      ingest: async (source) => ({ sourceId: source.id, type: "rss", candidates: [], error: null }),
+      fetchNewCandidates: fetchNewSpy,
+      fetchTopScoredCandidates: fetchTopSpy,
+      fetchClusterCandidates: fetchClusterSpy,
+      process,
+      log: () => {},
+    });
+
+    expect(fetchNewSpy).toHaveBeenCalledWith(POOL, CONFIG.TRIAGE_MAX_PER_RUN, { sourceId: "s1" });
+    expect(fetchTopSpy).toHaveBeenCalledWith(POOL, 20, { sourceId: "s1", category: "Agroenergetyka" });
+    expect(fetchClusterSpy).toHaveBeenCalledWith(POOL, "biogaz-1", 3, { sourceId: "s1" });
+    expect(process).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({ id: leader.id }),
+      expect.objectContaining({
+        targetCategory: "Agroenergetyka",
+        additionalCandidates: [expect.objectContaining({ sourceUrl: "https://x/agro-extra" })],
+      })
+    );
+  });
+
+  it("CAT-1: category_mismatch aktualizuje kategorię lidera, cofa klaster do scored, nie liczy rejected ani budżetu i nie pętli", async () => {
+    const store = fakeStore();
+    const mismatchLead = store.seed({
+      sourceId: "s1",
+      sourceUrl: "https://x/mismatch",
+      status: "scored",
+      score: 9,
+      category: "Agroenergetyka",
+      clusterKey: "cl-mismatch",
+    });
+    const extra = store.seed({
+      sourceId: "s2",
+      sourceUrl: "https://x/mismatch-extra",
+      status: "scored",
+      score: 7,
+      category: "Agroenergetyka",
+      clusterKey: "cl-mismatch",
+    });
+    const valid = store.seed({
+      sourceId: "s1",
+      sourceUrl: "https://x/valid-agro",
+      status: "scored",
+      score: 8,
+      category: "Agroenergetyka",
+    });
+    const events: Array<Record<string, unknown>> = [];
+    const seenUrls: string[] = [];
+
+    const report = await runOnce(POOL, { ...CONFIG, MAX_PUBLISHED_PER_RUN: 1 }, {
+      ...store.deps,
+      category: "Agroenergetyka",
+      loadSources: async () => [],
+      process: async (_pool, cand): Promise<ArticleOutcome> => {
+        seenUrls.push(cand.sourceUrl);
+        if (cand.sourceUrl === mismatchLead.source_url) {
+          return { status: "dropped", reason: "category_mismatch", actualCategory: "AI i Automatyzacja" };
+        }
+        return published();
+      },
+      // Symuluje duplikat ID zwrócony z kolejki — guard processedIds nie może przetworzyć go drugi raz.
+      fetchTopScoredCandidates: async () => [
+        { ...mismatchLead },
+        { ...mismatchLead },
+        { ...valid },
+      ],
+      log: (event) => events.push(event),
+    });
+
+    expect(seenUrls).toEqual(["https://x/mismatch", "https://x/valid-agro"]);
+    expect(mismatchLead.status).toBe("scored");
+    expect(mismatchLead.category).toBe("AI i Automatyzacja");
+    expect(extra.status).toBe("scored");
+    expect(valid.status).toBe("done");
+    expect(report.rejected).toBe(0);
+    expect(report.published).toBe(1);
+    expect(report.dropped_silent).toBe(1);
+    expect(
+      events.some(
+        (event) =>
+          event.event === "dropped" &&
+          event.reason === "category_mismatch" &&
+          event.targetCategory === "Agroenergetyka" &&
+          event.actualCategory === "AI i Automatyzacja"
+      )
+    ).toBe(true);
+  });
+
+  it("CAT-1: pusta kolejka scored dla kategorii loguje category_queue_empty z licznikiem remainingNew", async () => {
+    const store = fakeStore();
+    store.seed({ sourceId: "s1", sourceUrl: "https://x/new-1", status: "new" });
+    store.seed({ sourceId: "s1", sourceUrl: "https://x/new-2", status: "new" });
+    store.seed({
+      sourceId: "s1",
+      sourceUrl: "https://x/other-cat",
+      status: "scored",
+      score: 9,
+      category: "AI i Automatyzacja",
+    });
+    const events: Array<Record<string, unknown>> = [];
+
+    const report = await runOnce(POOL, CONFIG, {
+      ...store.deps,
+      category: "Agroenergetyka",
+      loadSources: async () => [],
+      triage: async () => ({
+        scores: [],
+        scoredCount: 0,
+        skippedCount: 0,
+        missingCount: 2,
+        clusters: [],
+        errors: [],
+      }),
+      log: (event) => events.push(event),
+    });
+
+    expect(report.processed).toBe(0);
+    expect(
+      events.some(
+        (event) =>
+          event.event === "category_queue_empty" &&
+          event.category === "Agroenergetyka" &&
+          event.remainingNew === 2
+      )
+    ).toBe(true);
+  });
+
+  it("CAT-1: --dry-run --category respektuje isSourceDue i filtruje buildDryQueue po docelowej kategorii", async () => {
+    const nowDate = new Date("2026-12-29T12:00:00.000Z");
+    const freshSource: SourceForIngestion = {
+      ...SOURCES[0]!,
+      last_checked_at: new Date("2026-12-29T11:30:00.000Z"),
+      fetch_interval_minutes: 360,
+    };
+    const dueSource: SourceForIngestion = {
+      ...SOURCES[1]!,
+      last_checked_at: new Date("2026-12-29T01:00:00.000Z"),
+      fetch_interval_minutes: 360,
+    };
+    const ingest = vi.fn(async (source: SourceForIngestion) => ({
+      sourceId: source.id,
+      type: "rss" as const,
+      candidates: [
+        candidate(source.id, "https://x/ai"),
+        candidate(source.id, "https://x/agro-lead"),
+        candidate(source.id, "https://x/agro-extra"),
+      ],
+      error: null,
+    }));
+    const process = vi.fn(async (): Promise<ArticleOutcome> => ({
+      status: "dry_run",
+      wouldBe: "published",
+      via: "direct",
+    }));
+    const events: Array<Record<string, unknown>> = [];
+
+    const report = await runOnce(POOL, CONFIG, {
+      dryRun: true,
+      category: "Agroenergetyka",
+      now: () => nowDate,
+      loadSources: async () => [freshSource, dueSource],
+      ingest,
+      triage: async (items) => ({
+        scores: [
+          { id: items[0]!.id, score: 10, category: "AI i Automatyzacja", clusterKey: "cl-ai", status: "scored" },
+          { id: items[1]!.id, score: 8, category: "Agroenergetyka", clusterKey: "cl-agro", status: "scored" },
+          { id: items[2]!.id, score: 9, category: "AI i Automatyzacja", clusterKey: "cl-agro", status: "scored" },
+        ],
+        scoredCount: 3,
+        skippedCount: 0,
+        missingCount: 0,
+        clusters: ["cl-ai", "cl-agro"],
+        errors: [],
+      }),
+      process,
+      log: (event) => events.push(event),
+    });
+
+    expect(ingest).toHaveBeenCalledTimes(1);
+    expect(ingest).toHaveBeenCalledWith(dueSource, expect.anything());
+    expect(report.sources).toBe(1);
+    expect(report.sources_skipped_interval).toBe(1);
+    expect(process).toHaveBeenCalledTimes(1);
+    expect(process).toHaveBeenCalledWith(
+      POOL,
+      expect.objectContaining({ sourceUrl: "https://x/agro-lead" }),
+      expect.objectContaining({
+        targetCategory: "Agroenergetyka",
+        additionalCandidates: [expect.objectContaining({ sourceUrl: "https://x/agro-extra" })],
+      })
+    );
+    expect(
+      events.some(
+        (event) =>
+          event.event === "dry_run_category_sources" &&
+          event.category === "Agroenergetyka" &&
+          event.sourcesDue === 1 &&
+          event.sourcesSkippedInterval === 1
+      )
+    ).toBe(true);
   });
 });

@@ -4,6 +4,7 @@ import {
   FAILURE_PRUNE_DAYS,
   batchCheckKnownUrls,
   clearFailure,
+  countNewCandidates,
   countPublishedLast24h,
   expireStaleCandidates,
   fetchActiveSources,
@@ -18,6 +19,7 @@ import {
   pruneTerminalCandidates,
   recordFailure,
   recordSourceError,
+  requeueCandidateWithCategory,
   resetStaleProcessingCandidates,
   saveCandidateScores,
   shouldSkipFailure,
@@ -26,6 +28,7 @@ import {
 } from "@kombain/db";
 import type { CandidateScoreInput, CandidateStatus, ScoredCandidateRow } from "@kombain/db";
 import type { AppConfig } from "./config.js";
+import type { Category } from "./prompts.js";
 import { processArticle } from "./pipeline.js";
 import type { ArticleOutcome } from "./pipeline.js";
 import { ingestSource } from "./services/ingestion.js";
@@ -101,6 +104,8 @@ export interface OrchestratorDeps {
   dryRun?: boolean;
   /** Tylko jedno źródło (diagnostyka). */
   sourceId?: string;
+  /** Tylko wybrana kategoria z enuma `CATEGORIES` (filtr SQL przed LIMIT + cicha korekta po Bramkarzu). */
+  category?: Category;
   /** Pojedynczy URL z pominięciem obu etapów. */
   url?: string;
   /** Override limitu linków na źródło (cap 15). */
@@ -128,6 +133,8 @@ export interface OrchestratorDeps {
   fetchClusterCandidates?: typeof fetchClusterCandidates;
   fetchRecentClusters?: typeof fetchRecentClusters;
   updateCandidateStatus?: typeof updateCandidateStatus;
+  requeueCandidateWithCategory?: typeof requeueCandidateWithCategory;
+  countNewCandidates?: typeof countNewCandidates;
   resetStaleProcessingCandidates?: typeof resetStaleProcessingCandidates;
   expireStaleCandidates?: typeof expireStaleCandidates;
   pruneTerminalCandidates?: typeof pruneTerminalCandidates;
@@ -189,6 +196,8 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     fetchClusterCandidates: deps.fetchClusterCandidates ?? fetchClusterCandidates,
     fetchRecentClusters: deps.fetchRecentClusters ?? fetchRecentClusters,
     updateCandidateStatus: deps.updateCandidateStatus ?? updateCandidateStatus,
+    requeueCandidateWithCategory: deps.requeueCandidateWithCategory ?? requeueCandidateWithCategory,
+    countNewCandidates: deps.countNewCandidates ?? countNewCandidates,
     resetStaleProcessingCandidates: deps.resetStaleProcessingCandidates ?? resetStaleProcessingCandidates,
     expireStaleCandidates: deps.expireStaleCandidates ?? expireStaleCandidates,
     pruneTerminalCandidates: deps.pruneTerminalCandidates ?? pruneTerminalCandidates,
@@ -276,6 +285,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
           verifyMaxAtoms: config.VERIFY_MAX_ATOMS,
           maxRepairAttempts: config.REPAIR_MAX_ATTEMPTS,
           ...(deps.url ? { skipDuplicateCheck: true } : {}),
+          ...(deps.category ? { targetCategory: deps.category } : {}),
           htmlProviders,
         }
       : {
@@ -284,6 +294,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
           notify: deps.notify,
           verifyMaxAtoms: config.VERIFY_MAX_ATOMS,
           maxRepairAttempts: config.REPAIR_MAX_ATTEMPTS,
+          ...(deps.category ? { targetCategory: deps.category } : {}),
           htmlProviders,
           shouldStop: deadlineExceeded,
         };
@@ -307,6 +318,15 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     }
   };
 
+  const requeueWithCategory = async (candidateId: string, actualCategory: Category): Promise<void> => {
+    if (isDry) return;
+    try {
+      await db.requeueCandidateWithCategory(pool, candidateId, actualCategory);
+    } catch (error) {
+      log({ event: "candidate_status_error", candidateId, status: "scored", actualCategory, error: message(error) });
+    }
+  };
+
   /**
    * Źródła #2/#3 tego samego klastra: lider nigdy nie trafia na listę dodatkowych,
    * a źródło w backofcie jest pomijane i oznaczane jako `skipped`.
@@ -322,7 +342,12 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
 
     let rows: ScoredCandidateRow[] = [];
     try {
-      rows = await db.fetchClusterCandidates(pool, candidate.clusterKey, MAX_CLUSTER_EXTRA_SOURCES + 1);
+      rows = await db.fetchClusterCandidates(
+        pool,
+        candidate.clusterKey,
+        MAX_CLUSTER_EXTRA_SOURCES + 1,
+        deps.sourceId ? { sourceId: deps.sourceId } : undefined
+      );
     } catch (error) {
       log({ event: "cluster_fetch_error", clusterKey: candidate.clusterKey, error: message(error) });
       rows = [];
@@ -333,7 +358,6 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
       if (picked.length >= MAX_CLUSTER_EXTRA_SOURCES) break;
       if (candidateId && row.id === candidateId) continue;
       if (row.source_url === candidate.sourceUrl) continue;
-      if (deps.sourceId && row.source_id !== deps.sourceId) continue;
 
       let failure: Awaited<ReturnType<typeof getFailure>> = null;
       try {
@@ -420,6 +444,10 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
         await setCandidateStatus(candidateId, "done");
         return;
       case "dropped":
+        if (outcome.reason === "category_mismatch") {
+          await requeueWithCategory(candidateId, outcome.actualCategory);
+          return;
+        }
         await setCandidateStatus(candidateId, outcome.reason === "semantic_duplicate" ? "done" : "skipped");
         return;
       case "rejected":
@@ -441,11 +469,15 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     }
   };
 
+  const processedIds = new Set<string>();
+
   const processQueue = async (out: RunReport, queue: QueueCandidate[], publishBudget: number): Promise<void> => {
     for (let index = 0; index < queue.length; index++) {
       const candidate = queue[index]!;
       const remaining = queue.length - index;
       const candidateId = typeof candidate.id === "string" ? candidate.id : null;
+
+      if (candidateId && processedIds.has(candidateId)) continue;
 
       if (out.published + out.pending_media >= publishBudget) {
         log({
@@ -482,6 +514,8 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
         }
         await setCandidateStatus(candidateId, "processing");
       }
+
+      if (candidateId) processedIds.add(candidateId);
 
       const clusterExtras = await resolveClusterExtras(candidate, candidateId);
 
@@ -539,7 +573,17 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
           repairedClaims: outcome.review?.repairedClaims ?? [],
         });
       } else if (outcome.status === "dropped") {
-        log({ event: "dropped", reason: outcome.reason, sourceUrl: candidate.sourceUrl });
+        if (outcome.reason === "category_mismatch") {
+          log({
+            event: "dropped",
+            reason: outcome.reason,
+            targetCategory: deps.category ?? null,
+            actualCategory: outcome.actualCategory,
+            sourceUrl: candidate.sourceUrl,
+          });
+        } else {
+          log({ event: "dropped", reason: outcome.reason, sourceUrl: candidate.sourceUrl });
+        }
       } else if (outcome.status === "published") {
         const {
           imageFallbackReason,
@@ -631,6 +675,14 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     report.sources_skipped_interval = selected.length - dueSources.length;
   }
   report.sources = dueSources.length;
+  if (isDry && deps.category) {
+    log({
+      event: "dry_run_category_sources",
+      category: deps.category,
+      sourcesDue: dueSources.length,
+      sourcesSkippedInterval: report.sources_skipped_interval,
+    });
+  }
 
   const limit = pLimit(config.FETCH_CONCURRENCY);
   const maxLinks = deps.maxLinks ?? config.MAX_LINKS_PER_SOURCE;
@@ -746,12 +798,15 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
 
       let pending: ScoredCandidateRow[] = [];
       try {
-        pending = await db.fetchNewCandidates(pool, config.TRIAGE_MAX_PER_RUN);
+        pending = await db.fetchNewCandidates(
+          pool,
+          config.TRIAGE_MAX_PER_RUN,
+          deps.sourceId ? { sourceId: deps.sourceId } : undefined
+        );
       } catch (error) {
         log({ event: "candidates_fetch_error", error: message(error) });
         pending = [];
       }
-      if (deps.sourceId) pending = pending.filter((row) => row.source_id === deps.sourceId);
 
       if (pending.length > 0) {
         const result = await triage(pending.map(toTriageInput), {
@@ -767,7 +822,14 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     if (sliced.length > 0 && !deadlineExceeded()) {
       const result = await triage(sliced.map(toDryTriageInput), triageDeps(config, deadlineExceeded));
       recordTriageCounters(result);
-      queue = buildDryQueue(sliced, result.scores);
+      queue = buildDryQueue(sliced, result.scores, deps.category);
+    }
+    if (deps.category && queue.length === 0) {
+      log({
+        event: "category_queue_empty",
+        category: deps.category,
+        remainingNew: Math.max(0, newCandidates.length - sliced.length),
+      });
     }
   }
 
@@ -800,14 +862,30 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
   const timedOut = !isDry && softDeadlinePassed(report);
   if (!isDry && !timedOut && publishBudget > 0) {
     let rows: ScoredCandidateRow[] = [];
+    const topOptions = {
+      ...(deps.sourceId ? { sourceId: deps.sourceId } : {}),
+      ...(deps.category ? { category: deps.category } : {}),
+    };
     try {
-      rows = await db.fetchTopScoredCandidates(pool, Math.min(100, Math.max(maxProcessed * 2, 20)));
+      rows = await db.fetchTopScoredCandidates(
+        pool,
+        Math.min(100, Math.max(maxProcessed * 2, 20)),
+        Object.keys(topOptions).length > 0 ? topOptions : undefined
+      );
     } catch (error) {
       log({ event: "candidates_top_error", error: message(error) });
       rows = [];
     }
-    if (deps.sourceId) rows = rows.filter((row) => row.source_id === deps.sourceId);
     queue = rows.map(toQueueCandidate);
+    if (deps.category && queue.length === 0) {
+      let remainingNew = 0;
+      try {
+        remainingNew = await db.countNewCandidates(pool, deps.sourceId ? { sourceId: deps.sourceId } : undefined);
+      } catch (error) {
+        log({ event: "candidates_count_error", error: message(error) });
+      }
+      log({ event: "category_queue_empty", category: deps.category, remainingNew });
+    }
   }
 
   await processQueue(report, queue, publishBudget);
@@ -888,8 +966,14 @@ function toExtraCandidate(row: ScoredCandidateRow): RawArticleCandidate {
 /**
  * Dry-run: max 1 lider na klaster (malejąco po score), a pozostali członkowie klastra
  * trafiają do lidera jako `clusterCandidates` — synteza 1–3 źródeł bez zapisu do DB.
+ * Gdy podano `targetCategory`, lidera wybieramy wyłącznie spośród kandydatów tej kategorii
+ * (dodatki klastra mogą pochodzić z różnych kategorii — spójnie z SQL w Etapie 2).
  */
-function buildDryQueue(candidates: RawArticleCandidate[], scores: CandidateScoreInput[]): QueueCandidate[] {
+function buildDryQueue(
+  candidates: RawArticleCandidate[],
+  scores: CandidateScoreInput[],
+  targetCategory?: Category
+): QueueCandidate[] {
   const byId = new Map<string, RawArticleCandidate>();
   candidates.forEach((candidate, index) => byId.set(`dry-${index}`, candidate));
 
@@ -900,27 +984,47 @@ function buildDryQueue(candidates: RawArticleCandidate[], scores: CandidateScore
     )
     .sort((a, b) => (b.score.score ?? 0) - (a.score.score ?? 0) || a.order - b.order);
 
-  const clusters = new Map<string, Array<{ candidate: RawArticleCandidate; score: number; order: number }>>();
+  const clusters = new Map<
+    string,
+    Array<{ candidate: RawArticleCandidate; score: number; category: string | null; order: number }>
+  >();
   for (const entry of ranked) {
     const key = entry.score.clusterKey ?? `candidate-${entry.order}`;
     const bucket = clusters.get(key);
-    const member = { candidate: entry.candidate, score: entry.score.score ?? 0, order: entry.order };
+    const member = {
+      candidate: entry.candidate,
+      score: entry.score.score ?? 0,
+      category: entry.score.category ?? null,
+      order: entry.order,
+    };
     if (bucket) bucket.push(member);
     else clusters.set(key, [member]);
   }
 
-  const queue: QueueCandidate[] = [];
+  const picked: Array<{ item: QueueCandidate; leadScore: number; leadOrder: number }> = [];
   for (const [key, members] of clusters) {
-    const [lead, ...rest] = [...members].sort((a, b) => b.score - a.score || a.order - b.order);
+    const eligible = targetCategory ? members.filter((member) => member.category === targetCategory) : members;
+    if (eligible.length === 0) continue;
+    const [lead] = [...eligible].sort((a, b) => b.score - a.score || a.order - b.order);
     if (!lead) continue;
-    const clusterCandidates = rest.slice(0, MAX_CLUSTER_EXTRA_SOURCES).map((member) => member.candidate);
-    queue.push({
-      ...lead.candidate,
-      clusterKey: key,
-      ...(clusterCandidates.length > 0 ? { clusterCandidates } : {}),
+    const clusterCandidates = [...members]
+      .filter((member) => member.order !== lead.order)
+      .sort((a, b) => b.score - a.score || a.order - b.order)
+      .slice(0, MAX_CLUSTER_EXTRA_SOURCES)
+      .map((member) => member.candidate);
+    picked.push({
+      item: {
+        ...lead.candidate,
+        clusterKey: key,
+        ...(clusterCandidates.length > 0 ? { clusterCandidates } : {}),
+      },
+      leadScore: lead.score,
+      leadOrder: lead.order,
     });
   }
-  return queue;
+  return picked
+    .sort((a, b) => b.leadScore - a.leadScore || a.leadOrder - b.leadOrder)
+    .map((entry) => entry.item);
 }
 
 function message(error: unknown): string {

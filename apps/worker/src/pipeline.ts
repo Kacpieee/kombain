@@ -20,7 +20,7 @@ import { scrapeArticle } from "./services/scraper.js";
 import type { HtmlFetchProvider } from "./services/html-fetcher.js";
 import type { ExternalVerdict, ReviewOutcome, ReviewDeps } from "./services/review.js";
 import type { VerifyStats } from "./services/factcheck.js";
-import type { EditorFeedback, EditorOut, ResearchFact } from "./prompts.js";
+import type { Category, EditorFeedback, EditorOut, ResearchFact } from "./prompts.js";
 
 export const DEFAULT_MAX_INPUT_CHARS = 20_000;
 /** Próg scrapera — cap tekstu nigdy nie może zejść poniżej tej długości. */
@@ -93,6 +93,7 @@ export type ArticleOutcome =
     }
   | { status: "rejected"; articleId: string | null; via: string | null }
   | { status: "dropped"; reason: "url_duplicate" | "semantic_duplicate" | "rejected_exists" }
+  | { status: "dropped"; reason: "category_mismatch"; actualCategory: Category }
   | { status: "error"; stage: "scrape" | "gate" | "editor" | "review" | "persist" | "pipeline"; error: string }
   | {
       status: "dry_run";
@@ -107,6 +108,8 @@ export type ArticleOutcome =
     };
 
 export interface PipelineOverrides {
+  /** Docelowa kategoria runu — niedopasowanie po Bramkarzu zwraca `category_mismatch` bez zapisu. */
+  targetCategory?: string;
   /** `false` = dry-run: bez media, bez save/reject (tylko odczyt DB). */
   persist?: boolean;
   /** Pełna konfiguracja runu: pipeline nie czyta wtedy `process.env`. */
@@ -229,6 +232,9 @@ export async function processArticle(
   }
 
   const category = gate.decision.category;
+  if (overrides.targetCategory && category !== overrides.targetCategory) {
+    return { status: "dropped", reason: "category_mismatch", actualCategory: category };
+  }
   const originalTitle = scraped.article.title || candidate.originalTitle;
 
   // Synteza wieloźródłowa: źródła #2/#3 scrapujemy DOPIERO po akceptacji Bramkarza.

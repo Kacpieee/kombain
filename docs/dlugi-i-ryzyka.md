@@ -16,13 +16,6 @@
 
 ## Aktywne wpisy
 
-### DR-4. Filtrowanie `--source-id` dla `candidates` działa w JS dopiero po `LIMIT` w SQL
-- **Priorytet:** Niski | **Wykryto:** 2026-12-09 (`F4-T3` / `F4-T4` — Reviewer)
-- **Lokalizacja:** `apps/worker/src/orchestrator.ts:307-318,590-595,642-647`, `packages/db/candidates.ts:149-163,214-271`
-- **Problem i wpływ:** W trybie diagnostycznym `--source-id <UUID>` orchestrator pobiera najpierw limitowaną paczkę kandydatów (`fetchNewCandidates`, `fetchTopScoredCandidates`, `fetchClusterCandidates`) ze wszystkich źródeł, a dopiero później filtruje wynik w JS po `c.source_id === deps.sourceId`. Przy 30–50 źródłach i dużej kolejce diagnostyczny run `--source-id <UUID>` może pominąć kandydatów wskazanego źródła.
-- **Kierunek naprawy:** Dodać opcjonalny parametr `sourceId?: string` z predykatem SQL (`($N::uuid IS NULL OR c.source_id = $N::uuid)`) w `fetchNewCandidates`, `fetchTopScoredCandidates` i `fetchClusterCandidates` w `packages/db/candidates.ts` oraz przekazywać `deps.sourceId` z `apps/worker/src/orchestrator.ts`.
-- **Weryfikacja po naprawie:** Test PG w `packages/db/schema.pg.test.ts` (2 źródła, `limit=1`, wyższy `score` drugiego źródła + filtr `sourceId` zwraca kandydata pierwszego źródła) oraz test unit w `apps/worker/src/orchestrator.test.ts`.
-
 ### DR-8. Regex ekstrakcji liczb w `extractClaimEntities` dzieli liczby z wieloma separatorami tysięcy (`1.000.000`)
 - **Priorytet:** Niski | **Wykryto:** 2026-12-20 (Pakiet higieny VPS `DR-3`/`DR-5` — Reviewer Runda 1/3)
 - **Lokalizacja:** `apps/worker/src/services/search/query.ts:95`
