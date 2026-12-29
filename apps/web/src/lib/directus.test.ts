@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AI_IMAGE_ATTRIBUTION,
   ARTICLES_PER_PAGE,
   DEFAULT_MEDIA_BASE_URL,
   DirectusError,
@@ -7,6 +8,7 @@ import {
   MAX_MEDIA_EXTERNAL_REFS,
   NO_STORE_CACHE_CONTROL,
   SSR_CACHE_CONTROL,
+  annotateArticleInlineMediaHtml,
   applyCacheHeaders,
   articleMetaDescription,
   categoryById,
@@ -586,7 +588,7 @@ describe("pola zapytań i paginacja Directusa", () => {
     expect(homeFields).not.toContain("inline_media_meta");
   });
 
-  it("resolveHeroAttribution: zwraca przycięty podpis tylko dla realnego zdjęcia, nigdy na fallbacku kategorii", () => {
+  it("resolveHeroAttribution: zwraca atrybucję prasową lub podpis AI dla realnej okładki, nigdy na fallbacku kategorii", () => {
     const realImg = { src: "https://media.kombain.pl/articles/ciagnik-12345678.webp", isFallback: false };
     const fallbackImg = {
       src: `${DEFAULT_MEDIA_BASE_URL}/defaults/inteligentne-maszyny-i-drony.webp`,
@@ -597,15 +599,84 @@ describe("pola zapytań i paginacja Directusa", () => {
       isFallback: false,
     };
 
+    expect(AI_IMAGE_ATTRIBUTION).toBe("Grafika wygenerowana z pomocą AI");
     expect(resolveHeroAttribution({ image_attribution: "  Fot. John Deere / Pressroom  " }, realImg)).toBe(
       "Fot. John Deere / Pressroom"
     );
     expect(resolveHeroAttribution({ image_attribution: "Fot. John Deere" }, fallbackImg)).toBeNull();
     expect(resolveHeroAttribution({ image_attribution: "Fot. John Deere" }, explicitDefaultImg)).toBeNull();
-    expect(resolveHeroAttribution({ image_attribution: "   " }, realImg)).toBeNull();
-    expect(resolveHeroAttribution({ image_attribution: null }, realImg)).toBeNull();
-    expect(resolveHeroAttribution({}, realImg)).toBeNull();
+    expect(resolveHeroAttribution({ image_attribution: "" }, realImg)).toBe(AI_IMAGE_ATTRIBUTION);
+    expect(resolveHeroAttribution({ image_attribution: "   " }, realImg)).toBe(AI_IMAGE_ATTRIBUTION);
+    expect(resolveHeroAttribution({ image_attribution: null }, realImg)).toBe(AI_IMAGE_ATTRIBUTION);
+    expect(resolveHeroAttribution({}, realImg)).toBe(AI_IMAGE_ATTRIBUTION);
     expect(resolveHeroAttribution({ image_attribution: "Fot. John Deere" }, null)).toBeNull();
+  });
+
+  it("annotateArticleInlineMediaHtml: podpisuje grafiki AI i legacy inline, pomija prasowe, istniejące podpisy i inne figury", () => {
+    expect(annotateArticleInlineMediaHtml(null)).toBe("");
+    expect(annotateArticleInlineMediaHtml("")).toBe("");
+
+    const aiFigure =
+      '<p>Wstęp.</p><figure class="article-inline-figure" data-media-kind="ai"><img src="https://media.kombain.pl/articles/ai.webp" alt="AI" /></figure><p>Koniec.</p>';
+    const aiAnnotated = annotateArticleInlineMediaHtml(aiFigure);
+    expect(aiAnnotated).toBe(
+      `<p>Wstęp.</p><figure class="article-inline-figure" data-media-kind="ai"><img src="https://media.kombain.pl/articles/ai.webp" alt="AI" /><figcaption>${AI_IMAGE_ATTRIBUTION}</figcaption></figure><p>Koniec.</p>`
+    );
+    // idempotencja
+    expect(annotateArticleInlineMediaHtml(aiAnnotated)).toBe(aiAnnotated);
+
+    // legacy inline bez data-media-kind i bez figcaption
+    const legacyFigure =
+      '<figure class="article-inline-figure"><img src="https://media.kombain.pl/articles/old.webp" alt="Old" /></figure>';
+    expect(annotateArticleInlineMediaHtml(legacyFigure)).toBe(
+      `<figure class="article-inline-figure"><img src="https://media.kombain.pl/articles/old.webp" alt="Old" /><figcaption>${AI_IMAGE_ATTRIBUTION}</figcaption></figure>`
+    );
+
+    // prasowe (z i bez figcaption, różne cudzysłowy/wielkość liter) pozostają bez zmian
+    const pressWithCaption =
+      '<figure class="article-inline-figure" data-media-kind="press"><img src="https://media.kombain.pl/articles/p1.webp" alt="P1" /><figcaption>Fot. Claas</figcaption></figure>';
+    const pressWithoutCaption =
+      "<figure data-media-kind='PRESS' class='article-inline-figure'><img src='https://media.kombain.pl/articles/p2.webp' alt='P2' /></figure>";
+    expect(annotateArticleInlineMediaHtml(pressWithCaption)).toBe(pressWithCaption);
+    expect(annotateArticleInlineMediaHtml(pressWithoutCaption)).toBe(pressWithoutCaption);
+
+    // istniejący figcaption (case-insensitive) nie jest dublowany
+    const existingCaption =
+      '<figure class="article-inline-figure" data-media-kind="ai"><img src="https://media.kombain.pl/articles/c.webp" alt="C" /><FIGCAPTION class="custom">Własny podpis</FIGCAPTION></figure>';
+    expect(annotateArticleInlineMediaHtml(existingCaption)).toBe(existingCaption);
+
+    // pojedyncze cudzysłowy, wiele klas, wielolinijkowy blok
+    const multilineSingleQuote = [
+      "<figure",
+      "  data-media-kind='ai'",
+      "  class='foo article-inline-figure bar'",
+      ">",
+      "  <img src='https://media.kombain.pl/articles/m.webp' alt='M' />",
+      "</figure>",
+    ].join("\n");
+    expect(annotateArticleInlineMediaHtml(multilineSingleQuote)).toBe(
+      [
+        "<figure",
+        "  data-media-kind='ai'",
+        "  class='foo article-inline-figure bar'",
+        ">",
+        "  <img src='https://media.kombain.pl/articles/m.webp' alt='M' />",
+        `<figcaption>${AI_IMAGE_ATTRIBUTION}</figcaption></figure>`,
+      ].join("\n")
+    );
+
+    // inne <figure> bez klasy article-inline-figure oraz tekst poza nimi pozostają nietknięte
+    const otherFigures =
+      '<h2>Nagłówek</h2><figure class="gallery-figure"><img src="https://media.kombain.pl/g.webp" alt="G" /></figure><figure class="my-article-inline-figure"><img src="x.webp" alt="X" /></figure><figure data-class="article-inline-figure"><img src="y.webp" alt="Y" /></figure><p>Akapit.</p>';
+    expect(annotateArticleInlineMediaHtml(otherFigures)).toBe(otherFigures);
+
+    // stripHtmlText (excerpt / estimateReadingTime) nadal ignoruje podpis AI wewnątrz <figure>
+    const htmlWithAiCaption = annotateArticleInlineMediaHtml(
+      `<p>Krótki wpis.</p>${legacyFigure}<p>Koniec wpisu.</p>`
+    );
+    expect(excerpt(htmlWithAiCaption, 200)).toBe("Krótki wpis. Koniec wpisu.");
+    expect(excerpt(htmlWithAiCaption, 200)).not.toContain(AI_IMAGE_ATTRIBUTION);
+    expect(estimateReadingTime(htmlWithAiCaption)).toBe(1);
   });
 
   it("fetchPublishedArticlesPage: limit, offset, meta i licznik stron", async () => {

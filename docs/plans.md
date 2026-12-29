@@ -11,7 +11,6 @@
 
 ## TERAZ (aktywna kolejka — od góry, jeden na raz)
 
-- [ ] MEDIA-9 (`[FAST]`): podpis grafik AI (`Grafika wygenerowana z pomocą AI`) na stronie artykułu w warstwie prezentacji `apps/web` (`resolveHeroAttribution` dla okładki + `annotateArticleInlineMediaHtml` dla inline `<figure>` bez `data-media-kind="press"` i bez istniejącego `<figcaption>`); bez zmian DB, `Public API`, kart listingowych i `defaults/*.webp`.
 - [ ] MEDIA-10 (`[CORE]`): przebudowa deterministycznych promptów obrazkowych w `apps/worker/src/services/media.ts` (usunięcie wycieku `techSummary.podmiot`, 1 fizycznie spójny motyw per kategoria, reguły geometrii/zakotwiczenia w polu, pozytywny opis bezmarkowych powierzchni bez triggerów logo) + jawny `data-media-kind="ai"` w `injectInlineImages()`.
 - [ ] MEDIA-11 (`[CORE]`): lekki „Art Director” EN dla promptów obrazkowych na istniejącym `DECISION_PROVIDER` (`deepseek-flash` / rollback `gemini-3.1-flash-lite`) z walidacją Zod, timeoutem i deterministycznym fallbackiem na `MEDIA-10` (usuwa nazwy firm z polskich tytułów/akapitów i tłumaczy temat na 1 fizycznie spójną scenę po angielsku).
 - [ ] OPS (użytkownik, VPS) MEDIA-OPS: sprawdzić rzeczywiste `IMAGE_PROVIDER`, `IMAGE_MODEL`, `FAL_IMAGE_MODEL` przez maskowane `check-env`, wdrożyć `MEDIA-10`/`MEDIA-11` (`release-worker.sh`) i wykonać test A/B na 2–3 problematycznych artykułach przed decyzją o ewentualnej rotacji modelu.
