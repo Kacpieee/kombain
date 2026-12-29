@@ -16,7 +16,7 @@
 
 ## NASTĘPNE (zatwierdzony backlog — nie ruszać bez jawnego polecenia)
 
-- [ ] MEDIA-12 (`[CORE]`): warunkowa adaptacja payloadu `fal.run` (`image_size` vs `aspect_ratio` / opcjonalny `negative_prompt`) — dopiero jeśli po teście A/B i researchu Architekt wybierze model z innym schematem API.
+*(brak)*
 
 ## KIEDYŚ (pomysły bez terminu — nie ruszać bez zmiany werdyktu)
 

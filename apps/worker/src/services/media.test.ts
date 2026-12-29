@@ -24,6 +24,7 @@ import {
   buildContentHashedCoverKey,
   buildContentHashedInlineKey,
   buildEditorialImagePrompt,
+  buildFalRequestBody,
   buildInlineArticleImageKey,
   buildInlineImageAlt,
   buildInlineImagePrompt,
@@ -549,6 +550,34 @@ describe("processArticleImage — graceful fallback (nigdy nie blokuje publikacj
   });
 });
 
+describe("buildFalRequestBody", () => {
+  it("dla meta/muse-image-2 i meta/muse-image-2/edit zwraca payload aspect_ratio + webp bez image_size", () => {
+    for (const model of ["meta/muse-image-2", "meta/muse-image-2/edit", " meta/muse-image-2 "]) {
+      const body = buildFalRequestBody(model, "Autonomiczny traktor na polu");
+      expect(body).toEqual({
+        prompt: "Autonomiczny traktor na polu",
+        aspect_ratio: "16:9",
+        num_images: 1,
+        output_format: "webp",
+      });
+      expect(body).not.toHaveProperty("image_size");
+    }
+  });
+
+  it("dla klasycznych modeli flux i nie-pasujących prefiksów zachowuje payload image_size bez aspect_ratio", () => {
+    for (const model of ["fal-ai/flux/schnell", "fal-ai/flux/dev", "fal-ai/flux-2-pro", "meta/muse-image-20"]) {
+      const body = buildFalRequestBody(model, "Drony RTK");
+      expect(body).toEqual({
+        prompt: "Drony RTK",
+        image_size: "landscape_16_9",
+        num_images: 1,
+      });
+      expect(body).not.toHaveProperty("aspect_ratio");
+      expect(body).not.toHaveProperty("output_format");
+    }
+  });
+});
+
 describe("generateFalImage", () => {
   function fetchMock(options: { imageUrl?: string; captured?: { post?: { url: string; init?: RequestInit } } }) {
     const imageUrl = options.imageUrl ?? "https://v3.fal.media/files/out.png";
@@ -588,9 +617,70 @@ describe("generateFalImage", () => {
     expect(headers.Authorization).toBe("Key test-key");
     expect(headers["Content-Type"]).toBe("application/json");
     const body = JSON.parse(String(captured.post?.init?.body)) as Record<string, unknown>;
-    expect(body).toMatchObject({ prompt: "Drony RTK nad polem", image_size: "landscape_16_9", num_images: 1 });
+    expect(body).toEqual({ prompt: "Drony RTK nad polem", image_size: "landscape_16_9", num_images: 1 });
+    expect(body).not.toHaveProperty("aspect_ratio");
 
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("POST dla meta/muse-image-2 wysyła aspect_ratio i output_format bez image_size", async () => {
+    const captured: { post?: { url: string; init?: RequestInit } } = {};
+    const fetchImpl = fetchMock({ captured });
+
+    const buffer = await generateFalImage({
+      prompt: "Panele agrofotowoltaiczne nad uprawą",
+      model: "meta/muse-image-2",
+      apiKey: "test-key",
+      timeoutMs: 10_000,
+      fetchImpl,
+    });
+
+    expect(buffer.length).toBeGreaterThan(0);
+    expect(captured.post?.url).toBe("https://fal.run/meta/muse-image-2");
+    const body = JSON.parse(String(captured.post?.init?.body)) as Record<string, unknown>;
+    expect(body).toEqual({
+      prompt: "Panele agrofotowoltaiczne nad uprawą",
+      aspect_ratio: "16:9",
+      num_images: 1,
+      output_format: "webp",
+    });
+    expect(body).not.toHaveProperty("image_size");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("POST dla meta/muse-image-2/edit i fal-ai/flux-2-pro wybiera właściwy payload", async () => {
+    const capturedEdit: { post?: { url: string; init?: RequestInit } } = {};
+    await generateFalImage({
+      prompt: "Kadr z edycją",
+      model: "meta/muse-image-2/edit",
+      apiKey: "test-key",
+      fetchImpl: fetchMock({ captured: capturedEdit }),
+    });
+    expect(capturedEdit.post?.url).toBe("https://fal.run/meta/muse-image-2/edit");
+    const editBody = JSON.parse(String(capturedEdit.post?.init?.body)) as Record<string, unknown>;
+    expect(editBody).toEqual({
+      prompt: "Kadr z edycją",
+      aspect_ratio: "16:9",
+      num_images: 1,
+      output_format: "webp",
+    });
+    expect(editBody).not.toHaveProperty("image_size");
+
+    const capturedFluxPro: { post?: { url: string; init?: RequestInit } } = {};
+    await generateFalImage({
+      prompt: "Opryskiwacz precyzyjny",
+      model: "fal-ai/flux-2-pro",
+      apiKey: "test-key",
+      fetchImpl: fetchMock({ captured: capturedFluxPro }),
+    });
+    expect(capturedFluxPro.post?.url).toBe("https://fal.run/fal-ai/flux-2-pro");
+    const fluxProBody = JSON.parse(String(capturedFluxPro.post?.init?.body)) as Record<string, unknown>;
+    expect(fluxProBody).toEqual({
+      prompt: "Opryskiwacz precyzyjny",
+      image_size: "landscape_16_9",
+      num_images: 1,
+    });
+    expect(fluxProBody).not.toHaveProperty("aspect_ratio");
   });
 
   it("brak FAL_API_KEY → czytelny błąd", async () => {
@@ -1649,7 +1739,7 @@ describe("MEDIA-4: buildContentHashedInlineKey, uploadOptimizedInlineToR2 i prom
     });
 
     const trailingCleanliness =
-      "Unmarked generic equipment and structures finished in neutral matte grey, dark olive, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and housings. Clean open sky or calm neutral background with unobstructed, spotless frame edges and corners. Raw unedited documentary camera capture with authentic natural surface textures, balanced realistic framing and natural distance.";
+      "Unmarked generic equipment and structures finished in neutral matte grey, matte charcoal, matte slate grey, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and housings. Clean open sky or calm neutral background with unobstructed, spotless frame edges and corners. Raw unedited documentary camera capture with authentic natural surface textures, balanced realistic framing and natural distance.";
 
     for (const prompt of [coverPrompt, inlinePrompt]) {
       expect(prompt).not.toContain("\n");
@@ -1886,6 +1976,57 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
     expect(prompt).toContain("parallel rows");
     expect(prompt).toContain("Avoid documents, folders, papers, UI screens, holograms");
     expect(prompt).toContain("Strictly positive wording");
+    // MEDIA-PROMPT-R2/R3: zakaz pojazdów drogowych i maszyn w biznesie, neutralna szara paleta (bez olive/brand colors),
+    // 1 maszyna z tylnego 3/4 w głąb kadru, geometria PV/maszyn, mocniejszy zakaz meta-otwarć
+    expect(prompt).toContain("matte graphite, matte charcoal, or matte slate grey");
+    expect(prompt).toMatch(/Never use green,\s*olive,\s*yellow,\s*red,\s*or blue paint/i);
+    expect(prompt).toMatch(/never depict cars,\s*vans.*pickups,\s*trucks/i);
+    expect(prompt).toMatch(/Biznes AgTech i Prawo.*do not add any agricultural machinery/i);
+    expect(prompt).toMatch(/at most ONE main working machine/i);
+    expect(prompt).toMatch(/never depict a self-moving trailer\/cart without a tractor/i);
+    expect(prompt).toMatch(/rear three-quarter angle moving away into the depth of the frame/i);
+    expect(prompt).toMatch(/never horizontally across the frame/i);
+    expect(prompt).toMatch(/identical tilt angle with clear open spacing between rows/i);
+    expect(prompt).toMatch(/strictly parallel to crop rows,\s*tramlines,\s*or a straight cut line/i);
+    expect(prompt).toMatch(/Elevated wide documentary frame of\.\.\..*A wide medium-distance documentary view of\.\.\..*A wide documentary photograph of\.\.\..*Photorealistic\.\.\./i);
+  });
+
+  it("IMAGE_SPATIAL_RULES nie zawiera klauzuli o airborne subject, a buildPromptFromScene zwraca zwięzły prompt bez negatywnych triggerów", () => {
+    for (const category of CATEGORIES) {
+      const cover = buildEditorialImagePrompt({ title: "Nowa technologia", category });
+      const inline = buildInlineImagePrompt({
+        title: "Nowa technologia",
+        category,
+        slotIndex: 1,
+        sectionHeading: "Szczegóły",
+      });
+      expect(cover.toLowerCase()).not.toContain("airborne subject");
+      expect(cover.toLowerCase()).not.toContain("dark olive");
+      expect(inline.toLowerCase()).not.toContain("airborne subject");
+      expect(inline.toLowerCase()).not.toContain("dark olive");
+    }
+
+    const scene =
+      "A matte graphite field sprayer seen from a rear three-quarter angle traveling away into the depth of the frame along straight tramlines through uniform rows of green maize, boom positioned perpendicular to the crop rows under clear morning sunlight from the left, wheels aligned cleanly inside the soil tracks, calm open sky above and dry dark earth stretching steadily toward a distant tree line.";
+    const prompt = buildPromptFromScene(scene);
+    const wordCount = prompt.split(/\s+/).filter(Boolean).length;
+
+    expect(prompt).toContain("16:9");
+    expect(prompt).toContain(scene);
+    expect(prompt).toContain("contact shadows");
+    expect(prompt).toContain("Unmarked generic neutral matte surfaces, panels, and housings");
+    expect(prompt).toContain("unobstructed frame edges and corners");
+    expect(wordCount).toBeGreaterThanOrEqual(90);
+    expect(wordCount).toBeLessThanOrEqual(145);
+
+    const lower = prompt.toLowerCase();
+    expect(lower).not.toContain("airborne subject");
+    expect(lower).not.toContain("no logo");
+    expect(lower).not.toContain("no text");
+    expect(lower).not.toContain("no watermark");
+    for (const trigger of FORBIDDEN_PROMPT_TRIGGERS) {
+      expect(lower).not.toContain(trigger);
+    }
   });
 
   it("composeVisualScenePrompts bez brief z kluczem i bez composeImageBrief zwraca null bez sieci", async () => {
@@ -2005,8 +2146,9 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
 
       const fullPrompt = buildPromptFromScene(brief!.inline_scenes[0]!.scene);
       expect(fullPrompt).toContain("16:9");
-      expect(fullPrompt).toContain("contact shadow");
-      expect(fullPrompt).toContain("Unmarked generic equipment and structures");
+      expect(fullPrompt).toContain("contact shadows");
+      expect(fullPrompt).toContain("Unmarked generic neutral matte surfaces, panels, and housings");
+      expect(fullPrompt.toLowerCase()).not.toContain("airborne subject");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -2140,7 +2282,7 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
     // Cover używa czystej sceny EN (bez surowego polskiego tytułu z nazwą firmy Doral)
     expect(seenPrompts[0]).toContain("Wide sunlit rows of matte grey elevated solar panels");
     expect(seenPrompts[0]).not.toContain("Doral");
-    expect(seenPrompts[0]).toContain("Unmarked generic equipment and structures");
+    expect(seenPrompts[0]).toContain("Unmarked generic neutral matte surfaces, panels, and housings");
     // Slot 1 używa czystej sceny EN
     expect(seenPrompts[1]).toContain("Close-up of a galvanized steel post anchored straight into dry arable soil");
     expect(seenPrompts[1]).not.toContain("Doral");
