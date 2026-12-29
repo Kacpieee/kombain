@@ -7,7 +7,7 @@ export interface Queryable {
 }
 
 export type SourceType = "rss" | "scraper";
-export type ArticleStatus = "published" | "rejected" | "draft";
+export type ArticleStatus = "published" | "rejected" | "draft" | "scheduled";
 
 export const MEDIA_STATUSES = ["pending_media", "ready", "ai", "default"] as const;
 export type MediaStatus = (typeof MEDIA_STATUSES)[number];
@@ -111,7 +111,7 @@ export interface InlineMediaMetaEntry {
 }
 
 export interface ListArticlesForMediaOptions {
-  status?: "all" | "published" | "draft";
+  status?: "all" | "published" | "draft" | "scheduled";
   limit?: number;
   search?: string;
 }
@@ -196,6 +196,51 @@ export interface UpdatedArticleMediaContentRow {
   text_content: string | null;
   needs_human_check: boolean;
   published_at: Date | null;
+}
+
+export interface ScheduledArticleRow {
+  id: string;
+  article_no: number;
+  slug: string | null;
+  title: string;
+  category_slug: string | null;
+  media_status: MediaStatus | null;
+  needs_human_check: boolean;
+  published_at: Date | null;
+}
+
+export interface ScheduleArticleResultRow {
+  id: string;
+  article_no: number;
+  slug: string | null;
+  title: string;
+  status: ArticleStatus;
+  category_slug: string | null;
+  media_status: MediaStatus | null;
+  needs_human_check: boolean;
+  published_at: Date | null;
+}
+
+export interface PromotedScheduledArticleRow {
+  id: string;
+  article_no: number;
+  slug: string | null;
+  title: string;
+  category_slug: string | null;
+  published_at: Date;
+}
+
+export interface BlockedDueScheduledArticleRow {
+  id: string;
+  article_no: number;
+  slug: string | null;
+  title: string;
+  category_id: string | null;
+  category_slug: string | null;
+  media_status: MediaStatus | null;
+  needs_human_check: boolean;
+  published_at: Date;
+  missing_reasons: string[];
 }
 
 const json = (value: unknown): string | null => (value === undefined || value === null ? null : JSON.stringify(value));
@@ -296,7 +341,7 @@ export async function checkUrlDuplicate(
 ): Promise<boolean> {
   const sql =
     options?.allowDraftRetry === true
-      ? `SELECT 1 AS found FROM articles WHERE source_url = $1 AND status IN ('published', 'rejected') LIMIT 1`
+      ? `SELECT 1 AS found FROM articles WHERE source_url = $1 AND status IN ('published', 'rejected', 'scheduled') LIMIT 1`
       : `SELECT 1 AS found FROM articles WHERE source_url = $1 LIMIT 1`;
   const result = await db.query(sql, [sourceUrl]);
   return result.rowCount !== null && result.rowCount > 0;
@@ -328,7 +373,7 @@ export async function batchCheckKnownUrls(
   const includeDrafts = options?.includeDrafts ?? true;
   const sql = includeDrafts
     ? `SELECT source_url FROM articles WHERE source_url = ANY($1::text[])`
-    : `SELECT source_url FROM articles WHERE source_url = ANY($1::text[]) AND status IN ('published', 'rejected')`;
+    : `SELECT source_url FROM articles WHERE source_url = ANY($1::text[]) AND status IN ('published', 'rejected', 'scheduled')`;
   const { rows } = await db.query<{ source_url: string }>(sql, [unique]);
   for (const row of rows) known.add(row.source_url);
   return known;
@@ -338,12 +383,14 @@ export async function batchCheckKnownUrls(
 export async function countPublishedLast24h(db: Queryable): Promise<number> {
   const { rows } = await db.query<{ count: number }>(
     `SELECT COUNT(*)::int AS count FROM articles
-     WHERE status = 'published' AND published_at >= NOW() - INTERVAL '24 hours'`
+     WHERE status = 'published'
+       AND published_at >= NOW() - INTERVAL '24 hours'
+       AND published_at <= NOW()`
   );
   return Number(rows[0]?.count ?? 0);
 }
 
-// 3. Kontekst historyczny Bramkarza (30 dni, tylko published, twardy limit wierszy)
+// 3. Kontekst historyczny Bramkarza (30 dni, published + scheduled, twardy limit wierszy)
 export const DEFAULT_HISTORY_30D_LIMIT = 100;
 export const MAX_HISTORY_30D_LIMIT = 500;
 
@@ -356,7 +403,7 @@ export async function fetchHistoricalContext30d(
     : DEFAULT_HISTORY_30D_LIMIT;
   const { rows } = await db.query<{ title: string; tech_summary: unknown }>(
     `SELECT title, tech_summary FROM articles
-     WHERE status = 'published' AND created_at > NOW() - INTERVAL '30 days'
+     WHERE status IN ('published', 'scheduled') AND created_at > NOW() - INTERVAL '30 days'
      ORDER BY created_at DESC
      LIMIT $1`,
     [safeLimit]
@@ -501,7 +548,7 @@ export async function updateArticleMedia(
              media_status = $5,
              external_refs = CASE WHEN $6::boolean THEN $7::jsonb ELSE external_refs END,
              status = 'published',
-             published_at = COALESCE(published_at, NOW()),
+             published_at = CASE WHEN published_at IS NOT NULL AND published_at <= NOW() THEN published_at ELSE NOW() END,
              needs_human_check = false
          WHERE id = $1
          RETURNING id, slug, status, image_url, image_attribution, image_source_url,
@@ -586,7 +633,7 @@ function mapArticleForMediaRow(row: RawArticleForMediaRow): ArticleForMediaRow {
 }
 
 /**
- * Lista artykułów (published/draft, nigdy rejected) pod zarządzanie mediami CLI (MEDIA-4).
+ * Lista artykułów (published/draft/scheduled, nigdy rejected) pod zarządzanie mediami CLI (MEDIA-4).
  * Limit klamrowany do 1..50 (domyślnie 20), opcjonalne wyszukiwanie ILIKE po title lub slug.
  */
 export async function listArticlesForMedia(
@@ -600,7 +647,9 @@ export async function listArticlesForMedia(
       : DEFAULT_PENDING_MEDIA_LIMIT;
 
   const statusFilter =
-    opts?.status === "published" || opts?.status === "draft" ? opts.status : "all";
+    opts?.status === "published" || opts?.status === "draft" || opts?.status === "scheduled"
+      ? opts.status
+      : "all";
   const rawSearch = typeof opts?.search === "string" ? opts.search.trim() : "";
   const searchPattern = rawSearch.length > 0 ? "%" + escapeLikePattern(rawSearch) + "%" : null;
 
@@ -612,8 +661,8 @@ export async function listArticlesForMedia(
      FROM articles a
      LEFT JOIN categories c ON c.id = a.category_id
      WHERE (
-       ($1::varchar = 'all' AND a.status IN ('published', 'draft'))
-       OR ($1::varchar IN ('published', 'draft') AND a.status = $1::varchar)
+       ($1::varchar = 'all' AND a.status IN ('published', 'draft', 'scheduled'))
+       OR ($1::varchar IN ('published', 'draft', 'scheduled') AND a.status = $1::varchar)
      )
        AND (
          $2::text IS NULL
@@ -785,7 +834,11 @@ export async function updateArticleMediaContent(
          inline_media_meta = CASE WHEN $12::boolean THEN $13::jsonb ELSE inline_media_meta END,
          external_refs = CASE WHEN $14::boolean THEN $15::jsonb ELSE external_refs END,
          status = CASE WHEN $16::boolean THEN 'published' ELSE status END,
-         published_at = CASE WHEN $16::boolean THEN COALESCE(published_at, NOW()) ELSE published_at END,
+         published_at = CASE
+           WHEN $16::boolean THEN
+             CASE WHEN published_at IS NOT NULL AND published_at <= NOW() THEN published_at ELSE NOW() END
+           ELSE published_at
+         END,
          needs_human_check = CASE WHEN $16::boolean THEN false ELSE needs_human_check END
      WHERE id = $1 AND status <> 'rejected'
      RETURNING id, article_no, slug, status, image_url, image_attribution, image_source_url,
@@ -847,4 +900,191 @@ export async function linkArticleTags(db: Queryable, articleId: string, tagId: s
      ON CONFLICT (article_id, tag_id) DO NOTHING`,
     [articleId, tagId]
   );
+}
+
+// 9. Planowana publikacja (SCHED-1)
+
+export const DEFAULT_SCHEDULED_LIMIT = 50;
+export const MAX_SCHEDULED_LIMIT = 100;
+
+interface RawScheduleArticleResultRow extends Omit<ScheduleArticleResultRow, "article_no"> {
+  article_no: string | number;
+}
+
+interface RawScheduledArticleRow extends Omit<ScheduledArticleRow, "article_no"> {
+  article_no: string | number;
+}
+
+interface RawPromotedScheduledArticleRow extends Omit<PromotedScheduledArticleRow, "article_no"> {
+  article_no: string | number;
+}
+
+interface RawBlockedDueScheduledArticleRow
+  extends Omit<BlockedDueScheduledArticleRow, "article_no" | "missing_reasons"> {
+  article_no: string | number;
+}
+
+function collectBlockedScheduledReasons(row: RawBlockedDueScheduledArticleRow): string[] {
+  const reasons: string[] = [];
+  if (row.slug === null || row.slug.trim().length === 0) reasons.push("slug");
+  if (row.category_id === null) reasons.push("category_id");
+  if ((row.media_status ?? "ready") === "pending_media") reasons.push("pending_media");
+  if (row.needs_human_check) reasons.push("needs_human_check");
+  return reasons;
+}
+
+/**
+ * Atomowo planuje publikację artykułu (status draft/scheduled -> scheduled) z podaną datą.
+ * Wymaga niepustego sluga, przypisanej kategorii, braku pending_media i needs_human_check = false.
+ */
+export async function scheduleArticle(
+  db: Queryable,
+  articleId: string,
+  publishAt: Date | string
+): Promise<ScheduleArticleResultRow | null> {
+  const timestamp = publishAt instanceof Date ? publishAt.toISOString() : publishAt;
+  const { rows } = await db.query<RawScheduleArticleResultRow>(
+    `WITH updated AS (
+       UPDATE articles
+       SET status = 'scheduled',
+           published_at = $2::timestamptz
+       WHERE id = $1
+         AND status IN ('draft', 'scheduled')
+         AND slug IS NOT NULL
+         AND btrim(slug) <> ''
+         AND category_id IS NOT NULL
+         AND COALESCE(media_status, 'ready') <> 'pending_media'
+         AND needs_human_check = false
+       RETURNING id, article_no, slug, title, status, category_id,
+                 media_status, needs_human_check, published_at
+     )
+     SELECT u.id, u.article_no, u.slug, u.title, u.status,
+            c.slug AS category_slug, u.media_status, u.needs_human_check, u.published_at
+     FROM updated u
+     LEFT JOIN categories c ON c.id = u.category_id`,
+    [articleId, timestamp]
+  );
+  if (!rows[0]) return null;
+  return {
+    ...rows[0],
+    article_no: toArticleNo(rows[0].article_no),
+  };
+}
+
+/**
+ * Atomowo cofa zaplanowany artykuł (status scheduled -> draft, published_at = NULL).
+ */
+export async function unscheduleArticle(
+  db: Queryable,
+  articleId: string
+): Promise<ScheduleArticleResultRow | null> {
+  const { rows } = await db.query<RawScheduleArticleResultRow>(
+    `WITH updated AS (
+       UPDATE articles
+       SET status = 'draft',
+           published_at = NULL
+       WHERE id = $1
+         AND status = 'scheduled'
+       RETURNING id, article_no, slug, title, status, category_id,
+                 media_status, needs_human_check, published_at
+     )
+     SELECT u.id, u.article_no, u.slug, u.title, u.status,
+            c.slug AS category_slug, u.media_status, u.needs_human_check, u.published_at
+     FROM updated u
+     LEFT JOIN categories c ON c.id = u.category_id`,
+    [articleId]
+  );
+  if (!rows[0]) return null;
+  return {
+    ...rows[0],
+    article_no: toArticleNo(rows[0].article_no),
+  };
+}
+
+/**
+ * Lista artykułów o statusie scheduled posortowana rosnąco po published_at i id.
+ */
+export async function listScheduledArticles(
+  db: Queryable,
+  limit: number = DEFAULT_SCHEDULED_LIMIT
+): Promise<ScheduledArticleRow[]> {
+  const safeLimit = Number.isFinite(limit)
+    ? Math.min(MAX_SCHEDULED_LIMIT, Math.max(1, Math.trunc(limit)))
+    : DEFAULT_SCHEDULED_LIMIT;
+  const { rows } = await db.query<RawScheduledArticleRow>(
+    `SELECT a.id, a.article_no, a.slug, a.title,
+            c.slug AS category_slug, a.media_status, a.needs_human_check, a.published_at
+     FROM articles a
+     LEFT JOIN categories c ON c.id = a.category_id
+     WHERE a.status = 'scheduled'
+     ORDER BY a.published_at ASC, a.id ASC
+     LIMIT $1`,
+    [safeLimit]
+  );
+  return rows.map((row) => ({
+    ...row,
+    article_no: toArticleNo(row.article_no),
+  }));
+}
+
+/**
+ * Atomowo promuje przeterminowane, kompletne artykuły scheduled do statusu published.
+ */
+export async function promoteDueScheduledArticles(
+  db: Queryable
+): Promise<PromotedScheduledArticleRow[]> {
+  const { rows } = await db.query<RawPromotedScheduledArticleRow>(
+    `WITH promoted AS (
+       UPDATE articles
+       SET status = 'published'
+       WHERE status = 'scheduled'
+         AND published_at IS NOT NULL
+         AND published_at <= NOW()
+         AND slug IS NOT NULL
+         AND btrim(slug) <> ''
+         AND category_id IS NOT NULL
+         AND COALESCE(media_status, 'ready') <> 'pending_media'
+         AND needs_human_check = false
+       RETURNING id, article_no, slug, title, category_id, published_at
+     )
+     SELECT p.id, p.article_no, p.slug, p.title,
+            c.slug AS category_slug, p.published_at
+     FROM promoted p
+     LEFT JOIN categories c ON c.id = p.category_id
+     ORDER BY p.published_at ASC, p.id ASC`
+  );
+  return rows.map((row) => ({
+    ...row,
+    article_no: toArticleNo(row.article_no),
+  }));
+}
+
+/**
+ * Zwraca przeterminowane artykuły scheduled, które nie spełniają warunków promocji.
+ */
+export async function fetchBlockedDueScheduledArticles(
+  db: Queryable
+): Promise<BlockedDueScheduledArticleRow[]> {
+  const { rows } = await db.query<RawBlockedDueScheduledArticleRow>(
+    `SELECT a.id, a.article_no, a.slug, a.title, a.category_id,
+            c.slug AS category_slug, a.media_status, a.needs_human_check, a.published_at
+     FROM articles a
+     LEFT JOIN categories c ON c.id = a.category_id
+     WHERE a.status = 'scheduled'
+       AND a.published_at IS NOT NULL
+       AND a.published_at <= NOW()
+       AND (
+         a.slug IS NULL
+         OR btrim(a.slug) = ''
+         OR a.category_id IS NULL
+         OR COALESCE(a.media_status, 'ready') = 'pending_media'
+         OR a.needs_human_check = true
+       )
+     ORDER BY a.published_at ASC, a.id ASC`
+  );
+  return rows.map((row) => ({
+    ...row,
+    article_no: toArticleNo(row.article_no),
+    missing_reasons: collectBlockedScheduledReasons(row),
+  }));
 }

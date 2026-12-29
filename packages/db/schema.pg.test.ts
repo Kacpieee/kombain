@@ -7,6 +7,7 @@ import {
   countPublishedLast24h,
   fetchActiveSources,
   fetchArticleForMediaAttach,
+  fetchBlockedDueScheduledArticles,
   fetchHistoricalContext30d,
   fetchPendingMediaArticles,
   getCategoryId,
@@ -14,10 +15,14 @@ import {
   insertRejected,
   linkArticleTags,
   listArticlesForMedia,
+  listScheduledArticles,
   markSourceChecked,
+  promoteDueScheduledArticles,
   recordSourceError,
   resolveArticleForMedia,
+  scheduleArticle,
   syncTags,
+  unscheduleArticle,
   updateArticleMedia,
   updateArticleMediaContent,
   type InlineMediaMetaEntry,
@@ -114,12 +119,17 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     expect(rows[0]!.count).toBe("6");
   });
 
-  it("CHECK status: tylko published/rejected/draft", async () => {
+  it("CHECK status: tylko published/rejected/draft/scheduled", async () => {
     await expect(
       db.query(
         `INSERT INTO articles (status, title, source_url) VALUES ('garbage', 'T', 'https://a.pl/bad')`
       )
-    ).rejects.toMatchObject({ code: "23514" });
+    ).rejects.toMatchObject({ code: "23514", constraint: "articles_status_check" });
+    await expect(
+      db.query(
+        `INSERT INTO articles (status, title, source_url) VALUES ('scheduled', 'T', 'https://a.pl/sched-no-cat')`
+      )
+    ).rejects.toMatchObject({ code: "23514", constraint: "chk_articles_category" });
   });
 
   it("CHECK category: published bez kategorii odrzucony", async () => {
@@ -2239,5 +2249,358 @@ describePg("PG: schema + 8 zapytań (integracja)", () => {
     });
     const afterLegacyClear = await resolveArticleForMedia(db as never, articleId);
     expect(afterLegacyClear.ok && afterLegacyClear.article.external_refs).toEqual([]);
+  });
+
+  // ---- SCHED-1: planowana publikacja (status = 'scheduled') ----
+
+  it("migrate-scheduled-publishing.sql: idempotentny re-run ze starym nienazwanym CHECK bez 'scheduled' i zachowaniem chk_articles_category", async () => {
+    const migration = readFileSync(
+      new URL("../../deploy/sql/migrate-scheduled-publishing.sql", import.meta.url),
+      "utf8"
+    );
+    const schema = "mig_scheduled_test";
+
+    await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    await db.query("CREATE SCHEMA " + schema);
+    await db.query("SET search_path TO " + schema + ", public");
+
+    try {
+      await db.query(
+        `CREATE TABLE articles (
+           id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+           category_id UUID,
+           status VARCHAR(20) NOT NULL,
+           title VARCHAR(255) NOT NULL,
+           slug VARCHAR(255) UNIQUE,
+           source_url TEXT NOT NULL UNIQUE,
+           published_at TIMESTAMPTZ,
+           CONSTRAINT chk_articles_category CHECK (status = 'rejected' OR category_id IS NOT NULL)
+         );`
+      );
+      await db.query(
+        `ALTER TABLE articles ADD CONSTRAINT legacy_old_status_chk
+         CHECK (status IN ('published', 'rejected', 'draft'));`
+      );
+
+      // Przed migracją 'scheduled' jest odrzucany.
+      await expect(
+        db.query(
+          `INSERT INTO articles (category_id, status, title, slug, source_url)
+           VALUES (uuid_generate_v4(), 'scheduled', 'Przed', 'przed', 'https://mig.example/sched-before')`
+        )
+      ).rejects.toMatchObject({ code: "23514" });
+
+      // 2× idempotentne uruchomienie migracji.
+      await db.query(migration);
+      await db.query(migration);
+
+      // Weryfikacja constraintów i indeksu.
+      const { rows: constraints } = await db.query<{ conname: string }>(
+        `SELECT c.conname FROM pg_constraint c
+         JOIN pg_class t ON t.oid = c.conrelid
+         JOIN pg_namespace n ON n.oid = t.relnamespace
+         WHERE n.nspname = $1 AND t.relname = 'articles' AND c.contype = 'c'
+         ORDER BY c.conname`,
+        [schema]
+      );
+      const names = constraints.map((r) => r.conname);
+      expect(names).toContain("articles_status_check");
+      expect(names).toContain("chk_articles_category");
+      expect(names).not.toContain("legacy_old_status_chk");
+
+      const { rows: indexes } = await db.query<{ indexname: string }>(
+        `SELECT indexname FROM pg_indexes WHERE schemaname = $1 AND tablename = 'articles'`,
+        [schema]
+      );
+      expect(indexes.map((r) => r.indexname)).toContain("idx_articles_scheduled_due");
+
+      // 'scheduled' z kategorią działa; śmieć i brak kategorii dalej odrzucane.
+      await db.query(
+        `INSERT INTO articles (category_id, status, title, slug, source_url, published_at)
+         VALUES (uuid_generate_v4(), 'scheduled', 'Po migracji', 'po-migracji', 'https://mig.example/sched-ok', NOW() + INTERVAL '2 hours')`
+      );
+      await expect(
+        db.query(
+          `INSERT INTO articles (category_id, status, title, slug, source_url)
+           VALUES (uuid_generate_v4(), 'garbage', 'Smiec', 'smiec', 'https://mig.example/sched-bad')`
+        )
+      ).rejects.toMatchObject({ code: "23514", constraint: "articles_status_check" });
+      await expect(
+        db.query(
+          `INSERT INTO articles (status, title, slug, source_url)
+           VALUES ('scheduled', 'Bez kategorii', 'bez-kat', 'https://mig.example/sched-no-cat')`
+        )
+      ).rejects.toMatchObject({ code: "23514", constraint: "chk_articles_category" });
+
+      // Przypadek 2: istniejący constraint o tej samej nazwie articles_status_check, ale bez 'scheduled'.
+      await db.query("ALTER TABLE articles DROP CONSTRAINT articles_status_check");
+      await db.query(
+        `ALTER TABLE articles ADD CONSTRAINT articles_status_check
+         CHECK (status IN ('published', 'rejected', 'draft')) NOT VALID`
+      );
+      await db.query(migration);
+      await db.query(
+        `INSERT INTO articles (category_id, status, title, slug, source_url)
+         VALUES (uuid_generate_v4(), 'scheduled', 'Po naprawie nazwy', 'po-naprawie', 'https://mig.example/sched-renamed')`
+      );
+    } finally {
+      await db.query("RESET search_path");
+      await db.query("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
+    }
+  });
+
+  it("SCHED-1: scheduleArticle, unscheduleArticle i listScheduledArticles", async () => {
+    const t1 = new Date("2027-02-01T10:00:00.000Z");
+    const t2 = new Date("2027-02-01T08:00:00.000Z");
+    const t3 = new Date("2027-02-01T12:00:00.000Z");
+
+    const draftOk1 = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Draft OK 1",
+      slug: "draft-ok-1",
+      sourceUrl: "https://a.pl/sched-ok-1",
+      mediaStatus: "ai",
+      needsHumanCheck: false,
+    }))!;
+    const draftOk2 = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Draft OK 2",
+      slug: "draft-ok-2",
+      sourceUrl: "https://a.pl/sched-ok-2",
+      mediaStatus: "ready",
+      needsHumanCheck: false,
+    }))!;
+    const draftPending = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Draft pending",
+      slug: "draft-pending",
+      sourceUrl: "https://a.pl/sched-pending",
+      mediaStatus: "pending_media",
+      needsHumanCheck: false,
+    }))!;
+    const draftHuman = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Draft human",
+      slug: "draft-human",
+      sourceUrl: "https://a.pl/sched-human",
+      mediaStatus: "ready",
+      needsHumanCheck: true,
+    }))!;
+    const draftNoSlug = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Draft no slug",
+      slug: null,
+      sourceUrl: "https://a.pl/sched-no-slug",
+      mediaStatus: "ready",
+      needsHumanCheck: false,
+    }))!;
+    const pubId = (await insertArticle(db, {
+      ...BASE,
+      status: "published",
+      categoryId,
+      title: "Published",
+      slug: "sched-pub",
+      sourceUrl: "https://a.pl/sched-pub",
+    }))!;
+    const rejId = (await insertRejected(db, {
+      title: "Rejected",
+      sourceUrl: "https://a.pl/sched-rej",
+      reason: "x",
+      sourceId: null,
+    }))!;
+
+    // Odmowy
+    await expect(scheduleArticle(db as never, draftPending, t1)).resolves.toBeNull();
+    await expect(scheduleArticle(db as never, draftHuman, t1)).resolves.toBeNull();
+    await expect(scheduleArticle(db as never, draftNoSlug, t1)).resolves.toBeNull();
+    await expect(scheduleArticle(db as never, pubId, t1)).resolves.toBeNull();
+    await expect(scheduleArticle(db as never, rejId, t1)).resolves.toBeNull();
+
+    // Sukcesy + przesunięcie już zaplanowanego
+    const s1 = await scheduleArticle(db as never, draftOk1, t1);
+    const s2 = await scheduleArticle(db as never, draftOk2, t2);
+    expect(s1).toMatchObject({ id: draftOk1, status: "scheduled", category_slug: "agroenergetyka" });
+    expect(s2?.published_at?.toISOString()).toBe(t2.toISOString());
+
+    const listed1 = await listScheduledArticles(db as never);
+    expect(listed1.map((r) => r.id)).toEqual([draftOk2, draftOk1]);
+
+    // Przesunięcie draftOk2 po draftOk1
+    await scheduleArticle(db as never, draftOk2, t3);
+    const listed2 = await listScheduledArticles(db as never);
+    expect(listed2.map((r) => r.id)).toEqual([draftOk1, draftOk2]);
+
+    // unscheduleArticle: cofa scheduled -> draft + published_at = NULL; odmawia published
+    await expect(unscheduleArticle(db as never, pubId)).resolves.toBeNull();
+    const unsched = await unscheduleArticle(db as never, draftOk1);
+    expect(unsched).toMatchObject({ id: draftOk1, status: "draft", published_at: null });
+    const listed3 = await listScheduledArticles(db as never);
+    expect(listed3.map((r) => r.id)).toEqual([draftOk2]);
+  });
+
+  it("SCHED-1: promoteDueScheduledArticles promuje tylko due+kompletne, fetchBlockedDueScheduledArticles zwraca przeterminowane niekompletne", async () => {
+    const dueReady = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Due ready",
+      slug: "due-ready",
+      sourceUrl: "https://a.pl/due-ready",
+      mediaStatus: "ready",
+      needsHumanCheck: false,
+    }))!;
+    const futureReady = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Future ready",
+      slug: "future-ready",
+      sourceUrl: "https://a.pl/future-ready",
+      mediaStatus: "ai",
+      needsHumanCheck: false,
+    }))!;
+    const duePending = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Due pending",
+      slug: "due-pending",
+      sourceUrl: "https://a.pl/due-pending",
+      mediaStatus: "pending_media",
+      needsHumanCheck: false,
+    }))!;
+    const dueNoSlug = (await insertArticle(db, {
+      ...BASE,
+      status: "draft",
+      categoryId,
+      title: "Due no slug",
+      slug: null,
+      sourceUrl: "https://a.pl/due-no-slug",
+      mediaStatus: "ready",
+      needsHumanCheck: true,
+    }))!;
+
+    await db.query(
+      "UPDATE articles SET status = 'scheduled', published_at = NOW() - INTERVAL '5 minutes' WHERE id = ANY($1::uuid[])",
+      [[dueReady, duePending, dueNoSlug]]
+    );
+    await db.query(
+      "UPDATE articles SET status = 'scheduled', published_at = NOW() + INTERVAL '2 hours' WHERE id = $1",
+      [futureReady]
+    );
+
+    const promoted = await promoteDueScheduledArticles(db as never);
+    expect(promoted).toHaveLength(1);
+    expect(promoted[0]).toMatchObject({
+      id: dueReady,
+      slug: "due-ready",
+      title: "Due ready",
+      category_slug: "agroenergetyka",
+    });
+
+    const blocked = await fetchBlockedDueScheduledArticles(db as never);
+    expect(blocked.map((r) => r.id).sort()).toEqual([dueNoSlug, duePending].sort());
+    const pendingRow = blocked.find((r) => r.id === duePending);
+    const noSlugRow = blocked.find((r) => r.id === dueNoSlug);
+    expect(pendingRow?.missing_reasons).toEqual(["pending_media"]);
+    expect(noSlugRow?.missing_reasons).toEqual(["slug", "needs_human_check"]);
+
+    // futureReady pozostał scheduled
+    const remaining = await listScheduledArticles(db as never);
+    expect(remaining.map((r) => r.id).sort()).toEqual([dueNoSlug, duePending, futureReady].sort());
+  });
+
+  it("SCHED-1: countPublishedLast24h, fetchHistoricalContext30d, dedup i publish=true dla przyszłego published_at", async () => {
+    const pubNow = (await insertArticle(db, {
+      ...BASE,
+      status: "published",
+      categoryId,
+      title: "Pub now",
+      slug: "sched-pub-now",
+      sourceUrl: "https://a.pl/sched-cap-now",
+    }))!;
+    const pubFuture = (await insertArticle(db, {
+      ...BASE,
+      status: "published",
+      categoryId,
+      title: "Pub future",
+      slug: "sched-pub-future",
+      sourceUrl: "https://a.pl/sched-cap-future",
+    }))!;
+    await db.query("UPDATE articles SET published_at = NOW() + INTERVAL '6 hours' WHERE id = $1", [pubFuture]);
+
+    const scheduledId = (await insertArticle(db, {
+      ...BASE,
+      status: "scheduled",
+      categoryId,
+      title: "Scheduled item",
+      slug: "sched-item",
+      sourceUrl: "https://a.pl/sched-item",
+    }))!;
+    await db.query("UPDATE articles SET published_at = NOW() + INTERVAL '3 hours' WHERE id = $1", [scheduledId]);
+
+    // 1. countPublishedLast24h ignoruje scheduled i przyszłe published_at
+    await expect(countPublishedLast24h(db as never)).resolves.toBe(1);
+
+    // 2. fetchHistoricalContext30d obejmuje scheduled
+    const history = await fetchHistoricalContext30d(db as never);
+    expect(history.map((r) => r.title)).toContain("Scheduled item");
+    expect(history.map((r) => r.title)).toContain("Pub now");
+
+    // 3. checkUrlDuplicate i batchCheckKnownUrls chronią scheduled nawet przy allowDraftRetry / includeDrafts=false
+    await expect(checkUrlDuplicate(db as never, "https://a.pl/sched-item", { allowDraftRetry: true })).resolves.toBe(
+      true
+    );
+    const known = await batchCheckKnownUrls(db as never, ["https://a.pl/sched-item", "https://a.pl/brak"], {
+      includeDrafts: false,
+    });
+    expect([...known]).toEqual(["https://a.pl/sched-item"]);
+
+    // 4. listArticlesForMedia obsługuje status='scheduled' i 'all'
+    const onlySched = await listArticlesForMedia(db as never, { status: "scheduled" });
+    expect(onlySched.map((r) => r.id)).toEqual([scheduledId]);
+
+    // 5. updateArticleMedia i updateArticleMediaContent z publish=true zastępują przyszłe published_at przez NOW()
+    const beforeMs = Date.now();
+    const updated1 = await updateArticleMedia(db as never, {
+      articleId: scheduledId,
+      imageUrl: "https://media.kombain.pl/articles/sched-item-12345678.webp",
+      imageAttribution: null,
+      imageSourceUrl: null,
+      mediaStatus: "ai",
+      publish: true,
+    });
+    expect(updated1?.status).toBe("published");
+    expect(updated1?.published_at!.getTime()).toBeLessThanOrEqual(Date.now() + 5000);
+    expect(updated1?.published_at!.getTime()).toBeGreaterThanOrEqual(beforeMs - 5000);
+
+    const updated2 = await updateArticleMediaContent(db as never, {
+      articleId: pubFuture,
+      mediaStatus: "ready",
+      publish: true,
+    });
+    expect(updated2?.status).toBe("published");
+    expect(updated2?.published_at!.getTime()).toBeLessThanOrEqual(Date.now() + 5000);
+    expect(updated2?.published_at!.getTime()).toBeGreaterThanOrEqual(beforeMs - 5000);
+
+    // Past published_at zostaje zachowane bez zmian
+    const fixedPast = new Date("2026-10-01T12:00:00.000Z");
+    await db.query("UPDATE articles SET published_at = $2 WHERE id = $1", [pubNow, fixedPast]);
+    const updatedPast = await updateArticleMediaContent(db as never, {
+      articleId: pubNow,
+      mediaStatus: "ready",
+      publish: true,
+    });
+    expect(updatedPast?.published_at?.toISOString()).toBe(fixedPast.toISOString());
   });
 });
