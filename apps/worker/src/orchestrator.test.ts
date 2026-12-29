@@ -2817,4 +2817,102 @@ describe("runOnce — synteza 1–3 źródeł (F4-T4)", () => {
       )
     ).toBe(true);
   });
+
+  it("CAT-2: asDraft=true nie blokuje przez MAX_PUBLISHED_PER_DAY i respektuje limit (asDraft + pending_media)", async () => {
+    const store = fakeStore({ publishedLast24h: 10 });
+    store.seed({ sourceId: "s1", sourceUrl: "https://x/1", status: "scored", score: 10 });
+    store.seed({ sourceId: "s1", sourceUrl: "https://x/2", status: "scored", score: 9 });
+    store.seed({ sourceId: "s1", sourceUrl: "https://x/3", status: "scored", score: 8 });
+    const countPublished = vi.fn(async () => 10);
+    const seenUrls: string[] = [];
+    const events: Array<Record<string, unknown>> = [];
+
+    const report = await runOnce(POOL, { ...CONFIG, MAX_PUBLISHED_PER_RUN: 2, MAX_PUBLISHED_PER_DAY: 3 }, {
+      ...store.deps,
+      asDraft: true,
+      countPublishedLast24h: countPublished,
+      loadSources: async () => [],
+      process: vi.fn(async (_db, cand, opts): Promise<ArticleOutcome> => {
+        expect(opts?.asDraft).toBe(true);
+        seenUrls.push(cand.sourceUrl);
+        if (cand.sourceUrl.endsWith("/1")) {
+          return {
+            status: "draft",
+            articleId: "d-1",
+            slug: "ready-1",
+            title: "Ready 1",
+            needsHumanCheck: false,
+            mediaStatus: "ai",
+            asDraft: true,
+            via: "direct",
+            imageVia: "ai",
+          };
+        }
+        return {
+          status: "draft",
+          articleId: "pm-1",
+          slug: "pm-1",
+          title: "PM 1",
+          needsHumanCheck: true,
+          mediaStatus: "pending_media",
+          pendingMedia: true,
+          via: "direct",
+        };
+      }),
+      log: (event) => events.push(event),
+    });
+
+    expect(countPublished).not.toHaveBeenCalled();
+    expect(seenUrls).toEqual(["https://x/1", "https://x/2"]);
+    expect(report.daily_cap_reached).toBe(false);
+    expect(report.as_draft).toBe(true);
+    expect(report.as_draft_ready).toBe(1);
+    expect(report.pending_media).toBe(1);
+    expect(report.draft).toBe(0);
+    expect(report.draft_rate).toBe(0);
+    expect(report.articles).toEqual([
+      { id: "d-1", status: "draft", needs_human_check: false, media_status: "ai", title: "Ready 1", slug: "ready-1" },
+      { id: "pm-1", status: "draft", needs_human_check: true, media_status: "pending_media", title: "PM 1", slug: "pm-1" },
+    ]);
+    expect(
+      events.some(
+        (event) =>
+          event.event === "run_limit_reached" &&
+          event.as_draft === true &&
+          event.as_draft_ready === 1 &&
+          event.pending_media === 1
+      )
+    ).toBe(true);
+  });
+
+  it("CAT-2: --dry-run --as-draft nie blokuje przez daily_cap_reached i loguje asDraft: true", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const report = await runOnce(POOL, { ...CONFIG, MAX_PUBLISHED_PER_RUN: 1 }, {
+      dryRun: true,
+      asDraft: true,
+      countPublishedLast24h: async () => 99,
+      loadSources: async () => [SOURCES[0]!],
+      ingest: async () => ({
+        sourceId: "s1",
+        type: "rss" as const,
+        candidates: [candidate("s1", "https://x/dry-as-draft")],
+        error: null,
+      }),
+      process: vi.fn(async (_db, _cand, opts): Promise<ArticleOutcome> => {
+        expect(opts?.asDraft).toBe(true);
+        return {
+          status: "dry_run",
+          wouldBe: "draft",
+          asDraft: true,
+          via: "direct",
+        };
+      }),
+      log: (event) => events.push(event),
+    });
+
+    expect(report.daily_cap_reached).toBe(false);
+    expect(report.as_draft).toBe(true);
+    expect(events.some((event) => event.event === "dry_run" && event.asDraft === true && event.wouldBe === "draft")).toBe(true);
+    expect(events.some((event) => event.event === "run_summary" && event.as_draft === true)).toBe(true);
+  });
 });

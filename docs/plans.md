@@ -11,7 +11,6 @@
 
 ## TERAZ (aktywna kolejka — od góry, jeden na raz)
 
-- [ ] CAT-2 `[CORE]` — flaga `run --as-draft` (wyłącznie `--trigger manual`): pełne media AI/R2 (lub `pending_media`), zapis `status='draft'` (`needs_human_check=false` dla AI), nie konsumuje `MAX_PUBLISHED_PER_DAY`. Branch: `feat/worker-category-filter`.
 - [ ] SCHED-1 `[CORE]` — schemat PG (`articles.status='scheduled'`), idempotentna migracja `deploy/sql/migrate-scheduled-publishing.sql` (zero `DROP TABLE`), zapytania DB (`scheduleArticle`, `unscheduleArticle`, `listScheduledArticles`, `promoteDueScheduledArticles`, `fetchBlockedDueScheduledArticles`, `fetchHistoricalContext30d`, strażnik `published_at <= NOW()` w `updateArticleMedia*`). Branch: `feat/scheduled-publishing`.
 - [ ] SCHED-2 `[CORE]` — komendy CLI (`schedule-article`, `unschedule-article`, `list-scheduled`, `publish-scheduled`), purge `/sitemap.xml`, domknięcie `DR-15` (`CF_CACHE_PURGE_TOKEN` w `notify.ts` + walidacja `PUBLIC_SITE_URL` w `buildArticlePurgeUrls`), wrapper `deploy/scripts/publish-scheduled-cron.sh` (niezależny od `SCHEDULE_ENABLED`, cron co 5 min, Telegram tylko przy `promoted > 0` lub `blocked > 0`). Branch: `feat/scheduled-publishing`.
 - [ ] SCHED-3 `[CORE]` — Directus UI i Flows (`configure-directus-fields.sh`: status `scheduled` „Zaplanowany”; `configure-directus-ux.sh`: bookmark „Zaplanowane do publikacji”, rozszerzenie Flow „Kombain: auto published_at” o walidację `scheduled` i blokadę `published` z przyszłą datą). Branch: `feat/scheduled-publishing`.

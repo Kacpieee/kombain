@@ -129,6 +129,23 @@ describe("formatRunSummary — nowe liczniki", () => {
     expect(text).toContain("published: 0 | draft: 0 | pending_media: 2 | rejected: 1");
     expect(shouldAlert(reportWithPending)).toBe(false);
   });
+
+  it("pokazuje as_draft_ready wyłącznie dla as_draft=true i nie wywołuje fałszywego alertu", () => {
+    const asDraftReport = {
+      ...REPORT,
+      errors: [],
+      source_errors: 0,
+      published: 0,
+      draft: 0,
+      pending_media: 0,
+      as_draft: true,
+      as_draft_ready: 2,
+      rejected: 0,
+    };
+    const text = formatRunSummary(asDraftReport, 1000);
+    expect(text).toContain("published: 0 | draft: 0 | pending_media: 0 | rejected: 0 | as_draft_ready: 2");
+    expect(shouldAlert(asDraftReport)).toBe(false);
+  });
 });
 
 describe("notify (Telegram)", () => {

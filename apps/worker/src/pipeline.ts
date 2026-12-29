@@ -82,8 +82,14 @@ export type ArticleOutcome =
       needsHumanCheck?: boolean;
       mediaStatus?: MediaStatus | null;
       pendingMedia?: boolean;
+      /** `true`, gdy gotowy artykuł po R1–R3 zapisano jako `draft` w trybie `--as-draft`. */
+      asDraft?: boolean;
       via: string | null;
       imageVia?: ProcessedImage["via"];
+      imageFallbackReason?: string;
+      inlineImagesGenerated?: number;
+      inlineImagesFailed?: number;
+      inlineImageErrors?: string[];
       verify?: VerifyStats;
       repairAttempts?: number;
       repaired?: boolean;
@@ -98,6 +104,8 @@ export type ArticleOutcome =
   | {
       status: "dry_run";
       wouldBe: "published" | "pending_media" | "draft" | "rejected";
+      /** `true`, gdy dry-run uruchomiono w trybie `--as-draft` dla gotowego artykułu. */
+      asDraft?: boolean;
       article?: EditorOut;
       review?: ReviewOutcome;
       reason?: string;
@@ -112,6 +120,8 @@ export interface PipelineOverrides {
   targetCategory?: string;
   /** `false` = dry-run: bez media, bez save/reject (tylko odczyt DB). */
   persist?: boolean;
+  /** `true` = tryb `--as-draft`: po zielonym R1–R3 generuje media AI/R2 i zapisuje jako `draft` (`needs_human_check=false`). */
+  asDraft?: boolean;
   /** Pełna konfiguracja runu: pipeline nie czyta wtedy `process.env`. */
   config?: AppConfig;
   /** Alert (np. research fallback) — wstrzykiwany przez orchestrator. */
@@ -188,6 +198,7 @@ export async function processArticle(
   const via =
     scraped.status === "error" ? null : scraped.status === "ok" ? scraped.article.fetchedVia : scraped.fetchedVia;
   const persist = overrides.persist ?? true;
+  const asDraft = overrides.asDraft === true;
 
   if (scraped.status === "error") {
     return { status: "error", stage: "scrape", error: scraped.error };
@@ -478,7 +489,8 @@ export async function processArticle(
   if (!persist) {
     return {
       status: "dry_run",
-      wouldBe: "published",
+      wouldBe: asDraft ? "draft" : "published",
+      ...(asDraft ? { asDraft: true } : {}),
       article: reviewed.article,
       review: reviewed,
       via,
@@ -522,7 +534,7 @@ export async function processArticle(
 
   const mediaStatus: MediaStatus = cover.via === "default" ? "default" : "ai";
   const saved = await save(pool, {
-    status: "published",
+    status: asDraft ? "draft" : "published",
     sourceId: candidate.sourceId,
     sourceUrl: candidate.sourceUrl,
     categoryName: category,
@@ -535,10 +547,35 @@ export async function processArticle(
     imageSourceUrl: null,
     mediaStatus,
     tags: reviewed.article.tags,
+    ...(asDraft ? { needsHumanCheck: false } : {}),
     externalRefs,
   });
 
-  if (saved.status === "published") {
+  if (asDraft && saved.status === "draft") {
+    return {
+      status: "draft",
+      articleId: saved.articleId,
+      slug: saved.slug,
+      title: reviewed.article.title,
+      needsHumanCheck: false,
+      mediaStatus,
+      asDraft: true,
+      via,
+      imageVia: cover.via,
+      ...(cover.via === "default" && cover.fallbackReason ? { imageFallbackReason: cover.fallbackReason } : {}),
+      inlineImagesGenerated,
+      inlineImagesFailed,
+      ...(inlineImageErrors.length > 0 ? { inlineImageErrors } : {}),
+      verify: reviewed.verify,
+      repairAttempts: reviewed.repairAttempts,
+      repaired: reviewed.repaired,
+      repairedClaims: reviewed.repairedClaims,
+      extraFallbacks,
+      ...(researchFailed ? { researchFailed: true } : {}),
+    };
+  }
+
+  if (!asDraft && saved.status === "published") {
     return {
       status: "published",
       articleId: saved.articleId,

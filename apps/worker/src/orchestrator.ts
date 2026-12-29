@@ -64,6 +64,10 @@ export interface RunReport {
   rejected: number;
   draft: number;
   pending_media: number;
+  /** `true`, gdy run uruchomiono z flagą `--as-draft`. */
+  as_draft?: boolean;
+  /** Liczba gotowych szkiców z `--as-draft` (media AI/R2, `needs_human_check=false`). */
+  as_draft_ready?: number;
   dry_run: number;
   dropped_silent: number;
   errors: string[];
@@ -102,6 +106,8 @@ export interface OrchestratorDeps {
   now?: () => Date;
   /** Tryb testowy: pipeline bez media/save/reject, Etap 1 bez zapisów. */
   dryRun?: boolean;
+  /** Tryb przygotowania gotowych szkiców: media AI/R2 + zapis `draft`, bez limitu `MAX_PUBLISHED_PER_DAY`. */
+  asDraft?: boolean;
   /** Tylko jedno źródło (diagnostyka). */
   sourceId?: string;
   /** Tylko wybrana kategoria z enuma `CATEGORIES` (filtr SQL przed LIMIT + cicha korekta po Bramkarzu). */
@@ -179,6 +185,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
   const now = deps.now ?? (() => new Date());
   const log = deps.log ?? ((event: Record<string, unknown>) => console.log(JSON.stringify(event)));
   const isDry = deps.dryRun === true;
+  const isAsDraft = deps.asDraft === true;
   const loadSources = deps.loadSources ?? ((db: Pool) => fetchActiveSources(db));
   const ingest = deps.ingest ?? ingestSource;
   const process = deps.process ?? processArticle;
@@ -234,6 +241,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     rejected: 0,
     draft: 0,
     pending_media: 0,
+    ...(isAsDraft ? { as_draft: true, as_draft_ready: 0 } : {}),
     dry_run: 0,
     dropped_silent: 0,
     errors: [],
@@ -280,6 +288,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
     isDry
       ? {
           persist: false,
+          ...(isAsDraft ? { asDraft: true } : {}),
           config,
           history,
           verifyMaxAtoms: config.VERIFY_MAX_ATOMS,
@@ -289,6 +298,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
           htmlProviders,
         }
       : {
+          ...(isAsDraft ? { asDraft: true } : {}),
           config,
           history,
           notify: deps.notify,
@@ -479,11 +489,13 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
 
       if (candidateId && processedIds.has(candidateId)) continue;
 
-      if (out.published + out.pending_media >= publishBudget) {
+      const readyDrafts = out.as_draft_ready ?? 0;
+      if (out.published + out.pending_media + (isAsDraft ? readyDrafts : 0) >= publishBudget) {
         log({
           event: "run_limit_reached",
           published: out.published,
           pending_media: out.pending_media,
+          ...(isAsDraft ? { as_draft: true, as_draft_ready: readyDrafts } : {}),
           remaining,
         });
         break;
@@ -564,6 +576,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
         log({
           event: "dry_run",
           wouldBe: outcome.wouldBe,
+          ...(isAsDraft || outcome.asDraft ? { asDraft: true } : {}),
           sourceUrl: candidate.sourceUrl,
           reason: outcome.reason,
           stage: outcome.review?.stage ?? null,
@@ -835,7 +848,7 @@ export async function runOnce(pool: Pool, config: AppConfig, deps: OrchestratorD
 
   // ===== Dzienny cap — dopiero po Etapie 1 (zero głodzenia kolejki) =====
   let publishBudget: number;
-  if (isDry) {
+  if (isDry || isAsDraft) {
     publishBudget = config.MAX_PUBLISHED_PER_RUN;
   } else {
     try {
@@ -1085,8 +1098,11 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
       break;
     case "draft": {
       const isPendingMedia = outcome.pendingMedia === true;
+      const isReadyAsDraft = !isPendingMedia && outcome.asDraft === true;
       if (isPendingMedia) {
         report.pending_media += 1;
+      } else if (isReadyAsDraft) {
+        report.as_draft_ready = (report.as_draft_ready ?? 0) + 1;
       } else {
         report.draft += 1;
       }
@@ -1096,7 +1112,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
         report.articles.push({
           id: outcome.articleId,
           status: "draft",
-          needs_human_check: outcome.needsHumanCheck ?? true,
+          needs_human_check: outcome.needsHumanCheck ?? !isReadyAsDraft,
           ...(mediaStatus !== undefined ? { media_status: mediaStatus } : {}),
           title: outcome.title ?? outcome.slug,
           slug: outcome.slug,
@@ -1104,9 +1120,10 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
       }
       if (isFallbackVia(outcome.via)) report.fallback_used += 1;
       report.fallback_used += outcome.extraFallbacks ?? 0;
+      if (isReadyAsDraft && outcome.imageVia === "default") report.image_fallback_used += 1;
       if (outcome.researchFailed) report.research_failed += 1;
       countVerify(report, outcome.verify);
-      countRepair(report, outcome.repairAttempts, outcome.repaired, isPendingMedia);
+      countRepair(report, outcome.repairAttempts, outcome.repaired, isPendingMedia || isReadyAsDraft);
       break;
     }
     case "rejected":
@@ -1129,7 +1146,7 @@ function countOutcome(report: RunReport, outcome: ArticleOutcome): void {
         report,
         outcome.review?.repairAttempts,
         outcome.review?.repaired,
-        outcome.wouldBe === "published" || outcome.wouldBe === "pending_media"
+        outcome.wouldBe === "published" || outcome.wouldBe === "pending_media" || outcome.asDraft === true
       );
       break;
   }

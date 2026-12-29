@@ -132,6 +132,7 @@ export type CliArgs =
   | {
       command: "run";
       dryRun: boolean;
+      asDraft: boolean;
       json: boolean;
       limit?: number;
       maxLinks?: number;
@@ -214,6 +215,7 @@ export function parseArgs(argv: string[]): CliArgs {
     const args: Extract<CliArgs, { command: "run" }> = {
       command: "run",
       dryRun: false,
+      asDraft: false,
       json: false,
       trigger: "manual",
       notifyMode: "telegram",
@@ -223,6 +225,9 @@ export function parseArgs(argv: string[]): CliArgs {
       switch (flag) {
         case "--dry-run":
           args.dryRun = true;
+          break;
+        case "--as-draft":
+          args.asDraft = true;
           break;
         case "--json":
           args.json = true;
@@ -279,6 +284,9 @@ export function parseArgs(argv: string[]): CliArgs {
     }
     if (args.category && args.url) {
       throw new CliUsageError("Nie można łączyć flag --category i --url");
+    }
+    if (args.asDraft && args.trigger !== "manual") {
+      throw new CliUsageError("Flaga --as-draft jest dozwolona wyłącznie przy --trigger manual");
     }
     return args;
   }
@@ -858,6 +866,7 @@ export function buildRunOptions(
     config: { ...config, MAX_PUBLISHED_PER_RUN: limit },
     options: {
       dryRun: args.dryRun,
+      ...(args.asDraft ? { asDraft: true } : {}),
       sourceId: args.sourceId,
       ...(args.category ? { category: args.category } : {}),
       url: args.url,
@@ -885,7 +894,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     stdout(
       [
         "Użycie:",
-        "  run [--dry-run] [--limit 1..2] [--max-links 1..15] [--source-id UUID] [--category SLUG|NAZWA] [--url URL] [--run-id ID] [--trigger cron|zeroclaw|manual] [--notify-mode telegram|webhook|both|auto] [--json]",
+        "  run [--dry-run] [--as-draft] [--limit 1..2] [--max-links 1..15] [--source-id UUID] [--category SLUG|NAZWA] [--url URL] [--run-id ID] [--trigger cron|zeroclaw|manual] [--notify-mode telegram|webhook|both|auto] [--json]",
         "  preview-prompt --kind gate|editor|r1|r2|r3|triage [--category ...] [--title ...] [--text-file PATH]",
         "  check-env [--json]",
         "  list-pending-media [--limit 1..50] [--json]",
@@ -1099,6 +1108,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         event: "dry_run_done",
         processed: report.processed,
         dryRunOutcomes: report.dry_run,
+        ...(args.asDraft ? { asDraft: true } : {}),
         errors: report.errors,
       })
     );
