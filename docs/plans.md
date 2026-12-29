@@ -11,13 +11,16 @@
 
 ## TERAZ (aktywna kolejka — od góry, jeden na raz)
 
+- [ ] OPS (użytkownik, VPS) MEDIA-OPS: sprawdzić rzeczywiste `IMAGE_PROVIDER`, `IMAGE_MODEL`, `FAL_IMAGE_MODEL` przez maskowane `check-env`, wdrożyć `MEDIA-10`/`MEDIA-11` (`release-worker.sh`) i wykonać test A/B na 2–3 problematycznych artykułach przed decyzją o ewentualnej rotacji modelu.
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).
 
 ## NASTĘPNE (zatwierdzony backlog — nie ruszać bez jawnego polecenia)
 
-*(brak)*
+- [ ] MEDIA-12 (`[CORE]`): warunkowa adaptacja payloadu `fal.run` (`image_size` vs `aspect_ratio` / opcjonalny `negative_prompt`) — dopiero jeśli po teście A/B i researchu Architekt wybierze model z innym schematem API.
 
 ## KIEDYŚ (pomysły bez terminu — nie ruszać bez zmiany werdyktu)
+
+- [ ] MEDIA-QA (`[CORE]`): automatyczna bramka Vision QA (`gemini-3.1-flash-lite`, wykrywanie logo/watermarków/błędów fizycznych przed uploadem na R2 + max 1 retry → fallback na `defaults/*.webp`) — do rozważenia dopiero jeśli Wariant A + docelowy model nadal przepuszczą istotny odsetek wadliwych kadrów.
 
 - [ ] MAIL-2: outbox/retry/idempotencja powiadomień formularza po MAIL-1B; wymaga osobnego planu, pre-mortem i werdyktu Architekta — `[CORE]`
 - [ ] OPT: M2M alias „tags” w Directusie (edycja tagów w widoku artykułu) — `[FAST]`

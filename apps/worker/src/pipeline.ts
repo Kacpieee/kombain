@@ -11,7 +11,7 @@ import { normalizeUrl } from "./services/ingestion.js";
 import type { RawArticleCandidate } from "./services/ingestion.js";
 import { classifyArticle, resolveDecisionModel, synthesizeArticle } from "./services/llm.js";
 import type { EditorDeps, GatekeeperDeps } from "./services/llm.js";
-import { processArticleImage, processArticleMedia } from "./services/media.js";
+import { DEFAULT_IMAGE_BRIEF_TIMEOUT_MS, processArticleImage, processArticleMedia } from "./services/media.js";
 import type { ImageGenerationConfig, ProcessedImage } from "./services/media.js";
 import { researchTopic } from "./services/research.js";
 import type { ResearchDeps } from "./services/research.js";
@@ -1053,6 +1053,15 @@ function imageOptionsFrom(config: AppConfig): ImageGenerationConfig {
     timeoutMs: config.IMAGE_TIMEOUT_MS,
     minImages: config.ARTICLE_IMAGES_MIN,
     maxImages: config.ARTICLE_IMAGES_MAX,
+    brief: {
+      provider: config.DECISION_PROVIDER,
+      model: config.DECISION_MODEL,
+      geminiLiteModel: config.GEMINI_LITE_MODEL,
+      geminiApiKey: config.GEMINI_API_KEY,
+      deepSeekApiKey: config.DEEPSEEK_API_KEY,
+      deepSeekBaseUrl: config.DEEPSEEK_BASE_URL,
+      timeoutMs: DEFAULT_IMAGE_BRIEF_TIMEOUT_MS,
+    },
   };
 }
 

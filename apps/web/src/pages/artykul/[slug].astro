@@ -7,6 +7,7 @@ import TldrBox from "../../components/TldrBox.astro";
 import MainLayout from "../../layouts/MainLayout.astro";
 import {
   NO_STORE_CACHE_CONTROL,
+  annotateArticleInlineMediaHtml,
   applyCacheHeaders,
   articleMetaDescription,
   categoryById,
@@ -181,7 +182,12 @@ const jsonLd =
                 </aside>
               )}
 
-              <div class="article-body" set:html={article.text_content ?? "<p>Brak treści.</p>"} />
+              <div
+                class="article-body"
+                set:html={
+                  article.text_content ? annotateArticleInlineMediaHtml(article.text_content) : "<p>Brak treści.</p>"
+                }
+              />
 
               {hasFooter && (
                 <footer

@@ -34,7 +34,7 @@ import type { Category, EditorOut } from "./prompts.js";
 import { loadConfig } from "./config.js";
 import { runOnce } from "./orchestrator.js";
 import type { RunReport } from "./orchestrator.js";
-import { DEFAULT_DECISION_MODEL } from "./services/llm.js";
+import { DEFAULT_DECISION_MODEL, DEFAULT_GEMINI_LITE_MODEL } from "./services/llm.js";
 import {
   DEFAULT_PUBLIC_SITE_URL,
   buildArticlePurgeUrls,
@@ -45,6 +45,7 @@ import {
   DEFAULT_ARTICLE_IMAGES_MIN,
   DEFAULT_FAL_IMAGE_MODEL,
   DEFAULT_GEMINI_IMAGE_MODEL,
+  DEFAULT_IMAGE_BRIEF_TIMEOUT_MS,
   DEFAULT_IMAGE_PROVIDER,
   DEFAULT_IMAGE_TIMEOUT_MS,
   buildInlineImageAlt,
@@ -2479,6 +2480,15 @@ function imageConfigFromEnv(env: NodeJS.ProcessEnv): ImageGenerationConfig {
     timeoutMs,
     ...(minImages !== undefined ? { minImages } : {}),
     ...(maxImages !== undefined ? { maxImages } : {}),
+    brief: {
+      provider: env.DECISION_PROVIDER === "gemini" ? "gemini" : "deepseek",
+      model: env.DECISION_MODEL?.trim() || DEFAULT_DECISION_MODEL,
+      geminiLiteModel: env.GEMINI_LITE_MODEL?.trim() || DEFAULT_GEMINI_LITE_MODEL,
+      geminiApiKey: env.GEMINI_API_KEY ?? "",
+      deepSeekApiKey: env.DEEPSEEK_API_KEY ?? "",
+      deepSeekBaseUrl: env.DEEPSEEK_BASE_URL?.trim() || "https://api.deepseek.com",
+      timeoutMs: DEFAULT_IMAGE_BRIEF_TIMEOUT_MS,
+    },
   };
 }
 

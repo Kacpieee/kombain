@@ -683,6 +683,15 @@ describe("processArticle — propagacja AppConfig i cap tekstu", () => {
           timeoutMs: CONFIG.IMAGE_TIMEOUT_MS,
           minImages: CONFIG.ARTICLE_IMAGES_MIN,
           maxImages: CONFIG.ARTICLE_IMAGES_MAX,
+          brief: {
+            provider: CONFIG.DECISION_PROVIDER,
+            model: CONFIG.DECISION_MODEL,
+            geminiLiteModel: CONFIG.GEMINI_LITE_MODEL,
+            geminiApiKey: CONFIG.GEMINI_API_KEY,
+            deepSeekApiKey: CONFIG.DEEPSEEK_API_KEY,
+            deepSeekBaseUrl: CONFIG.DEEPSEEK_BASE_URL,
+            timeoutMs: 15_000,
+          },
         },
         r2: {
           endpoint: CONFIG.R2_ENDPOINT,

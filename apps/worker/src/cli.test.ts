@@ -1488,6 +1488,21 @@ describe("CLI media — runCli (list-pending-media, attach-media, generate-ai-me
     expect(code).toBe(0);
     expect(end).toHaveBeenCalledTimes(1);
     expect(generateAi).toHaveBeenCalledTimes(1);
+    expect(generateAi).toHaveBeenCalledWith(
+      expect.objectContaining({
+        image: expect.objectContaining({
+          brief: {
+            provider: "deepseek",
+            model: "deepseek-flash",
+            geminiLiteModel: "gemini-3.1-flash-lite",
+            geminiApiKey: "k",
+            deepSeekApiKey: "",
+            deepSeekBaseUrl: "https://api.deepseek.com",
+            timeoutMs: 15_000,
+          },
+        }),
+      })
+    );
     expect(updateMedia).toHaveBeenCalledWith(expect.anything(), {
       articleId: SAMPLE_UUID,
       imageUrl: "https://media.kombain.pl/articles/john-deere-9rx-deadbeef.webp",

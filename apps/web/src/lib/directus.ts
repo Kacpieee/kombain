@@ -590,14 +590,46 @@ export function isDefaultCategoryImageUrl(url: string): boolean {
   return /\/defaults\/[^/]+\.webp(?:[?#]|$)/i.test(url);
 }
 
-/** Podpis/źródło zdjęcia prasowego — wyłącznie dla okładki niebędącej grafiką domyślną kategorii. */
+/** Domyślny podpis wyświetlany pod grafikami wygenerowanymi przez AI (okładka i zdjęcia śródtekstowe). */
+export const AI_IMAGE_ATTRIBUTION = "Grafika wygenerowana z pomocą AI";
+
+/** Podpis/źródło okładki — zdjęcia prasowe zachowują atrybucję, realne grafiki bez atrybucji dostają podpis AI, a fallback kategorii pozostaje bez podpisu. */
 export function resolveHeroAttribution(
   article: Pick<Article, "image_attribution">,
   image: ResolvedArticleImage | null
 ): string | null {
   if (!image || image.isFallback || isDefaultCategoryImageUrl(image.src)) return null;
   const trimmed = typeof article.image_attribution === "string" ? article.image_attribution.trim() : "";
-  return trimmed.length > 0 ? trimmed : null;
+  return trimmed.length > 0 ? trimmed : AI_IMAGE_ATTRIBUTION;
+}
+
+const INLINE_FIGURE_BLOCK_RE = /(<figure\b([^>]*)>)([\s\S]*?)(<\/figure>)/gi;
+const CLASS_ATTR_RE = /(?:^|\s)class\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const MEDIA_KIND_ATTR_RE = /(?:^|\s)data-media-kind\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const FIGCAPTION_TAG_RE = /<figcaption\b/i;
+
+/**
+ * Dopisuje podpis AI do śródtekstowych `<figure class="article-inline-figure">` bez własnego `<figcaption>`,
+ * z wyjątkiem zdjęć prasowych (`data-media-kind="press"`). Operacja jest idempotentna i nie modyfikuje reszty HTML.
+ */
+export function annotateArticleInlineMediaHtml(html: string | null): string {
+  if (!html) return "";
+  return html.replace(
+    INLINE_FIGURE_BLOCK_RE,
+    (fullMatch, openTag: string, attrs: string, inner: string, closeTag: string) => {
+      const classMatch = CLASS_ATTR_RE.exec(attrs);
+      const classValue = classMatch ? (classMatch[1] ?? classMatch[2] ?? "") : "";
+      if (!classValue.split(/\s+/).includes("article-inline-figure")) return fullMatch;
+
+      if (FIGCAPTION_TAG_RE.test(inner)) return fullMatch;
+
+      const kindMatch = MEDIA_KIND_ATTR_RE.exec(attrs);
+      const mediaKind = kindMatch ? (kindMatch[1] ?? kindMatch[2] ?? "").trim().toLowerCase() : "";
+      if (mediaKind === "press") return fullMatch;
+
+      return `${openTag}${inner}<figcaption>${AI_IMAGE_ATTRIBUTION}</figcaption>${closeTag}`;
+    }
+  );
 }
 
 /** Tło foto-kafelka kategorii: realne zdjęcie najnowszego artykułu w kategorii (pomija tekstowe defaults/*.webp). */
