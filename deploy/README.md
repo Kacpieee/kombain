@@ -120,7 +120,7 @@ Sprawdź też: `articles.tldr` i `articles.tech_summary` = JSON, `status` ∈ `p
 ### Interfejsy pól Directusa (Priorytet 1)
 
 Po rejestracji kolekcji skonfiguruj wygodne interfejsy redakcyjne dla 7 pól (Priorytet 1) w `directus_fields.meta`:
-- `articles.status` — `select-dropdown` (`published`/`draft`/`rejected`) + kolorowe etykiety `labels` (`showAsDot: true`),
+- `articles.status` — `select-dropdown` (`published`/`scheduled`/`draft`/`rejected`) + kolorowe etykiety `labels` (`showAsDot: true`; `scheduled` → „Zaplanowany”, niebieski badge),
 - `articles.needs_human_check` — `boolean` (`display: boolean`),
 - `sources.type` — `select-radio` (`rss` / `scraper`) + etykiety `labels`,
 - `sources.language` — `select-dropdown` (`pl`, `en`, `de`, `fr`, `es`, `it`, `nl`, `uk`, `allowOther: true`),
@@ -147,10 +147,10 @@ Logowanie działa tak samo jak w `register-collections.sh` (`DIRECTUS_URL`, `DIR
 ### UX panelu Directusa (sekcje formularza, bookmarki i Flows)
 
 Po uruchomieniu `configure-directus-fields.sh` uruchom osobny, idempotentny skrypt `deploy/scripts/configure-directus-ux.sh`, który konfiguruje warstwę UX w Directusie 10.13 w 3 modułach:
-1. **Układ formularza `articles` i pola pomocnicze (`articles` + `sources`):** tworzy 4 aliasy `group-detail` (`grp_publication`, `grp_content`, `grp_ai`, `grp_diagnostics`), porządkuje pola (`group`/`sort`/`width`), konfiguruje w `grp_content` pola workflow mediów (`media_status` z listą `pending_media`/`ready`/`ai`/`default` i `allowNone: true`, `image_attribution`, `image_source_url`), konfiguruje `articles.source_url` pod ręczne tworzenie artykułów (`readonly: false`, `required: true`, `interface: "input"` oraz polską notatkę o wymagalności i unikalności — celowo bez warunkowego `readonly` opartego o `id._nnull`, aby nie ryzykować niespójności w formularzu create Directusa 10.13 i umożliwić poprawę literówki w ręcznym szkicu) oraz ustawia `readonly` i `conditions` na pozostałych polach (m.in. ukrycie `articles.rejection_reason` dla `status == 'published'` i `sources.link_selector` dla `type != 'scraper'`).
-2. **Globalne bookmarki (`/presets`, `user: null`, `role: null`):** „Szkice do sprawdzenia” (`tabular`), „Czekające na zdjęcia” (`draft` + `media_status=pending_media`), „Media gotowe do publikacji” (`draft` + `media_status IN (ready, ai)`) oraz „Tablica (Kanban)” (`kanban`, bez nadpisywania domyślnego presetu `bookmark: null`).
+1. **Układ formularza `articles` i pola pomocnicze (`articles` + `sources`):** tworzy 4 aliasy `group-detail` (`grp_publication`, `grp_content`, `grp_ai`, `grp_diagnostics`), porządkuje pola (`group`/`sort`/`width`), dodaje podpowiedź pod `articles.published_at` (przyszła data wyłącznie dla statusu „Zaplanowany”; UTC w API, strefa przeglądarki w panelu), konfiguruje w `grp_content` pola workflow mediów (`media_status` z listą `pending_media`/`ready`/`ai`/`default` i `allowNone: true`, `image_attribution`, `image_source_url`), konfiguruje `articles.source_url` pod ręczne tworzenie artykułów (`readonly: false`, `required: true`, `interface: "input"` oraz polską notatkę o wymagalności i unikalności — celowo bez warunkowego `readonly` opartego o `id._nnull`, aby nie ryzykować niespójności w formularzu create Directusa 10.13 i umożliwić poprawę literówki w ręcznym szkicu) oraz ustawia `readonly` i `conditions` na pozostałych polach (m.in. ukrycie `articles.rejection_reason` dla `status == 'published'` i `sources.link_selector` dla `type != 'scraper'`).
+2. **Globalne bookmarki (`/presets`, `user: null`, `role: null`):** „Szkice do sprawdzenia” (`tabular`), „Zaplanowane do publikacji” (`status == 'scheduled'`, sort `published_at` rosnąco), „Czekające na zdjęcia” (`draft` + `media_status=pending_media`), „Media gotowe do publikacji” (`draft` + `media_status IN (ready, ai)`) oraz „Tablica (Kanban)” (`kanban`, bez nadpisywania domyślnego presetu `bookmark: null`).
 3. **Flows i Operations (`/flows` + `/operations`):**
-   - **„Kombain: auto published_at”** (Event Hook `Filter (Blocking)` na `items.create` i `items.update` dla `articles`): root `exec` (`prepare_event`) dla `items.create` od razu waliduje niepusty `slug`/`category_id` przy `status == 'published'` oraz uzupełnia brakujące `published_at`, po czym `condition` (`check_is_update`) kieruje `create` gałęzią `reject` do bezskryptowego `transform` (`return_create_payload`, bez `exec` po `condition.reject` — ochrona przed błędem `isolated-vm` w Directus 10.13.4), a `items.update` gałęzią `resolve` do `existing_article` (`id`, `status`, `published_at`, `slug`, `category_id`) → `set_published_at` (walidacja publikacji i wyzerowania `slug`/`category_id` na opublikowanym artykule oraz uzupełnienie `published_at` wyłącznie przy pojedynczej edycji bez nadpisywania istniejącej daty).
+   - **„Kombain: auto published_at”** (Event Hook `Filter (Blocking)` na `items.create` i `items.update` dla `articles`): root `exec` (`prepare_event`) dla `items.create` od razu waliduje niepusty `slug`/`category_id` przy `status == 'published'`, blokuje przyszłą datę `published_at` dla `published` (komunikat: użyj statusu „Zaplanowany” albo wyczyść datę), uzupełnia brakujące `published_at` oraz dla `status == 'scheduled'` wymaga przyszłego `published_at` i kompletności (`slug`, `category_id`, `needs_human_check !== true`, `media_status !== 'pending_media'`). Następny `condition` (`check_is_update`) kieruje `create` gałęzią `reject` do bezskryptowego `transform` (`return_create_payload`, bez `exec` po `condition.reject` — ochrona przed błędem `isolated-vm` w Directus 10.13.4), a `items.update` gałęzią `resolve` do `existing_article` (`id`, `status`, `published_at`, `slug`, `category_id`, `needs_human_check`, `media_status`) → `set_published_at` (walidacja publikacji, wyzerowania `slug`/`category_id` na opublikowanym artykule, blokada przyszłej daty przy `published`, wymóg przyszłej daty przy ustawieniu `status == 'scheduled'` lub zmianie `published_at` dla `scheduled` oraz kompletności — bez blokowania zwykłej edycji innych pól, np. tytułu, na już zaplanowanym wpisie — oraz uzupełnienie `published_at` wyłącznie przy pojedynczej edycji bez nadpisywania istniejącej daty).
    - **„Opublikuj zaznaczone”** (Manual Flow, `location: "collection"`, z potwierdzeniem): publikuje wyłącznie poprawne szkice (`status == 'draft'`, `needs_human_check == false`, `media_status IS NULL OR media_status != 'pending_media'`, `category_id._nnull`, `slug._nnull` + `slug._nempty`), nie rusza rekordów `rejected`, szkiców czekających na zdjęcia (`pending_media`), już opublikowanych ani nie nadpisuje istniejącego `published_at`.
 
 Zasady bezpieczeństwa i rozdziału odpowiedzialności:
@@ -588,6 +588,19 @@ docker compose -f deploy/worker.compose.yml run --rm worker \
 Zachowanie:
 - `schedule-article` i `list-scheduled` zwracają czas jednocześnie w **UTC** i **`Europe/Warsaw`**. Brak offsetu, zły format daty lub data `<= now` → `exit 2`.
 - `publish-scheduled` atomowo promuje kompletne artykuły `scheduled` z `published_at <= NOW()` do `published`, wywołuje fail-open Cloudflare URL Cache Purge (w tym `/sitemap.xml`) dla każdego wypromowanego wpisu i wysyła wiadomość Telegram **wyłącznie** wtedy, gdy `promoted > 0` lub `blocked > 0` (przy `0/0` pozostaje cicho). Błąd purge lub Telegrama nie cofa już zapisanej publikacji w DB.
+
+**Konfiguracja panelu Directusa po migracji `deploy/sql/migrate-scheduled-publishing.sql`:**
+Po wykonaniu backupu i migracji `migrate-scheduled-publishing.sql` (oraz odświeżeniu schematu Directusa) uruchom oba skrypty — najpierw `--dry-run`, potem właściwy przebieg:
+
+```bash
+cd ~/kombain-deploy
+bash deploy/scripts/configure-directus-fields.sh --dry-run
+bash deploy/scripts/configure-directus-fields.sh
+bash deploy/scripts/configure-directus-ux.sh --dry-run
+bash deploy/scripts/configure-directus-ux.sh
+```
+
+Skrypty dodadzą status **„Zaplanowany”** (`scheduled`) z niebieskim badge'em, bookmark **„Zaplanowane do publikacji”**, notatkę pod `published_at` oraz rozszerzą Flow **„Kombain: auto published_at”** o walidację dat i kompletności.
 
 ## 13. Alerty i dead man's switch
 

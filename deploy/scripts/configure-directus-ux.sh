@@ -5,10 +5,12 @@
 #      articles.source_url pod ręczne tworzenie artykułu; zero DDL, zero nadpisywania 7 pól
 #      z fields.sh, zero input-rich-text-html/TinyMCE na articles.text_content),
 #   2) globalne bookmarki (/presets, user:null, role:null): „Szkice do sprawdzenia”,
-#      „Czekające na zdjęcia”, „Media gotowe do publikacji” i „Tablica (Kanban)”,
+#      „Zaplanowane do publikacji”, „Czekające na zdjęcia”, „Media gotowe do publikacji”
+#      i „Tablica (Kanban)”,
 #   3) 2 Flows (/flows + /operations): „Kombain: auto published_at” (items.create + items.update
-#      z walidacją slug/category_id) oraz „Opublikuj zaznaczone” (tylko poprawne szkice draft,
-#      z blokadą szkiców ze statusem media_status=pending_media).
+#      z walidacją slug/category_id, blokadą przyszłej daty dla published oraz wymogiem
+#      przyszłej daty i kompletności dla scheduled) oraz „Opublikuj zaznaczone” (tylko poprawne
+#      szkice draft, z blokadą szkiców ze statusem media_status=pending_media).
 # Idempotentny; hasło i token nie trafiają do argv, historii ani repo.
 set -euo pipefail
 
@@ -167,7 +169,20 @@ COLUMN_FIELD_UPDATES = [
     ("articles", "status", {"group": "grp_publication", "sort": 1, "width": "half"}),
     ("articles", "needs_human_check", {"group": "grp_publication", "sort": 2, "width": "half"}),
     ("articles", "category_id", {"group": "grp_publication", "sort": 3, "width": "half"}),
-    ("articles", "published_at", {"group": "grp_publication", "sort": 4, "width": "half"}),
+    (
+        "articles",
+        "published_at",
+        {
+            "group": "grp_publication",
+            "sort": 4,
+            "width": "half",
+            "note": (
+                "Dla statusu „Zaplanowany” wpisz przyszłą datę i godzinę publikacji "
+                "(UTC w API, w panelu według strefy przeglądarki). "
+                "Dla statusu „Opublikowany” nie używaj przyszłej daty."
+            ),
+        },
+    ),
     ("articles", "source_id", {"group": "grp_publication", "sort": 5, "width": "half"}),
     (
         "articles",
@@ -338,6 +353,33 @@ PRESETS_SPEC = [
         "collection": "articles",
         "user": None,
         "role": None,
+        "bookmark": "Zaplanowane do publikacji",
+        "layout": "tabular",
+        "icon": "schedule",
+        "color": "#2563eb",
+        "filter": {
+            "status": {"_eq": "scheduled"}
+        },
+        "layout_query": {
+            "tabular": {
+                "fields": [
+                    "status",
+                    "title",
+                    "category_id",
+                    "published_at",
+                    "media_status",
+                    "needs_human_check",
+                    "created_at",
+                ],
+                "sort": ["published_at"],
+                "page": 1,
+            }
+        },
+    },
+    {
+        "collection": "articles",
+        "user": None,
+        "role": None,
         "bookmark": "Czekające na zdjęcia",
         "layout": "tabular",
         "icon": "add_a_photo",
@@ -425,6 +467,7 @@ AUTO_PUBLISHED_AT_PREPARE_CODE = """module.exports = async function (data) {
   }
 
   const payload = { ...(data.$trigger?.payload || {}) };
+  const nowMs = Date.now();
   const hasNonEmptyString = (val) => typeof val === 'string' && val.trim().length > 0;
   const hasCategory = (val) => {
     if (val === null || val === undefined) return false;
@@ -437,6 +480,17 @@ AUTO_PUBLISHED_AT_PREPARE_CODE = """module.exports = async function (data) {
     if (typeof val === 'string') return val.trim().length > 0;
     return true;
   };
+  const parseDateMs = (val) => {
+    if (val === null || val === undefined) return NaN;
+    if (val instanceof Date) return val.getTime();
+    if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed) return NaN;
+      return Date.parse(trimmed);
+    }
+    return NaN;
+  };
 
   if (payload.status === 'published') {
     if (!hasNonEmptyString(payload.slug)) {
@@ -446,7 +500,35 @@ AUTO_PUBLISHED_AT_PREPARE_CODE = """module.exports = async function (data) {
       throw new Error('Publikacja artykułu wymaga wybrania kategorii (category_id).');
     }
     if (!hasDate(payload.published_at)) {
-      payload.published_at = new Date().toISOString();
+      payload.published_at = new Date(nowMs).toISOString();
+    } else {
+      const ms = parseDateMs(payload.published_at);
+      if (!Number.isNaN(ms) && ms > nowMs) {
+        throw new Error('Dla przyszłej daty publikacji użyj statusu Zaplanowany albo wyczyść datę.');
+      }
+    }
+  } else if (payload.status === 'scheduled') {
+    if (!hasDate(payload.published_at)) {
+      throw new Error('Status Zaplanowany wymaga ustawienia przyszłej daty publikacji (published_at).');
+    }
+    const ms = parseDateMs(payload.published_at);
+    if (Number.isNaN(ms)) {
+      throw new Error('Status Zaplanowany wymaga poprawnego formatu daty publikacji (published_at).');
+    }
+    if (ms <= nowMs) {
+      throw new Error('Status Zaplanowany wymaga przyszłej daty publikacji (published_at).');
+    }
+    if (!hasNonEmptyString(payload.slug)) {
+      throw new Error('Zaplanowanie artykułu wymaga niepustego pola slug.');
+    }
+    if (!hasCategory(payload.category_id)) {
+      throw new Error('Zaplanowanie artykułu wymaga wybrania kategorii (category_id).');
+    }
+    if (payload.needs_human_check === true) {
+      throw new Error('Nie można zaplanować artykułu wymagającego sprawdzenia (needs_human_check=true).');
+    }
+    if (payload.media_status === 'pending_media') {
+      throw new Error('Nie można zaplanować artykułu czekającego na zdjęcia (media_status=pending_media).');
     }
   }
 
@@ -455,6 +537,7 @@ AUTO_PUBLISHED_AT_PREPARE_CODE = """module.exports = async function (data) {
 
 AUTO_PUBLISHED_AT_UPDATE_CODE = """module.exports = async function (data) {
   const payload = { ...(data.$trigger?.payload || {}) };
+  const nowMs = Date.now();
   const hasDefined = (obj, key) =>
     Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined;
   const hasNonEmptyString = (val) => typeof val === 'string' && val.trim().length > 0;
@@ -469,6 +552,50 @@ AUTO_PUBLISHED_AT_UPDATE_CODE = """module.exports = async function (data) {
     if (typeof val === 'string') return val.trim().length > 0;
     return true;
   };
+  const parseDateMs = (val) => {
+    if (val === null || val === undefined) return NaN;
+    if (val instanceof Date) return val.getTime();
+    if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed) return NaN;
+      return Date.parse(trimmed);
+    }
+    return NaN;
+  };
+  const assertFuturePublishedAt = (val) => {
+    if (!hasDate(val)) {
+      throw new Error('Status Zaplanowany wymaga ustawienia przyszłej daty publikacji (published_at).');
+    }
+    const ms = parseDateMs(val);
+    if (Number.isNaN(ms)) {
+      throw new Error('Status Zaplanowany wymaga poprawnego formatu daty publikacji (published_at).');
+    }
+    if (ms <= nowMs) {
+      throw new Error('Status Zaplanowany wymaga przyszłej daty publikacji (published_at).');
+    }
+  };
+  const assertScheduledCompleteness = (slug, categoryId, needsHumanCheck, mediaStatus) => {
+    if (!hasNonEmptyString(slug)) {
+      throw new Error('Zaplanowanie artykułu wymaga niepustego pola slug.');
+    }
+    if (!hasCategory(categoryId)) {
+      throw new Error('Zaplanowanie artykułu wymaga wybrania kategorii (category_id).');
+    }
+    if (needsHumanCheck === true) {
+      throw new Error('Nie można zaplanować artykułu wymagającego sprawdzenia (needs_human_check=true).');
+    }
+    if (mediaStatus === 'pending_media') {
+      throw new Error('Nie można zaplanować artykułu czekającego na zdjęcia (media_status=pending_media).');
+    }
+  };
+  const assertNotFutureForPublished = (val) => {
+    if (!hasDate(val)) return;
+    const ms = parseDateMs(val);
+    if (!Number.isNaN(ms) && ms > nowMs) {
+      throw new Error('Dla przyszłej daty publikacji użyj statusu Zaplanowany albo wyczyść datę.');
+    }
+  };
 
   const rows = Array.isArray(data.existing_article)
     ? data.existing_article
@@ -477,7 +604,13 @@ AUTO_PUBLISHED_AT_UPDATE_CODE = """module.exports = async function (data) {
       : [];
 
   const isPublishing = payload.status === 'published';
+  const isScheduling = payload.status === 'scheduled';
+  const touchesPublishedAt = hasDefined(payload, 'published_at');
   const touchesSlugOrCategory = hasDefined(payload, 'slug') || hasDefined(payload, 'category_id');
+  const touchesScheduledCompleteness =
+    touchesSlugOrCategory ||
+    hasDefined(payload, 'needs_human_check') ||
+    hasDefined(payload, 'media_status');
 
   if (rows.length === 0) {
     if (isPublishing) {
@@ -487,39 +620,74 @@ AUTO_PUBLISHED_AT_UPDATE_CODE = """module.exports = async function (data) {
       if (!hasCategory(payload.category_id)) {
         throw new Error('Publikacja artykułu wymaga wybrania kategorii (category_id).');
       }
+      assertNotFutureForPublished(payload.published_at);
+    } else if (isScheduling) {
+      assertFuturePublishedAt(payload.published_at);
+      assertScheduledCompleteness(
+        payload.slug,
+        payload.category_id,
+        payload.needs_human_check,
+        payload.media_status
+      );
     }
     return payload;
   }
 
   for (const row of rows) {
     const effectiveStatus = hasDefined(payload, 'status') ? payload.status : row?.status;
-    if (effectiveStatus !== 'published') {
-      continue;
-    }
-    if (!isPublishing && !touchesSlugOrCategory) {
-      continue;
-    }
-
     const effectiveSlug = hasDefined(payload, 'slug') ? payload.slug : row?.slug;
     const effectiveCategory = hasDefined(payload, 'category_id')
       ? payload.category_id
       : row?.category_id;
+    const effectivePublishedAt = hasDefined(payload, 'published_at')
+      ? payload.published_at
+      : row?.published_at;
+    const effectiveNeedsHumanCheck = hasDefined(payload, 'needs_human_check')
+      ? payload.needs_human_check
+      : row?.needs_human_check;
+    const effectiveMediaStatus = hasDefined(payload, 'media_status')
+      ? payload.media_status
+      : row?.media_status;
 
-    if (!hasNonEmptyString(effectiveSlug)) {
-      throw new Error('Publikacja artykułu wymaga niepustego pola slug.');
+    if (effectiveStatus === 'published') {
+      if (isPublishing || touchesSlugOrCategory) {
+        if (!hasNonEmptyString(effectiveSlug)) {
+          throw new Error('Publikacja artykułu wymaga niepustego pola slug.');
+        }
+        if (!hasCategory(effectiveCategory)) {
+          throw new Error('Publikacja artykułu wymaga wybrania kategorii (category_id).');
+        }
+      }
+      if (isPublishing || touchesPublishedAt) {
+        assertNotFutureForPublished(effectivePublishedAt);
+      }
+      continue;
     }
-    if (!hasCategory(effectiveCategory)) {
-      throw new Error('Publikacja artykułu wymaga wybrania kategorii (category_id).');
+
+    if (effectiveStatus === 'scheduled') {
+      if (isScheduling || touchesPublishedAt) {
+        assertFuturePublishedAt(effectivePublishedAt);
+      }
+      if (isScheduling || touchesScheduledCompleteness) {
+        assertScheduledCompleteness(
+          effectiveSlug,
+          effectiveCategory,
+          effectiveNeedsHumanCheck,
+          effectiveMediaStatus
+        );
+      }
     }
   }
 
-  if (
-    isPublishing &&
-    rows.length === 1 &&
-    !hasDate(payload.published_at) &&
-    !hasDate(rows[0]?.published_at)
-  ) {
-    payload.published_at = new Date().toISOString();
+  const effectiveSingleDate =
+    rows.length === 1
+      ? hasDefined(payload, 'published_at')
+        ? payload.published_at
+        : rows[0]?.published_at
+      : null;
+
+  if (isPublishing && rows.length === 1 && !hasDate(effectiveSingleDate)) {
+    payload.published_at = new Date(nowMs).toISOString();
   }
 
   return payload;
@@ -578,7 +746,15 @@ FLOWS_SPEC = [
                         "filter": {
                             "id": {"_in": "{{$trigger.keys}}"}
                         },
-                        "fields": ["id", "status", "published_at", "slug", "category_id"],
+                        "fields": [
+                            "id",
+                            "status",
+                            "published_at",
+                            "slug",
+                            "category_id",
+                            "needs_human_check",
+                            "media_status",
+                        ],
                     },
                 },
                 "resolve_key": "set_published_at",
@@ -1316,7 +1492,7 @@ def main() -> None:
         return
     clear_cache()
     verify_all()
-    print("OK: skonfigurowano UX Directusa (grupy articles, pola, 4 bookmarki, 2 flows)")
+    print("OK: skonfigurowano UX Directusa (grupy articles, pola, 5 bookmarków, 2 flows)")
 
 
 if __name__ == "__main__":

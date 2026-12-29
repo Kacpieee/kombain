@@ -94,6 +94,7 @@ const FIELDS_SH_BASE_META: Record<string, Record<string, unknown>> = {
     options: {
       choices: [
         { text: "Opublikowany", value: "published" },
+        { text: "Zaplanowany", value: "scheduled" },
         { text: "Szkic", value: "draft" },
         { text: "Odrzucony", value: "rejected" },
       ],
@@ -1004,6 +1005,16 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
     expect(sourceUrlField?.meta?.width).toBe("half");
     expect(String(sourceUrlField?.meta?.note ?? "")).toContain("unikalny");
 
+    // 2a. SCHED-3: podpowiedź pod articles.published_at
+    const publishedAtField = activeServer.fields.get("articles.published_at");
+    expect(publishedAtField?.meta?.group).toBe("grp_publication");
+    expect(publishedAtField?.meta?.sort).toBe(4);
+    expect(publishedAtField?.meta?.width).toBe("half");
+    const publishedAtNote = String(publishedAtField?.meta?.note ?? "");
+    expect(publishedAtNote).toContain("Zaplanowany");
+    expect(publishedAtNote).toContain("Opublikowany");
+    expect(publishedAtNote).toContain("UTC");
+
     // 2b. MEDIA-4: articles.article_no (readonly w grp_publication) i articles.inline_media_meta (readonly w grp_diagnostics)
     const articleNoField = activeServer.fields.get("articles.article_no");
     expect(articleNoField?.meta?.group).toBe("grp_publication");
@@ -1062,7 +1073,7 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
     expect(textContentField?.meta?.width).toBe("full");
     expect(textContentField?.meta?.interface).not.toBe("input-rich-text-html");
 
-    // 3b. 4 globalne bookmarki (w tym 2 nowe MEDIA-1)
+    // 3b. 5 globalnych bookmarków (MEDIA-1 + SCHED-3)
     const presetsByBookmark = new Map(
       [...activeServer.presets.values()].map((p) => [p.bookmark, p])
     );
@@ -1071,6 +1082,14 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
       "Media gotowe do publikacji",
       "Szkice do sprawdzenia",
       "Tablica (Kanban)",
+      "Zaplanowane do publikacji",
+    ]);
+    const scheduledPreset = presetsByBookmark.get("Zaplanowane do publikacji")!;
+    expect(scheduledPreset.user).toBeNull();
+    expect(scheduledPreset.role).toBeNull();
+    expect(scheduledPreset.filter).toEqual({ status: { _eq: "scheduled" } });
+    expect((scheduledPreset.layout_query as { tabular: { sort: string[] } }).tabular.sort).toEqual([
+      "published_at",
     ]);
     const pendingPreset = presetsByBookmark.get("Czekające na zdjęcia")!;
     expect(pendingPreset.user).toBeNull();
@@ -1151,7 +1170,15 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
       permissions: "$full",
       query: {
         filter: { id: { _in: "{{$trigger.keys}}" } },
-        fields: ["id", "status", "published_at", "slug", "category_id"],
+        fields: [
+          "id",
+          "status",
+          "published_at",
+          "slug",
+          "category_id",
+          "needs_human_check",
+          "media_status",
+        ],
       },
     });
     expect(existingOp.resolve).toBe(updateOp.id);
@@ -1247,7 +1274,7 @@ describe("configure-directus-ux.sh — apply na czystym mocku, idempotencja i ko
     );
     expect(activeServer.flows.size).toBe(3); // ext mail + 2 ux flows
     expect(activeServer.operations.size).toBe(9); // 1 ext mail + 5 auto + 3 bulk
-    expect(activeServer.presets.size).toBe(4); // 4 globalne bookmarki bez duplikatów
+    expect(activeServer.presets.size).toBe(5); // 5 globalnych bookmarków bez duplikatów
 
     // 10. --dry-run po apply raportuje skip i robi wyłącznie login + GET
     const reqIdxBeforeDry = activeServer.requests.length;
@@ -1694,9 +1721,16 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
       ).rejects.toThrow(/category_id/i);
     }
 
-    // Przepuszczenie E2E: draft i rejected (nawet bez sluga/kategorii) zwracają nietknięty payload bez błędu isolated-vm
+    // Przepuszczenie E2E: draft i rejected (nawet bez sluga/kategorii i z przyszłą datą) zwracają nietknięty payload bez błędu isolated-vm
+    const futureIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const pastIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     for (const status of ["draft", "rejected"]) {
-      const payload = { status, title: "Roboczy", source_url: `manual://${status}` };
+      const payload = {
+        status,
+        title: "Roboczy",
+        source_url: `manual://${status}`,
+        published_at: futureIso,
+      };
       const out = await executeAutoPublishedAtFlow(
         suiteServer!,
         autoFlowId,
@@ -1704,8 +1738,117 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         failIfItemReadCalled
       );
       expect(out).toEqual(payload);
-      expect(out.published_at).toBeUndefined();
     }
+
+    // SCHED-3: published z przyszłą datą → blokada
+    await expect(
+      executeAutoPublishedAtFlow(
+        suiteServer!,
+        autoFlowId,
+        {
+          event: "articles.items.create",
+          collection: "articles",
+          payload: {
+            status: "published",
+            slug: "przyszly-pub",
+            category_id: "cat-uuid-1",
+            published_at: futureIso,
+          },
+        },
+        failIfItemReadCalled
+      )
+    ).rejects.toThrow(/Zaplanowany/);
+
+    // SCHED-3: published z przeszłą datą → przechodzi i nie nadpisuje daty
+    const createdPastPub = await executeAutoPublishedAtFlow(
+      suiteServer!,
+      autoFlowId,
+      {
+        event: "articles.items.create",
+        collection: "articles",
+        payload: {
+          status: "published",
+          slug: "przeszly-pub",
+          category_id: "cat-uuid-1",
+          published_at: pastIso,
+        },
+      },
+      failIfItemReadCalled
+    );
+    expect(createdPastPub.published_at).toBe(pastIso);
+
+    // SCHED-3: scheduled bez daty, z przeszłą lub nieprawidłową datą → blokada
+    for (const badDate of [undefined, null, "", "   ", pastIso, "nie-data"]) {
+      await expect(
+        executeAutoPublishedAtFlow(
+          suiteServer!,
+          autoFlowId,
+          {
+            event: "articles.items.create",
+            collection: "articles",
+            payload: {
+              status: "scheduled",
+              slug: "zaplanowany",
+              category_id: "cat-uuid-1",
+              needs_human_check: false,
+              media_status: "ready",
+              published_at: badDate,
+            },
+          },
+          failIfItemReadCalled
+        )
+      ).rejects.toThrow(/published_at/i);
+    }
+
+    // SCHED-3: scheduled z przyszłą datą, ale niekompletny → blokada
+    for (const badPatch of [
+      { slug: "" },
+      { category_id: null },
+      { needs_human_check: true },
+      { media_status: "pending_media" },
+    ]) {
+      await expect(
+        executeAutoPublishedAtFlow(
+          suiteServer!,
+          autoFlowId,
+          {
+            event: "articles.items.create",
+            collection: "articles",
+            payload: {
+              status: "scheduled",
+              slug: "zaplanowany-ok",
+              category_id: "cat-uuid-1",
+              needs_human_check: false,
+              media_status: "ready",
+              published_at: futureIso,
+              ...badPatch,
+            },
+          },
+          failIfItemReadCalled
+        )
+      ).rejects.toThrow();
+    }
+
+    // SCHED-3: scheduled z przyszłą datą i kompletem → przechodzi bez nadpisywania daty
+    const createdScheduled = await executeAutoPublishedAtFlow(
+      suiteServer!,
+      autoFlowId,
+      {
+        event: "articles.items.create",
+        collection: "articles",
+        payload: {
+          status: "scheduled",
+          slug: "zaplanowany-ok",
+          category_id: "cat-uuid-1",
+          needs_human_check: false,
+          media_status: "ai",
+          published_at: futureIso,
+        },
+      },
+      failIfItemReadCalled
+    );
+    expect(createdScheduled.published_at).toBe(futureIso);
+    expect(createdScheduled.status).toBe("scheduled");
   });
 
   it("pełna ścieżka items.update (prepare_event -> check_is_update [resolve] -> existing_article -> set_published_at) oraz pełna macierz scenariuszy update", async () => {
@@ -1937,6 +2080,266 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
       rejection_reason: "Duplikat",
       category_id: null,
     });
+
+    // 14. SCHED-3: published z przyszłą datą w payloadzie → blokada
+    const futureIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const pastIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    await expect(
+      runUpdate({
+        $trigger: {
+          event: "articles.items.update",
+          keys: ["art-15"],
+          payload: { status: "published", published_at: futureIso },
+        },
+        existing_article: [
+          {
+            id: "art-15",
+            status: "draft",
+            published_at: null,
+            slug: "ok-slug",
+            category_id: "cat-1",
+            needs_human_check: false,
+            media_status: "ready",
+          },
+        ],
+      })
+    ).rejects.toThrow(/Zaplanowany/);
+
+    // 15. SCHED-3: promocja scheduled z przyszłą datą → blokada bez wyczyszczenia daty
+    await expect(
+      runUpdate({
+        $trigger: {
+          event: "articles.items.update",
+          keys: ["art-16"],
+          payload: { status: "published" },
+        },
+        existing_article: [
+          {
+            id: "art-16",
+            status: "scheduled",
+            published_at: futureIso,
+            slug: "ok-slug",
+            category_id: "cat-1",
+            needs_human_check: false,
+            media_status: "ready",
+          },
+        ],
+      })
+    ).rejects.toThrow(/Zaplanowany/);
+
+    // 16. SCHED-3: promocja scheduled z wyczyszczeniem daty → przechodzi i uzupełnia now
+    const promotedCleared = await runUpdate({
+      $trigger: {
+        event: "articles.items.update",
+        keys: ["art-16b"],
+        payload: { status: "published", published_at: null },
+      },
+      existing_article: [
+        {
+          id: "art-16b",
+          status: "scheduled",
+          published_at: futureIso,
+          slug: "ok-slug",
+          category_id: "cat-1",
+          needs_human_check: false,
+          media_status: "ready",
+        },
+      ],
+    });
+    expect(promotedCleared.status).toBe("published");
+    expect(typeof promotedCleared.published_at).toBe("string");
+    expect(Date.parse(String(promotedCleared.published_at))).toBeLessThanOrEqual(Date.now() + 1000);
+
+    // 17. SCHED-3: promocja scheduled z datą już wymagalną (przeszłą) → przechodzi bez nadpisania daty
+    const promotedDue = await runUpdate({
+      $trigger: {
+        event: "articles.items.update",
+        keys: ["art-17"],
+        payload: { status: "published" },
+      },
+      existing_article: [
+        {
+          id: "art-17",
+          status: "scheduled",
+          published_at: pastIso,
+          slug: "ok-slug",
+          category_id: "cat-1",
+          needs_human_check: false,
+          media_status: "ready",
+        },
+      ],
+    });
+    expect(promotedDue).toEqual({ status: "published" });
+
+    // 18. SCHED-3: zmiana published_at na przyszłą datę na już published → blokada
+    await expect(
+      runUpdate({
+        $trigger: {
+          event: "articles.items.update",
+          keys: ["art-18"],
+          payload: { published_at: futureIso },
+        },
+        existing_article: [
+          {
+            id: "art-18",
+            status: "published",
+            published_at: pastIso,
+            slug: "ok-slug",
+            category_id: "cat-1",
+            needs_human_check: false,
+            media_status: "ready",
+          },
+        ],
+      })
+    ).rejects.toThrow(/Zaplanowany/);
+
+    // 19. SCHED-3: draft → scheduled z przyszłą datą i kompletem → przechodzi bez nadpisywania daty
+    const scheduledOk = await runUpdate({
+      $trigger: {
+        event: "articles.items.update",
+        keys: ["art-19"],
+        payload: { status: "scheduled", published_at: futureIso },
+      },
+      existing_article: [
+        {
+          id: "art-19",
+          status: "draft",
+          published_at: null,
+          slug: "ok-slug",
+          category_id: "cat-1",
+          needs_human_check: false,
+          media_status: "ready",
+        },
+      ],
+    });
+    expect(scheduledOk).toEqual({ status: "scheduled", published_at: futureIso });
+
+    // 20. SCHED-3: draft → scheduled bez daty, z przeszłą datą lub niekompletny → blokada
+    for (const [payload, rowOverride] of [
+      [{ status: "scheduled" }, {}],
+      [{ status: "scheduled", published_at: pastIso }, {}],
+      [{ status: "scheduled", published_at: futureIso }, { slug: " " }],
+      [{ status: "scheduled", published_at: futureIso }, { category_id: null }],
+      [{ status: "scheduled", published_at: futureIso }, { needs_human_check: true }],
+      [{ status: "scheduled", published_at: futureIso }, { media_status: "pending_media" }],
+    ] as Array<[Record<string, unknown>, Record<string, unknown>]>) {
+      await expect(
+        runUpdate({
+          $trigger: { event: "articles.items.update", keys: ["art-20"], payload },
+          existing_article: [
+            {
+              id: "art-20",
+              status: "draft",
+              published_at: null,
+              slug: "ok-slug",
+              category_id: "cat-1",
+              needs_human_check: false,
+              media_status: "ready",
+              ...rowOverride,
+            },
+          ],
+        })
+      ).rejects.toThrow();
+    }
+
+    // 21. SCHED-3: edycja samego tytułu na już scheduled (nawet z datą tuż przed cronem/przeszłą) → przechodzi
+    const editTitleScheduled = await runUpdate({
+      $trigger: {
+        event: "articles.items.update",
+        keys: ["art-21"],
+        payload: { title: "Poprawiony tytuł tuż przed publikacją" },
+      },
+      existing_article: [
+        {
+          id: "art-21",
+          status: "scheduled",
+          published_at: pastIso,
+          slug: "ok-slug",
+          category_id: "cat-1",
+          needs_human_check: false,
+          media_status: "ready",
+        },
+      ],
+    });
+    expect(editTitleScheduled).toEqual({ title: "Poprawiony tytuł tuż przed publikacją" });
+
+    // 22. SCHED-3: zmiana published_at na przeszłą albo psucie kompletności na już scheduled → blokada
+    for (const badPayload of [
+      { published_at: pastIso },
+      { slug: "" },
+      { category_id: null },
+      { needs_human_check: true },
+      { media_status: "pending_media" },
+    ]) {
+      await expect(
+        runUpdate({
+          $trigger: { event: "articles.items.update", keys: ["art-22"], payload: badPayload },
+          existing_article: [
+            {
+              id: "art-22",
+              status: "scheduled",
+              published_at: futureIso,
+              slug: "ok-slug",
+              category_id: "cat-1",
+              needs_human_check: false,
+              media_status: "ready",
+            },
+          ],
+        })
+      ).rejects.toThrow();
+    }
+
+    // 23. SCHED-3: cofnięcie scheduled → draft z wyczyszczeniem daty → przechodzi
+    const unscheduled = await runUpdate({
+      $trigger: {
+        event: "articles.items.update",
+        keys: ["art-23"],
+        payload: { status: "draft", published_at: null },
+      },
+      existing_article: [
+        {
+          id: "art-23",
+          status: "scheduled",
+          published_at: futureIso,
+          slug: "ok-slug",
+          category_id: "cat-1",
+          needs_human_check: false,
+          media_status: "ready",
+        },
+      ],
+    });
+    expect(unscheduled).toEqual({ status: "draft", published_at: null });
+
+    // 24. SCHED-3: batch update na scheduled (1 zły rekord → blokada; oba dobre → sukces)
+    await expect(
+      runUpdate({
+        $trigger: {
+          event: "articles.items.update",
+          keys: ["art-24a", "art-24b"],
+          payload: { status: "scheduled", published_at: futureIso },
+        },
+        existing_article: [
+          {
+            id: "art-24a",
+            status: "draft",
+            published_at: null,
+            slug: "ok-1",
+            category_id: "cat-1",
+            needs_human_check: false,
+            media_status: "ready",
+          },
+          {
+            id: "art-24b",
+            status: "draft",
+            published_at: null,
+            slug: "ok-2",
+            category_id: "cat-1",
+            needs_human_check: true,
+            media_status: "ready",
+          },
+        ],
+      })
+    ).rejects.toThrow(/needs_human_check/i);
   });
 
   it("Opublikuj zaznaczone: filtry publikują wyłącznie poprawne szkice draft, blokują pending_media i nie psują historycznych (media_status=null)", async () => {
@@ -2053,6 +2456,15 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
         published_at: null,
       },
       {
+        id: "scheduled-article",
+        status: "scheduled",
+        needs_human_check: false,
+        media_status: "ready",
+        category_id: "cat-1",
+        slug: "scheduled-one",
+        published_at: "2027-01-15T10:00:00.000Z",
+      },
+      {
         id: "unselected-valid-draft",
         status: "draft",
         needs_human_check: false,
@@ -2126,18 +2538,23 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
       published_at: "2026-06-01T09:00:00.000Z",
     });
     expect(byId.get("rejected-article")).toMatchObject({ status: "rejected", published_at: null });
+    expect(byId.get("scheduled-article")).toMatchObject({
+      status: "scheduled",
+      published_at: "2027-01-15T10:00:00.000Z",
+    });
     expect(byId.get("unselected-valid-draft")).toMatchObject({
       status: "draft",
       published_at: null,
     });
   });
 
-  it("bookmarki MEDIA-1: filtry precyzyjnie rozdzielają „Czekające na zdjęcia” od „Media gotowe do publikacji”", () => {
+  it("bookmarki MEDIA-1 i SCHED-3: filtry precyzyjnie rozdzielają zakładki mediów i „Zaplanowane do publikacji”", () => {
     const presetsByBookmark = new Map(
       [...suiteServer!.presets.values()].map((p) => [p.bookmark, p])
     );
     const pendingFilter = presetsByBookmark.get("Czekające na zdjęcia")!.filter!;
     const readyFilter = presetsByBookmark.get("Media gotowe do publikacji")!.filter!;
+    const scheduledFilter = presetsByBookmark.get("Zaplanowane do publikacji")!.filter!;
 
     const sample = [
       { id: "d-pending", status: "draft", media_status: "pending_media" },
@@ -2147,6 +2564,8 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
       { id: "d-null", status: "draft", media_status: null },
       { id: "p-pending", status: "published", media_status: "pending_media" },
       { id: "p-ready", status: "published", media_status: "ready" },
+      { id: "s-ready", status: "scheduled", media_status: "ready" },
+      { id: "s-ai", status: "scheduled", media_status: "ai" },
     ];
 
     expect(sample.filter((r) => evaluateDirectusFilter(pendingFilter, r)).map((r) => r.id)).toEqual(
@@ -2156,5 +2575,8 @@ describe("configure-directus-ux.sh — testy jednostkowe kodu Run Script i filtr
       "d-ready",
       "d-ai",
     ]);
+    expect(
+      sample.filter((r) => evaluateDirectusFilter(scheduledFilter, r)).map((r) => r.id)
+    ).toEqual(["s-ready", "s-ai"]);
   });
 });

@@ -62,6 +62,7 @@ FIELDS_SPEC_JSON="$(cat <<'EOF'
         "options": {
           "choices": [
             { "text": "Opublikowany", "value": "published" },
+            { "text": "Zaplanowany", "value": "scheduled" },
             { "text": "Szkic", "value": "draft" },
             { "text": "Odrzucony", "value": "rejected" }
           ],
@@ -73,6 +74,7 @@ FIELDS_SPEC_JSON="$(cat <<'EOF'
           "showAsDot": true,
           "choices": [
             { "text": "Opublikowany", "value": "published", "foreground": "#166534", "background": "#dcfce7" },
+            { "text": "Zaplanowany", "value": "scheduled", "foreground": "#1e40af", "background": "#dbeafe" },
             { "text": "Szkic", "value": "draft", "foreground": "#854d0e", "background": "#fef9c3" },
             { "text": "Odrzucony", "value": "rejected", "foreground": "#991b1b", "background": "#fee2e2" }
           ]
@@ -205,6 +207,21 @@ for item in specs:
     iface = meta.get("interface")
     if not isinstance(iface, str) or not iface:
         raise SystemExit(f"FAIL: {col}.{fld} brak poprawnego meta.interface")
+    if col == "articles" and fld == "status":
+        expected_statuses = {"published", "scheduled", "draft", "rejected"}
+        opt_choices = (meta.get("options") or {}).get("choices")
+        disp_choices = (meta.get("display_options") or {}).get("choices")
+        if not isinstance(opt_choices, list) or not isinstance(disp_choices, list):
+            raise SystemExit("FAIL: articles.status: brak options.choices lub display_options.choices")
+        opt_vals = {c.get("value") for c in opt_choices if isinstance(c, dict)}
+        disp_vals = {c.get("value") for c in disp_choices if isinstance(c, dict)}
+        if opt_vals != expected_statuses or disp_vals != expected_statuses:
+            raise SystemExit(
+                f"FAIL: articles.status: niezgodne statusy (options={sorted(opt_vals)}, display={sorted(disp_vals)})"
+            )
+        sched_opt = next((c for c in opt_choices if isinstance(c, dict) and c.get("value") == "scheduled"), None)
+        if not sched_opt or sched_opt.get("text") != "Zaplanowany":
+            raise SystemExit("FAIL: articles.status: status scheduled musi mieć etykietę Zaplanowany")
     if col == "sources" and fld == "fetch_interval_minutes":
         choices = meta.get("options", {}).get("choices", [])
         if not choices or not all(type(c.get("value")) is int for c in choices):
@@ -320,6 +337,21 @@ if not isinstance(meta, dict):
 actual_iface = meta.get("interface")
 if actual_iface != expected_iface:
     raise SystemExit(f"FAIL: {col}.{fld}: interface={actual_iface!r}, oczekiwano {expected_iface!r}")
+if col == "articles" and fld == "status":
+    expected_statuses = {"published", "scheduled", "draft", "rejected"}
+    opt_choices = (meta.get("options") or {}).get("choices")
+    disp_choices = (meta.get("display_options") or {}).get("choices")
+    if not isinstance(opt_choices, list) or not isinstance(disp_choices, list):
+        raise SystemExit("FAIL: articles.status: brak options.choices lub display_options.choices")
+    opt_vals = {c.get("value") for c in opt_choices if isinstance(c, dict)}
+    disp_vals = {c.get("value") for c in disp_choices if isinstance(c, dict)}
+    if opt_vals != expected_statuses or disp_vals != expected_statuses:
+        raise SystemExit(
+            f"FAIL: articles.status: niezgodne statusy (options={sorted(opt_vals)}, display={sorted(disp_vals)})"
+        )
+    sched_opt = next((c for c in opt_choices if isinstance(c, dict) and c.get("value") == "scheduled"), None)
+    if not sched_opt or sched_opt.get("text") != "Zaplanowany":
+        raise SystemExit("FAIL: articles.status: status scheduled musi mieć etykietę Zaplanowany")
 if col == "sources" and fld == "fetch_interval_minutes":
     choices = (meta.get("options") or {}).get("choices")
     if not isinstance(choices, list) or not choices:

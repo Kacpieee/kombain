@@ -11,7 +11,6 @@
 
 ## TERAZ (aktywna kolejka — od góry, jeden na raz)
 
-- [ ] SCHED-3 `[CORE]` — Directus UI i Flows (`configure-directus-fields.sh`: status `scheduled` „Zaplanowany”; `configure-directus-ux.sh`: bookmark „Zaplanowane do publikacji”, rozszerzenie Flow „Kombain: auto published_at” o walidację `scheduled` i blokadę `published` z przyszłą datą). Branch: `feat/scheduled-publishing`.
 - [ ] SCHED-4 `[FAST]` — deterministyczny tiebreaker sortowania `sort: "-published_at,-id"` w `apps/web/src/lib/directus.ts` (domknięcie `DR-10`). Branch: `feat/scheduled-publishing`.
 - [ ] OPS (użytkownik, VPS) SCHED-OPS: preflight DB/constraintów/`Public API`/`check-env`, backup PG, migracja `migrate-scheduled-publishing.sql`, Directus fields/UX, `release-worker.sh`, opcjonalnie `CF_ZONE_ID`/`CF_CACHE_PURGE_TOKEN`, cron `publish-scheduled` co 5 min oraz aktualizacja `/srv/ops`.
 - [ ] OPS (użytkownik, VPS) MEDIA-OPS: sprawdzić rzeczywiste `IMAGE_PROVIDER`, `IMAGE_MODEL`, `FAL_IMAGE_MODEL` przez maskowane `check-env`, wdrożyć `MEDIA-10`/`MEDIA-11` (`release-worker.sh`) i wykonać test A/B na 2–3 problematycznych artykułach przed decyzją o ewentualnej rotacji modelu.
