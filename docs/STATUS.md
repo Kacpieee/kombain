@@ -4,7 +4,7 @@
 > Ten plik **nie jest kolejką** (kolejka wyłącznie w `docs/plans.md`). Utrzymuj poniżej ~100 linii — pełna historia jest w `git log`.
 
 - **Projekt:** kombain.pl (`automation` + `web`)
-- **Aktualizacja:** 2026-12-27
+- **Aktualizacja:** 2026-12-29
 - **Weryfikacja:** `python3 scripts/verify.py` (+ `bash scripts/db-test.sh` przy zmianach DB)
 - **Decyzje Architekt (2026-12-23):** preflight → kod → OPS; drafty obsługiwane ręcznie bez auto-retry; Directus tylko dla zaufanej redakcji, więc sanityzacja ręcznego HTML pozostaje hardeningiem, nie blokerem startu.
 
@@ -18,7 +18,7 @@
 
 ## Pending manual proof
 - **MEDIA-8 `kind: "media"` w `apps/web` (`Done (auto) / Pending manual proof`):** po wdrożeniu na Cloudflare Pages przy pierwszym opublikowanym artykule ze źródłami `kind: "media"` sprawdzić na desktop i mobile 320–1440 px kolejność źródeł (redakcyjne przed prasowymi), czytelność badge'a „Zdjęcie prasowe”, brak poziomego overflow i czystą konsolę.
-- **MEDIA-7 źródła zdjęć prasowych w `external_refs` (`Done (auto) / Pending manual proof`):** uruchomić `bash scripts/db-test.sh` na środowisku z Dockerem/PG 16 (nowy test `MEDIA-7` w `schema.pg.test.ts`), a po wdrożeniu na VPS zweryfikować na testowym szkicu dopisywanie/deduplikację (`attach-media`, `attach-inline-media`) i sprzątanie (`remove-inline-media`, `generate-ai-media`, `regenerate-ai-media`) w `articles.external_refs`.
+- **MEDIA-7 źródła zdjęć prasowych w `external_refs` (`Done (auto) / Pending manual proof`):** `release-worker.sh` z `MEDIA-7` potwierdzone live na VPS 2026-12-29 (`check-env` OK, `defaults/*.webp` 6/6 OK, `IMAGE_PROVIDER=fal`, `COMPLETION_WEBHOOK_URL` aktywny); pozostało uruchomić `bash scripts/db-test.sh` na środowisku z Dockerem/PG 16 (nowy test `MEDIA-7` w `schema.pg.test.ts`) oraz zweryfikować na testowym szkicu dopisywanie/deduplikację (`attach-media`, `attach-inline-media`) i sprzątanie (`remove-inline-media`, `generate-ai-media`, `regenerate-ai-media`) w `articles.external_refs`.
 - **MEDIA-6 CSS zdjęć prasowych inline i Cloudflare Cache Purge (`Done (auto) / Pending manual proof`):** deploy Cloudflare Pages (`d20e34a`) potwierdzony live 2026-12-25 (`[data-media-kind="press"] img` w `/_astro/_slug_.Bm7x_kiC.css`); pozostało sprawdzić wizualnie na 320–1440 px render pierwszego artykułu z prasowym zdjęciem inline + `figcaption` oraz opcjonalnie po dodaniu `CF_ZONE_ID`/`CF_CACHE_PURGE_TOKEN` potwierdzić `cachePurge.purged: true` przy mutacji `published`.
 - **MEDIA-5 komendy CLI workera mediów (`Done (auto) / Pending manual proof`):** migracja `deploy/sql/migrate-media-v2.sql`, `configure-directus-ux.sh`, `release-worker.sh`, smoke test `list-articles --limit 5 --json` (`count: 4`, `article_no: 9/7/6/5`) i aktualizacja `/srv/ops/projects/kombain.md` (`b84ab43`) potwierdzone live 2026-12-25; pozostało na testowym szkicu zweryfikować `inspect-media`, `attach-inline-media`, `remove-inline-media` i `regenerate-ai-media` (upload R2, brak `source_page_url` w HTML, spójność `inline_media_meta`).
 - **MEDIA-3 optymalizacja RAM i komendy CLI mediów (`Done (auto) / Pending manual proof`):** `release-worker.sh` wdrożone na VPS 2026-12-25 i `list-pending-media --limit 5 --json` potwierdzone live (`{"ok":true,"count":0,"items":[]}`), `/srv/ops/projects/kombain.md` zaktualizowane (`8de7e1f`); pozostało na pierwszym realnym szkicu `pending_media` zweryfikować `attach-media` bez `--publish` (`status=draft`, `needs_human_check=true`, `media_status=ready`, WebP na `media.kombain.pl` z `immutable`) oraz opcjonalnie `generate-ai-media`.
