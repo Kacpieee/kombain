@@ -2,7 +2,22 @@ import { createHash } from "node:crypto";
 import * as cheerio from "cheerio";
 import pLimit from "p-limit";
 import sharp from "sharp";
-import type { Category } from "../prompts.js";
+import {
+  VisualSceneBriefSchema,
+  VISUAL_SCENE_BRIEF_RESPONSE_SCHEMA,
+  buildVisualSceneComposerPrompt,
+} from "../prompts.js";
+import type { Category, VisualSceneBrief, VisualSceneInlineSlotInput } from "../prompts.js";
+import { parseSynthesisJson } from "./ingestion.js";
+import {
+  DEFAULT_DECISION_MODEL,
+  DEFAULT_GEMINI_LITE_MODEL,
+  createDecisionGenerator,
+  resolveDecisionModel,
+} from "./llm.js";
+import type { DecisionProvider } from "./llm.js";
+
+export type { VisualSceneBrief, VisualSceneInlineSlotInput } from "../prompts.js";
 
 export const IMAGE_WIDTH = 1200;
 export const IMAGE_HEIGHT = 675;
@@ -25,6 +40,20 @@ export const DEFAULT_IMAGE_PROVIDER: ImageProvider = "gemini";
 export const DEFAULT_GEMINI_IMAGE_MODEL = "gemini-3.1-flash-lite-image";
 export const DEFAULT_FAL_IMAGE_MODEL = "fal-ai/flux/schnell";
 export const DEFAULT_IMAGE_TIMEOUT_MS = 45_000;
+export const DEFAULT_IMAGE_BRIEF_TIMEOUT_MS = 15_000;
+
+const PROMPT_MAX_SCENE = 600;
+const NEGATIVE_MOD =
+  "(?:visible|readable|printed|written|embedded|corner|company|manufacturer|brand)";
+const NEGATIVE_NOUN =
+  "(?:logos?|watermarks?|brand\\s+names?|brands?|texts?|letters?|numbers?|signs?|labels?|decals?|emblems?)";
+const NEGATIVE_TERM = `(?:${NEGATIVE_MOD}\\s+){0,2}${NEGATIVE_NOUN}`;
+const NEGATIVE_ITEM = `(?:(?:no|without|zero)\\s+)?(?:any\\s+)?${NEGATIVE_TERM}`;
+const NEGATIVE_LIST_SEP = "(?:,\\s*(?:and|or|nor)\\s+|,\\s*|\\s+(?:and|or|nor)\\s+|\\s*/\\s*)";
+const NEGATIVE_SCENE_PHRASES_RE = new RegExp(
+  `\\b(?:(?:with|and)\\s+)?(?:no|without|zero)\\s+(?:any\\s+)?${NEGATIVE_TERM}(?:${NEGATIVE_LIST_SEP}${NEGATIVE_ITEM})*\\b`,
+  "gi"
+);
 
 const FAL_RUN_BASE = "https://fal.run";
 /** Modele fal.ai: `owner/model`, bez URL-i, zapytań i path traversal. */
@@ -65,7 +94,7 @@ const IMAGE_SPATIAL_RULES =
 
 /** Pozytywny opis czystych, bezmarkowych powierzchni — bez negatywnej litanii prowokującej tokeny logo/tekstu w FLUX. */
 const IMAGE_CONSTRAINTS =
-  "Unmarked generic industrial agricultural equipment finished in neutral matte grey, dark olive, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and equipment housings. Clean open sky and unobstructed, spotless natural frame edges and corners. Raw unedited documentary camera capture with authentic soil, crop foliage, and metal textures, calm open agricultural landscape seen from a realistic field distance.";
+  "Unmarked generic equipment and structures finished in neutral matte grey, dark olive, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and housings. Clean open sky or calm neutral background with unobstructed, spotless frame edges and corners. Raw unedited documentary camera capture with authentic natural surface textures, balanced realistic framing and natural distance.";
 
 const DEFAULT_CATEGORY_SLUGS: Record<Category, string> = {
   "AI i Automatyzacja": "ai-i-automatyzacja",
@@ -95,6 +124,26 @@ export const DEFAULT_CATEGORY_IMAGES: Record<Category, string> = {
   "Biznes AgTech i Prawo": `${MEDIA_BASE}/defaults/biznes-agtech-i-prawo.webp`,
 };
 
+/** Konfiguracja lekkiego kompozytora scen EN (Art Director) opartego na DECISION_PROVIDER. */
+export interface ImageBriefConfig {
+  provider?: DecisionProvider;
+  model?: string;
+  geminiLiteModel?: string;
+  geminiApiKey?: string;
+  deepSeekApiKey?: string;
+  deepSeekBaseUrl?: string;
+  timeoutMs?: number;
+}
+
+/** Wejście do kompozytora scen EN (`podmiot` celowo pomijany przed wysłaniem do LLM). */
+export interface ImageBriefInput {
+  title: string;
+  category: Category;
+  techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
+  inlineSlots?: VisualSceneInlineSlotInput[];
+  promptHint?: string | null;
+}
+
 /** Konfiguracja generowania okładki i zdjęć śródtekstowych z AppConfig (`IMAGE_*`, `FAL_*`, `ARTICLE_IMAGES_*`). */
 export interface ImageGenerationConfig {
   provider?: ImageProvider;
@@ -105,6 +154,7 @@ export interface ImageGenerationConfig {
   timeoutMs?: number;
   minImages?: number;
   maxImages?: number;
+  brief?: ImageBriefConfig;
 }
 
 export interface ProcessedImage {
@@ -171,6 +221,8 @@ export interface GenerateAiCoverOnlyInput {
   category: Category;
   techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
   promptHint?: string | null;
+  /** Gotowa skomponowana scena EN (lub `null` gdy batch compose już nie zwrócił sceny — bez ponownego LLM). */
+  composedScene?: string | null;
   image?: ImageGenerationConfig;
   r2?: R2Config;
   deps?: MediaDeps;
@@ -193,6 +245,8 @@ export interface GenerateSingleInlineAiImageInput {
   sectionExcerpt?: string;
   techSummary?: { podmiot?: string; technologia?: string; cel_wdrozenia?: string } | null;
   promptHint?: string | null;
+  /** Gotowa skomponowana scena EN (lub `null` gdy batch compose już nie zwrócił sceny — bez ponownego LLM). */
+  composedScene?: string | null;
   image?: ImageGenerationConfig;
   r2?: R2Config;
   deps?: MediaDeps;
@@ -240,6 +294,8 @@ export interface MediaDeps {
   generateImage?: (prompt: string) => Promise<Buffer>;
   /** Wstrzykiwane w testach (provider `gemini`); domyślnie `new GoogleGenAI().models.generateContent`. */
   generateGeminiContent?: GeminiImageContentGenerator;
+  /** Wstrzykiwane w testach; domyślnie lekki Art Director EN oparty na `DECISION_PROVIDER`. */
+  composeImageBrief?: (input: ImageBriefInput) => Promise<VisualSceneBrief | null>;
   /** Wstrzykiwane w testach; domyślnie S3 SDK → Cloudflare R2. */
   upload?: R2Uploader;
   /** Wstrzykiwane w testach (provider `fal`). */
@@ -683,6 +739,153 @@ function cleanPromptText(value: string | undefined, maxLength: number): string {
     .slice(0, maxLength);
 }
 
+function sanitizeComposedScene(value: string | undefined | null): string {
+  if (typeof value !== "string") return "";
+  const cleaned = value
+    .replace(/<[^>]*>/g, " ")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(NEGATIVE_SCENE_PHRASES_RE, " ")
+    .replace(/\s+/g, " ")
+    .replace(/(?:,\s*|\s+)\b(?:with|and|or|nor)\s*(?=[,.;:]|$)/gi, "")
+    .replace(/\s*[,;]\s*(?=[,.;:]|$)/g, "")
+    .replace(/\s+([,.;:])/g, "$1")
+    .replace(/([,.;:])\1+/g, "$1")
+    .replace(/^[,;:\s.]+/, "")
+    .replace(/^\s*(?:with|and|or|nor)\b\s*/i, "")
+    .trim()
+    .slice(0, PROMPT_MAX_SCENE)
+    .replace(/[,;:\s]+$/, "")
+    .trim();
+
+  if (!/[a-zA-Z0-9]/.test(cleaned)) return "";
+  return cleaned;
+}
+
+/** Łączy czystą scenę EN z Art Directora ze stałymi regułami stylu, fizyki i czystych powierzchni. */
+export function buildPromptFromScene(scene: string, extra?: string): string {
+  const cleanScene = sanitizeComposedScene(scene);
+  if (!cleanScene) return "";
+  const sceneSentence = /[.!?]$/.test(cleanScene) ? cleanScene : `${cleanScene}.`;
+  const cleanExtra = extra ? cleanPromptText(extra, PROMPT_MAX_HINT) : "";
+  const extraSentence = cleanExtra
+    ? /[.!?]$/.test(cleanExtra)
+      ? cleanExtra
+      : `${cleanExtra}.`
+    : "";
+
+  return [IMAGE_STYLE, extraSentence, sceneSentence, IMAGE_SPATIAL_RULES, IMAGE_CONSTRAINTS]
+    .filter((part) => part.length > 0)
+    .join(" ");
+}
+
+function hasBriefApiKey(brief?: ImageBriefConfig): boolean {
+  if (!brief) return false;
+  const provider: DecisionProvider = brief.provider === "gemini" ? "gemini" : "deepseek";
+  return provider === "gemini"
+    ? Boolean(brief.geminiApiKey?.trim())
+    : Boolean(brief.deepSeekApiKey?.trim());
+}
+
+function normalizeVisualSceneBrief(
+  raw: unknown,
+  requestedSlots?: VisualSceneInlineSlotInput[]
+): VisualSceneBrief | null {
+  const parsed = VisualSceneBriefSchema.safeParse(raw);
+  if (!parsed.success) return null;
+
+  const coverScene = sanitizeComposedScene(parsed.data.cover_scene);
+  if (!coverScene) return null;
+
+  const allowedSlots =
+    requestedSlots && requestedSlots.length > 0
+      ? new Set(requestedSlots.map((slot) => slot.slotIndex))
+      : null;
+  const seenSlots = new Set<number>();
+  const inlineScenes: Array<{ slot_index: number; scene: string }> = [];
+
+  for (const item of parsed.data.inline_scenes) {
+    if (allowedSlots && !allowedSlots.has(item.slot_index)) continue;
+    if (seenSlots.has(item.slot_index)) continue;
+    const clean = sanitizeComposedScene(item.scene);
+    if (!clean) continue;
+    seenSlots.add(item.slot_index);
+    inlineScenes.push({ slot_index: item.slot_index, scene: clean });
+  }
+
+  return { cover_scene: coverScene, inline_scenes: inlineScenes };
+}
+
+/**
+ * Lekki kompozytor scen EN (100% fail-open): zamienia kontekst artykułu (bez `techSummary.podmiot`)
+ * na czyste, bezmarkowe opisy scen fotograficznych per obraz. Bez `composeImageBrief` i bez `brief`
+ * z realnym kluczem API zwraca natychmiast `null` (zero cichego czytania `process.env`, zero sieci).
+ */
+export async function composeVisualScenePrompts(
+  input: ImageBriefInput,
+  options: {
+    brief?: ImageBriefConfig;
+    composeImageBrief?: (input: ImageBriefInput) => Promise<VisualSceneBrief | null>;
+  } = {}
+): Promise<VisualSceneBrief | null> {
+  const safeTechSummary = input.techSummary
+    ? {
+        technologia: input.techSummary.technologia,
+        cel_wdrozenia: input.techSummary.cel_wdrozenia,
+      }
+    : null;
+  const sanitizedInput: ImageBriefInput = {
+    title: input.title,
+    category: input.category,
+    techSummary: safeTechSummary,
+    ...(input.inlineSlots !== undefined ? { inlineSlots: input.inlineSlots } : {}),
+    ...(input.promptHint !== undefined ? { promptHint: input.promptHint } : {}),
+  };
+
+  if (options.composeImageBrief) {
+    try {
+      const result = await options.composeImageBrief(sanitizedInput);
+      return normalizeVisualSceneBrief(result, input.inlineSlots);
+    } catch {
+      return null;
+    }
+  }
+
+  const brief = options.brief;
+  if (!hasBriefApiKey(brief)) return null;
+
+  try {
+    const provider: DecisionProvider = brief!.provider === "gemini" ? "gemini" : "deepseek";
+    const model = resolveDecisionModel({
+      provider,
+      decisionModel: brief!.model?.trim() || DEFAULT_DECISION_MODEL,
+      geminiLiteModel: brief!.geminiLiteModel?.trim() || DEFAULT_GEMINI_LITE_MODEL,
+    });
+    const timeoutMs = brief!.timeoutMs ?? DEFAULT_IMAGE_BRIEF_TIMEOUT_MS;
+    const generate = createDecisionGenerator({
+      provider,
+      geminiApiKey: brief!.geminiApiKey,
+      deepSeekApiKey: brief!.deepSeekApiKey,
+      baseUrl: brief!.deepSeekBaseUrl,
+      timeoutMs,
+    });
+    const prompt = buildVisualSceneComposerPrompt({
+      title: sanitizedInput.title,
+      category: sanitizedInput.category,
+      techSummary: safeTechSummary,
+      inlineSlots: sanitizedInput.inlineSlots,
+      promptHint: sanitizedInput.promptHint,
+    });
+    const raw = await generate({
+      model,
+      prompt,
+      responseSchema: VISUAL_SCENE_BRIEF_RESPONSE_SCHEMA,
+    });
+    return normalizeVisualSceneBrief(parseSynthesisJson(raw), input.inlineSlots);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Obraz z natywnego modelu Gemini (`@google/genai`, te same klucze co LLM).
  * Brak obrazu w odpowiedzi (np. safety block) = czytelny błąd — wołający robi graceful fallback.
@@ -946,20 +1149,45 @@ export async function processArticleMedia(input: {
     maxImages: input.image?.maxImages,
   });
 
+  const composedBrief = input.shouldStop?.()
+    ? null
+    : await composeVisualScenePrompts(
+        {
+          title: input.title,
+          category: input.category,
+          techSummary: input.techSummary ?? null,
+          inlineSlots: slots.map((slot) => ({
+            slotIndex: slot.slotIndex,
+            sectionHeading: slot.sectionHeading,
+            sectionExcerpt: slot.sectionExcerpt,
+          })),
+        },
+        {
+          brief: input.image?.brief,
+          composeImageBrief: input.deps?.composeImageBrief,
+        }
+      );
+  const inlineSceneBySlot = new Map<number, string>(
+    (composedBrief?.inline_scenes ?? []).map((item) => [item.slot_index, item.scene])
+  );
+
   type MediaTask =
     | { kind: "cover"; key: string; prompt: string }
     | { kind: "inline"; slot: InlineImageSlot; key: string; prompt: string; alt: string };
 
   const usedAlts = new Set<string>();
+  const coverPrompt =
+    (composedBrief?.cover_scene ? buildPromptFromScene(composedBrief.cover_scene) : "") ||
+    buildEditorialImagePrompt({
+      title: input.title,
+      category: input.category,
+      techSummary: input.techSummary ?? null,
+    });
   const tasks: MediaTask[] = [
     {
       kind: "cover",
       key: buildArticleImageKey(input.slug, input.sourceUrl),
-      prompt: buildEditorialImagePrompt({
-        title: input.title,
-        category: input.category,
-        techSummary: input.techSummary ?? null,
-      }),
+      prompt: coverPrompt,
     },
     ...slots.map((slot): MediaTask => {
       let alt = buildInlineImageAlt({
@@ -972,18 +1200,22 @@ export async function processArticleMedia(input: {
         alt = `${alt.slice(0, Math.max(0, ALT_MAX_LENGTH - suffix.length)).trimEnd()}${suffix}`;
       }
       usedAlts.add(alt.toLowerCase());
-      return {
-        kind: "inline",
-        slot,
-        key: buildInlineArticleImageKey(input.slug, input.sourceUrl, slot.slotIndex),
-        prompt: buildInlineImagePrompt({
+      const inlineScene = inlineSceneBySlot.get(slot.slotIndex);
+      const inlinePrompt =
+        (inlineScene ? buildPromptFromScene(inlineScene) : "") ||
+        buildInlineImagePrompt({
           title: input.title,
           category: input.category,
           techSummary: input.techSummary ?? null,
           sectionHeading: slot.sectionHeading,
           sectionExcerpt: slot.sectionExcerpt,
           slotIndex: slot.slotIndex,
-        }),
+        });
+      return {
+        kind: "inline",
+        slot,
+        key: buildInlineArticleImageKey(input.slug, input.sourceUrl, slot.slotIndex),
+        prompt: inlinePrompt,
         alt,
       };
     }),
@@ -1166,6 +1398,8 @@ function collectMediaSecrets(image?: ImageGenerationConfig, r2?: R2Config): Arra
   return [
     image?.geminiApiKey,
     image?.falApiKey,
+    image?.brief?.deepSeekApiKey,
+    image?.brief?.geminiApiKey,
     r2?.accessKeyId,
     r2?.secretAccessKey,
     process.env.GEMINI_API_KEY,
@@ -1376,12 +1610,31 @@ export async function generateAiCoverOnly(input: GenerateAiCoverOnlyInput): Prom
   }
 
   const timeoutMs = input.image?.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS;
-  const prompt = buildEditorialImagePrompt({
-    title: input.title,
-    category: input.category,
-    techSummary: input.techSummary ?? null,
-    promptHint: input.promptHint ?? null,
-  });
+  const coverScene =
+    input.composedScene !== undefined
+      ? sanitizeComposedScene(input.composedScene)
+      : (
+          await composeVisualScenePrompts(
+            {
+              title: input.title,
+              category: input.category,
+              techSummary: input.techSummary ?? null,
+              promptHint: input.promptHint ?? null,
+            },
+            {
+              brief: input.image?.brief,
+              composeImageBrief: input.deps?.composeImageBrief,
+            }
+          )
+        )?.cover_scene ?? "";
+  const prompt =
+    (coverScene ? buildPromptFromScene(coverScene) : "") ||
+    buildEditorialImagePrompt({
+      title: input.title,
+      category: input.category,
+      techSummary: input.techSummary ?? null,
+      promptHint: input.promptHint ?? null,
+    });
 
   const raw = await generateRawImage({
     prompt,
@@ -1432,15 +1685,43 @@ export async function generateSingleInlineAiImage(
   }
 
   const timeoutMs = input.image?.timeoutMs ?? DEFAULT_IMAGE_TIMEOUT_MS;
-  const prompt = buildInlineImagePrompt({
-    title: input.title,
-    category: input.category,
-    techSummary: input.techSummary ?? null,
-    sectionHeading: input.sectionHeading,
-    sectionExcerpt: input.sectionExcerpt,
-    slotIndex: input.slotIndex,
-    promptHint: input.promptHint ?? null,
-  });
+  let inlineScene = "";
+  if (input.composedScene !== undefined) {
+    inlineScene = sanitizeComposedScene(input.composedScene);
+  } else {
+    const composedBrief = await composeVisualScenePrompts(
+      {
+        title: input.title,
+        category: input.category,
+        techSummary: input.techSummary ?? null,
+        inlineSlots: [
+          {
+            slotIndex: input.slotIndex,
+            sectionHeading: input.sectionHeading,
+            sectionExcerpt: input.sectionExcerpt,
+          },
+        ],
+        promptHint: input.promptHint ?? null,
+      },
+      {
+        brief: input.image?.brief,
+        composeImageBrief: input.deps?.composeImageBrief,
+      }
+    );
+    inlineScene =
+      composedBrief?.inline_scenes.find((item) => item.slot_index === input.slotIndex)?.scene ?? "";
+  }
+  const prompt =
+    (inlineScene ? buildPromptFromScene(inlineScene) : "") ||
+    buildInlineImagePrompt({
+      title: input.title,
+      category: input.category,
+      techSummary: input.techSummary ?? null,
+      sectionHeading: input.sectionHeading,
+      sectionExcerpt: input.sectionExcerpt,
+      slotIndex: input.slotIndex,
+      promptHint: input.promptHint ?? null,
+    });
 
   const raw = await generateRawImage({
     prompt,
@@ -1517,12 +1798,34 @@ export async function regenerateAllArticleAiMedia(
           maxImages: input.count ?? input.image?.maxImages ?? DEFAULT_ARTICLE_IMAGES_MAX,
         });
 
+  const composedBrief = await composeVisualScenePrompts(
+    {
+      title: input.title,
+      category: input.category,
+      techSummary: input.techSummary ?? null,
+      inlineSlots: slots.map((slot) => ({
+        slotIndex: slot.slotIndex,
+        sectionHeading: slot.sectionHeading,
+        sectionExcerpt: slot.sectionExcerpt,
+      })),
+      promptHint: input.promptHint ?? null,
+    },
+    {
+      brief: input.image?.brief,
+      composeImageBrief: input.deps?.composeImageBrief,
+    }
+  );
+  const inlineSceneBySlot = new Map<number, string>(
+    (composedBrief?.inline_scenes ?? []).map((item) => [item.slot_index, item.scene])
+  );
+
   const cover = await generateAiCoverOnly({
     slug: input.slug,
     title: input.title,
     category: input.category,
     techSummary: input.techSummary ?? null,
     promptHint: input.promptHint ?? null,
+    composedScene: composedBrief?.cover_scene ?? null,
     image: input.image,
     r2: input.r2,
     deps: sharedDeps,
@@ -1541,6 +1844,7 @@ export async function regenerateAllArticleAiMedia(
       sectionExcerpt: slot.sectionExcerpt,
       techSummary: input.techSummary ?? null,
       promptHint: input.promptHint ?? null,
+      composedScene: inlineSceneBySlot.get(slot.slotIndex) ?? null,
       image: input.image,
       r2: input.r2,
       deps: sharedDeps,

@@ -11,7 +11,6 @@
 
 ## TERAZ (aktywna kolejka — od góry, jeden na raz)
 
-- [ ] MEDIA-11 (`[CORE]`): lekki „Art Director” EN dla promptów obrazkowych na istniejącym `DECISION_PROVIDER` (`deepseek-flash` / rollback `gemini-3.1-flash-lite`) z walidacją Zod, timeoutem i deterministycznym fallbackiem na `MEDIA-10` (usuwa nazwy firm z polskich tytułów/akapitów i tłumaczy temat na 1 fizycznie spójną scenę po angielsku).
 - [ ] OPS (użytkownik, VPS) MEDIA-OPS: sprawdzić rzeczywiste `IMAGE_PROVIDER`, `IMAGE_MODEL`, `FAL_IMAGE_MODEL` przez maskowane `check-env`, wdrożyć `MEDIA-10`/`MEDIA-11` (`release-worker.sh`) i wykonać test A/B na 2–3 problematycznych artykułach przed decyzją o ewentualnej rotacji modelu.
 - [ ] OPS (użytkownik, VPS): po GREEN dla ścieżki ręcznej wdróż aktualnego workera przez `deploy/scripts/release-worker.sh`, wykonaj maskowane `check-env`, `run --dry-run --limit 1` i kontrolowany realny run z capem 1. Cron dopiero po proofie (wcześniejsze lokalne A/B: 11 runów, 5 published / 6 draft).
 
