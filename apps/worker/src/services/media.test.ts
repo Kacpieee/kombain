@@ -1649,7 +1649,7 @@ describe("MEDIA-4: buildContentHashedInlineKey, uploadOptimizedInlineToR2 i prom
     });
 
     const trailingCleanliness =
-      "Unmarked generic equipment and structures finished in neutral matte grey, dark olive, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and housings. Clean open sky or calm neutral background with unobstructed, spotless frame edges and corners. Raw unedited documentary camera capture with authentic natural surface textures, balanced realistic framing and natural distance.";
+      "Unmarked generic equipment and structures finished in neutral matte grey, matte charcoal, matte slate grey, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and housings. Clean open sky or calm neutral background with unobstructed, spotless frame edges and corners. Raw unedited documentary camera capture with authentic natural surface textures, balanced realistic framing and natural distance.";
 
     for (const prompt of [coverPrompt, inlinePrompt]) {
       expect(prompt).not.toContain("\n");
@@ -1886,6 +1886,57 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
     expect(prompt).toContain("parallel rows");
     expect(prompt).toContain("Avoid documents, folders, papers, UI screens, holograms");
     expect(prompt).toContain("Strictly positive wording");
+    // MEDIA-PROMPT-R2/R3: zakaz pojazdów drogowych i maszyn w biznesie, neutralna szara paleta (bez olive/brand colors),
+    // 1 maszyna z tylnego 3/4 w głąb kadru, geometria PV/maszyn, mocniejszy zakaz meta-otwarć
+    expect(prompt).toContain("matte graphite, matte charcoal, or matte slate grey");
+    expect(prompt).toMatch(/Never use green,\s*olive,\s*yellow,\s*red,\s*or blue paint/i);
+    expect(prompt).toMatch(/never depict cars,\s*vans.*pickups,\s*trucks/i);
+    expect(prompt).toMatch(/Biznes AgTech i Prawo.*do not add any agricultural machinery/i);
+    expect(prompt).toMatch(/at most ONE main working machine/i);
+    expect(prompt).toMatch(/never depict a self-moving trailer\/cart without a tractor/i);
+    expect(prompt).toMatch(/rear three-quarter angle moving away into the depth of the frame/i);
+    expect(prompt).toMatch(/never horizontally across the frame/i);
+    expect(prompt).toMatch(/identical tilt angle with clear open spacing between rows/i);
+    expect(prompt).toMatch(/strictly parallel to crop rows,\s*tramlines,\s*or a straight cut line/i);
+    expect(prompt).toMatch(/Elevated wide documentary frame of\.\.\..*A wide medium-distance documentary view of\.\.\..*A wide documentary photograph of\.\.\..*Photorealistic\.\.\./i);
+  });
+
+  it("IMAGE_SPATIAL_RULES nie zawiera klauzuli o airborne subject, a buildPromptFromScene zwraca zwięzły prompt bez negatywnych triggerów", () => {
+    for (const category of CATEGORIES) {
+      const cover = buildEditorialImagePrompt({ title: "Nowa technologia", category });
+      const inline = buildInlineImagePrompt({
+        title: "Nowa technologia",
+        category,
+        slotIndex: 1,
+        sectionHeading: "Szczegóły",
+      });
+      expect(cover.toLowerCase()).not.toContain("airborne subject");
+      expect(cover.toLowerCase()).not.toContain("dark olive");
+      expect(inline.toLowerCase()).not.toContain("airborne subject");
+      expect(inline.toLowerCase()).not.toContain("dark olive");
+    }
+
+    const scene =
+      "A matte graphite field sprayer seen from a rear three-quarter angle traveling away into the depth of the frame along straight tramlines through uniform rows of green maize, boom positioned perpendicular to the crop rows under clear morning sunlight from the left, wheels aligned cleanly inside the soil tracks, calm open sky above and dry dark earth stretching steadily toward a distant tree line.";
+    const prompt = buildPromptFromScene(scene);
+    const wordCount = prompt.split(/\s+/).filter(Boolean).length;
+
+    expect(prompt).toContain("16:9");
+    expect(prompt).toContain(scene);
+    expect(prompt).toContain("contact shadows");
+    expect(prompt).toContain("Unmarked generic neutral matte surfaces, panels, and housings");
+    expect(prompt).toContain("unobstructed frame edges and corners");
+    expect(wordCount).toBeGreaterThanOrEqual(90);
+    expect(wordCount).toBeLessThanOrEqual(145);
+
+    const lower = prompt.toLowerCase();
+    expect(lower).not.toContain("airborne subject");
+    expect(lower).not.toContain("no logo");
+    expect(lower).not.toContain("no text");
+    expect(lower).not.toContain("no watermark");
+    for (const trigger of FORBIDDEN_PROMPT_TRIGGERS) {
+      expect(lower).not.toContain(trigger);
+    }
   });
 
   it("composeVisualScenePrompts bez brief z kluczem i bez composeImageBrief zwraca null bez sieci", async () => {
@@ -2005,8 +2056,9 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
 
       const fullPrompt = buildPromptFromScene(brief!.inline_scenes[0]!.scene);
       expect(fullPrompt).toContain("16:9");
-      expect(fullPrompt).toContain("contact shadow");
-      expect(fullPrompt).toContain("Unmarked generic equipment and structures");
+      expect(fullPrompt).toContain("contact shadows");
+      expect(fullPrompt).toContain("Unmarked generic neutral matte surfaces, panels, and housings");
+      expect(fullPrompt.toLowerCase()).not.toContain("airborne subject");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -2140,7 +2192,7 @@ describe("MEDIA-11: Art Director EN (VisualSceneBrief, composeVisualScenePrompts
     // Cover używa czystej sceny EN (bez surowego polskiego tytułu z nazwą firmy Doral)
     expect(seenPrompts[0]).toContain("Wide sunlit rows of matte grey elevated solar panels");
     expect(seenPrompts[0]).not.toContain("Doral");
-    expect(seenPrompts[0]).toContain("Unmarked generic equipment and structures");
+    expect(seenPrompts[0]).toContain("Unmarked generic neutral matte surfaces, panels, and housings");
     // Slot 1 używa czystej sceny EN
     expect(seenPrompts[1]).toContain("Close-up of a galvanized steel post anchored straight into dry arable soil");
     expect(seenPrompts[1]).not.toContain("Doral");

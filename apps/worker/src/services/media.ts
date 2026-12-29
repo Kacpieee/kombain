@@ -90,11 +90,18 @@ const IMAGE_STYLE =
   "Photorealistic editorial AgTech photograph, single wide 16:9 panoramic frame captured from one natural camera viewpoint, authentic documentary agriculture photography in natural daylight with realistic depth of field.";
 
 const IMAGE_SPATIAL_RULES =
-  "Strict physical grounding and geometry: one coherent scene from a single natural camera viewpoint. Every ground-based object and structural support rests firmly on its surface with a realistic dark contact shadow directly underneath, while any airborne subject maintains a plausible height with a soft shadow below. Vertical structures and supports are anchored straight into the ground. Repeating rows, lines, and aligned structures run parallel toward the horizon with consistent spacing, uniform orientation, and identical angle. Single consistent sunlight direction casts coherent shadows across the entire frame.";
+  "Strict physical grounding and geometry: one coherent scene from a single natural camera viewpoint. Every ground-based object and structural support rests firmly on its surface with a realistic dark contact shadow directly underneath. Vertical structures and supports are anchored straight into the ground. Repeating rows, lines, and aligned structures run parallel toward the horizon with consistent spacing, uniform orientation, and identical angle. Single consistent sunlight direction casts coherent shadows across the entire frame.";
 
 /** Pozytywny opis czystych, bezmarkowych powierzchni — bez negatywnej litanii prowokującej tokeny logo/tekstu w FLUX. */
 const IMAGE_CONSTRAINTS =
-  "Unmarked generic equipment and structures finished in neutral matte grey, dark olive, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and housings. Clean open sky or calm neutral background with unobstructed, spotless frame edges and corners. Raw unedited documentary camera capture with authentic natural surface textures, balanced realistic framing and natural distance.";
+  "Unmarked generic equipment and structures finished in neutral matte grey, matte charcoal, matte slate grey, or sand-toned paint with completely smooth, blank, unadorned surfaces, frames, and housings. Clean open sky or calm neutral background with unobstructed, spotless frame edges and corners. Raw unedited documentary camera capture with authentic natural surface textures, balanced realistic framing and natural distance.";
+
+/** Odchudzone ramy dla ścieżki Art Directora EN, aby nie rozmywać konkretnego opisu sceny z LLM. */
+const IMAGE_BRIEF_STYLE =
+  "Photorealistic 16:9 documentary AgTech photograph in natural daylight, single camera viewpoint.";
+
+const IMAGE_BRIEF_TAIL =
+  "Firm ground contact shadows, straight anchored supports, parallel rows at identical angles, consistent sunlight. Unmarked generic neutral matte surfaces, panels, and housings that are smooth, blank, and unadorned; clean backdrop and spotless, unobstructed frame edges and corners, raw natural textures.";
 
 const DEFAULT_CATEGORY_SLUGS: Record<Category, string> = {
   "AI i Automatyzacja": "ai-i-automatyzacja",
@@ -773,7 +780,7 @@ export function buildPromptFromScene(scene: string, extra?: string): string {
       : `${cleanExtra}.`
     : "";
 
-  return [IMAGE_STYLE, extraSentence, sceneSentence, IMAGE_SPATIAL_RULES, IMAGE_CONSTRAINTS]
+  return [IMAGE_BRIEF_STYLE, extraSentence, sceneSentence, IMAGE_BRIEF_TAIL]
     .filter((part) => part.length > 0)
     .join(" ");
 }
