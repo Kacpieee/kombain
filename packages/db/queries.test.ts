@@ -8,6 +8,7 @@ import {
   countPublishedLast24h,
   fetchActiveSources,
   fetchArticleForMediaAttach,
+  fetchBlockedDueScheduledArticles,
   fetchHistoricalContext30d,
   fetchPendingMediaArticles,
   getCategoryId,
@@ -15,10 +16,14 @@ import {
   insertRejected,
   linkArticleTags,
   listArticlesForMedia,
+  listScheduledArticles,
   markSourceChecked,
+  promoteDueScheduledArticles,
   recordSourceError,
   resolveArticleForMedia,
+  scheduleArticle,
   syncTags,
+  unscheduleArticle,
   updateArticleMedia,
   updateArticleMediaContent,
   type InlineMediaMetaEntry,
@@ -68,12 +73,12 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     await expect(checkUrlDuplicate(db, "https://a.pl/x")).resolves.toBe(false);
   });
 
-  it("fetchHistoricalContext30d: published z okna 30 dni, ORDER BY + LIMIT $1", async () => {
+  it("fetchHistoricalContext30d: published/scheduled z okna 30 dni, ORDER BY + LIMIT $1", async () => {
     const { db, calls } = makeDb();
     await fetchHistoricalContext30d(db);
 
     const sql = calls[0]?.sql ?? "";
-    expect(sql).toContain("status = 'published'");
+    expect(sql).toContain("status IN ('published', 'scheduled')");
     expect(sql).toContain("INTERVAL '30 days'");
     expect(sql).toContain("tech_summary");
     expect(sql).toContain("ORDER BY created_at DESC");
@@ -325,12 +330,12 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(calls[0]?.values).toEqual(["https://a.pl/draft"]);
   });
 
-  it("checkUrlDuplicate: allowDraftRetry pomija draft, zostawia published/rejected", async () => {
+  it("checkUrlDuplicate: allowDraftRetry pomija draft, zostawia published/rejected/scheduled", async () => {
     const { db, calls } = makeDb([{ found: 1 }]);
     const duplicate = await checkUrlDuplicate(db, "https://a.pl/draft", { allowDraftRetry: true });
 
     expect(duplicate).toBe(true);
-    expect(calls[0]?.sql).toContain("status IN ('published', 'rejected')");
+    expect(calls[0]?.sql).toContain("status IN ('published', 'rejected', 'scheduled')");
     expect(calls[0]?.values).toEqual(["https://a.pl/draft"]);
   });
 
@@ -351,16 +356,16 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(calls[0]?.values).toEqual([["https://a.pl/1", "https://a.pl/2"]]);
   });
 
-  it("batchCheckKnownUrls: includeDrafts=false zawęża do published/rejected", async () => {
+  it("batchCheckKnownUrls: includeDrafts=false zawęża do published/rejected/scheduled", async () => {
     const { db, calls } = makeDb([{ source_url: "https://a.pl/pub" }]);
     const known = await batchCheckKnownUrls(db, ["https://a.pl/pub", "https://a.pl/draft"], { includeDrafts: false });
 
     expect(known).toEqual(new Set(["https://a.pl/pub"]));
-    expect(calls[0]?.sql).toContain("AND status IN ('published', 'rejected')");
+    expect(calls[0]?.sql).toContain("AND status IN ('published', 'rejected', 'scheduled')");
     expect(calls[0]?.values).toEqual([["https://a.pl/pub", "https://a.pl/draft"]]);
   });
 
-  it("countPublishedLast24h: COUNT(*)::int z okna 24h po published_at", async () => {
+  it("countPublishedLast24h: COUNT(*)::int z okna 24h po published_at <= NOW()", async () => {
     const { db, calls } = makeDb([{ count: 3 }]);
     await expect(countPublishedLast24h(db)).resolves.toBe(3);
 
@@ -368,6 +373,7 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(sql).toContain("COUNT(*)::int AS count");
     expect(sql).toContain("status = 'published'");
     expect(sql).toContain("published_at >= NOW() - INTERVAL '24 hours'");
+    expect(sql).toContain("published_at <= NOW()");
     expect(calls[0]?.values).toBeUndefined();
   });
 
@@ -540,7 +546,7 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(sql).toContain("media_status = $5");
     expect(sql).toContain("external_refs = CASE WHEN $6::boolean THEN $7::jsonb ELSE external_refs END");
     expect(sql).not.toContain("status = 'published'");
-    expect(sql).not.toContain("COALESCE(published_at");
+    expect(sql).not.toContain("published_at = CASE");
     expect(sql).not.toContain("needs_human_check = false");
     expect(calls[0]?.values).toEqual([
       "a1",
@@ -578,7 +584,7 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(res).toEqual(updatedRow);
     const sql = calls[0]?.sql ?? "";
     expect(sql).toContain("status = 'published'");
-    expect(sql).toContain("published_at = COALESCE(published_at, NOW())");
+    expect(sql).toContain("CASE WHEN published_at IS NOT NULL AND published_at <= NOW() THEN published_at ELSE NOW() END");
     expect(sql).toContain("needs_human_check = false");
     expect(calls[0]?.values).toEqual([
       "a1",
@@ -672,10 +678,14 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     expect(rows[0]?.article_no).toBe(42);
     expect(typeof rows[0]?.article_no).toBe("number");
     const sql = calls[0]?.sql ?? "";
-    expect(sql).toContain("a.status IN ('published', 'draft')");
+    expect(sql).toContain("a.status IN ('published', 'draft', 'scheduled')");
     expect(sql).toContain("ORDER BY COALESCE(a.published_at, a.created_at) DESC, a.article_no DESC, a.id DESC");
     expect(sql).toContain("LIMIT $3");
     expect(calls[0]?.values).toEqual(["published", "%100\\%\\_test%", 50]);
+
+    const schedMock = makeDb([]);
+    await listArticlesForMedia(schedMock.db, { status: "scheduled" });
+    expect(schedMock.calls[0]?.values).toEqual(["scheduled", null, 20]);
 
     const defMock = makeDb([]);
     await listArticlesForMedia(defMock.db);
@@ -798,7 +808,7 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     const sql = calls[0]?.sql ?? "";
     expect(sql).toContain("external_refs = CASE WHEN $14::boolean THEN $15::jsonb ELSE external_refs END");
     expect(sql).toContain("WHERE id = $1 AND status <> 'rejected'");
-    expect(sql).toContain("COALESCE(published_at, NOW())");
+    expect(sql).toContain("CASE WHEN published_at IS NOT NULL AND published_at <= NOW() THEN published_at ELSE NOW() END");
     expect(calls[0]?.values).toEqual([
       "a1",
       false,
@@ -853,6 +863,134 @@ describe("queries: parametryzacja i kontrakt SQL", () => {
     });
     expect(nullRefs.calls[0]?.values?.[13]).toBe(true);
     expect(nullRefs.calls[0]?.values?.[14]).toBeNull();
+  });
+
+  it("scheduleArticle: parametryzuje UPDATE, wymusza warunki kompletności i nie używa updated_at", async () => {
+    const publishAt = new Date("2027-01-10T08:00:00.000Z");
+    const row = {
+      id: "a1",
+      article_no: "12",
+      slug: "planowany",
+      title: "Planowany",
+      status: "scheduled",
+      category_slug: "agroenergetyka",
+      media_status: "ai",
+      needs_human_check: false,
+      published_at: publishAt,
+    };
+    const { db, calls } = makeDb([row]);
+    const res = await scheduleArticle(db, EVIL, publishAt);
+
+    expect(res?.article_no).toBe(12);
+    expect(res?.status).toBe("scheduled");
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("SET status = 'scheduled'");
+    expect(sql).toContain("published_at = $2::timestamptz");
+    expect(sql).toContain("status IN ('draft', 'scheduled')");
+    expect(sql).toContain("slug IS NOT NULL");
+    expect(sql).toContain("btrim(slug) <> ''");
+    expect(sql).toContain("category_id IS NOT NULL");
+    expect(sql).toContain("COALESCE(media_status, 'ready') <> 'pending_media'");
+    expect(sql).toContain("needs_human_check = false");
+    expect(sql).not.toContain("updated_at");
+    expect(sql).not.toContain("DROP TABLE");
+    expect(calls[0]?.values).toEqual([EVIL, "2027-01-10T08:00:00.000Z"]);
+  });
+
+  it("unscheduleArticle: cofa tylko scheduled do draft z published_at = NULL", async () => {
+    const { db, calls } = makeDb([]);
+    await expect(unscheduleArticle(db, EVIL)).resolves.toBeNull();
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("SET status = 'draft'");
+    expect(sql).toContain("published_at = NULL");
+    expect(sql).toContain("WHERE id = $1");
+    expect(sql).toContain("AND status = 'scheduled'");
+    expect(sql).not.toContain("updated_at");
+    expect(calls[0]?.values).toEqual([EVIL]);
+  });
+
+  it("listScheduledArticles: filtruje scheduled, sortuje published_at ASC, id ASC i klamruje limit 1..100", async () => {
+    const { db, calls } = makeDb([
+      {
+        id: "a1",
+        article_no: "9",
+        slug: "s1",
+        title: "S1",
+        category_slug: "agroenergetyka",
+        media_status: "ready",
+        needs_human_check: false,
+        published_at: new Date("2027-01-01T10:00:00.000Z"),
+      },
+    ]);
+    const rows = await listScheduledArticles(db, 999);
+    expect(rows[0]?.article_no).toBe(9);
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("WHERE a.status = 'scheduled'");
+    expect(sql).toContain("ORDER BY a.published_at ASC, a.id ASC");
+    expect(sql).toContain("LIMIT $1");
+    expect(calls[0]?.values).toEqual([100]);
+
+    const low = makeDb();
+    await listScheduledArticles(low.db, 0);
+    expect(low.calls[0]?.values).toEqual([1]);
+
+    const def = makeDb();
+    await listScheduledArticles(def.db);
+    expect(def.calls[0]?.values).toEqual([50]);
+  });
+
+  it("promoteDueScheduledArticles: atomowo promuje due + kompletne i zwraca pola pod purge/alert", async () => {
+    const { db, calls } = makeDb([
+      {
+        id: "a2",
+        article_no: "15",
+        slug: "gotowy",
+        title: "Gotowy",
+        category_slug: "agroenergetyka",
+        published_at: new Date("2026-12-29T10:00:00.000Z"),
+      },
+    ]);
+    const rows = await promoteDueScheduledArticles(db);
+    expect(rows[0]?.article_no).toBe(15);
+    expect(rows[0]?.category_slug).toBe("agroenergetyka");
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("SET status = 'published'");
+    expect(sql).toContain("status = 'scheduled'");
+    expect(sql).toContain("published_at IS NOT NULL");
+    expect(sql).toContain("published_at <= NOW()");
+    expect(sql).toContain("COALESCE(media_status, 'ready') <> 'pending_media'");
+    expect(sql).toContain("needs_human_check = false");
+    expect(sql).not.toContain("updated_at");
+    expect(calls[0]?.values).toBeUndefined();
+  });
+
+  it("fetchBlockedDueScheduledArticles: zwraca przeterminowane niekompletne z missing_reasons", async () => {
+    const { db, calls } = makeDb([
+      {
+        id: "a3",
+        article_no: "16",
+        slug: "   ",
+        title: "Blokowany",
+        category_id: null,
+        category_slug: null,
+        media_status: "pending_media",
+        needs_human_check: true,
+        published_at: new Date("2026-12-29T09:00:00.000Z"),
+      },
+    ]);
+    const rows = await fetchBlockedDueScheduledArticles(db);
+    expect(rows[0]?.article_no).toBe(16);
+    expect(rows[0]?.missing_reasons).toEqual([
+      "slug",
+      "category_id",
+      "pending_media",
+      "needs_human_check",
+    ]);
+    const sql = calls[0]?.sql ?? "";
+    expect(sql).toContain("a.status = 'scheduled'");
+    expect(sql).toContain("a.published_at IS NOT NULL");
+    expect(sql).toContain("a.published_at <= NOW()");
+    expect(calls[0]?.values).toBeUndefined();
   });
 
   it("źródło queries.ts nie zawiera interpolacji SQL", () => {

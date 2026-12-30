@@ -110,7 +110,7 @@ describe("fetchPublishedArticles", () => {
     expect(articles[0]?.slug).toBe("drony-w-rolnictwie");
     const [url] = fetchMock.mock.calls[0] as unknown as [URL];
     expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
-    expect(url.searchParams.get("sort")).toBe("-published_at");
+    expect(url.searchParams.get("sort")).toBe("-published_at,-id");
     expect(url.searchParams.get("limit")).toBe("6");
     expect(url.searchParams.get("filter[category_id][_eq]")).toBeNull();
   });
@@ -122,6 +122,7 @@ describe("fetchPublishedArticles", () => {
 
     const [url] = fetchMock.mock.calls[0] as unknown as [URL];
     expect(url.searchParams.get("filter[category_id][_eq]")).toBe("c1");
+    expect(url.searchParams.get("sort")).toBe("-published_at,-id");
   });
 
   it("błąd Directusa → DirectusError ze statusem", async () => {
@@ -690,7 +691,7 @@ describe("pola zapytań i paginacja Directusa", () => {
     expect(url.searchParams.get("offset")).toBe("12");
     expect(url.searchParams.get("meta")).toBe("filter_count");
     expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
-    expect(url.searchParams.get("sort")).toBe("-published_at");
+    expect(url.searchParams.get("sort")).toBe("-published_at,-id");
     expect(url.searchParams.get("filter[category_id][_eq]")).toBeNull();
     expect(page).toMatchObject({ page: 2, pageSize: 12, totalCount: 25, totalPages: 3 });
     expect(page.items).toHaveLength(1);
@@ -703,6 +704,7 @@ describe("pola zapytań i paginacja Directusa", () => {
 
     const [url] = fetchMock.mock.calls[0] as unknown as [URL];
     expect(url.searchParams.get("filter[category_id][_eq]")).toBe("c1");
+    expect(url.searchParams.get("sort")).toBe("-published_at,-id");
   });
 
   it("fetchPublishedArticlesPage: filter_count jako numeryczny string z PG", async () => {
@@ -763,6 +765,7 @@ describe("pola zapytań i paginacja Directusa", () => {
     expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
     expect(url.searchParams.get("filter[category_id][_eq]")).toBe("c1");
     expect(url.searchParams.get("filter[id][_neq]")).toBe("a1");
+    expect(url.searchParams.get("sort")).toBe("-published_at,-id");
     expect(url.searchParams.get("limit")).toBe("3");
   });
 
@@ -785,9 +788,12 @@ describe("pola zapytań i paginacja Directusa", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(items.map((item) => item.id)).toEqual(["a2", "a3", "a4"]);
+    const [primaryUrl] = fetchMock.mock.calls[0] as unknown as [URL];
+    expect(primaryUrl.searchParams.get("sort")).toBe("-published_at,-id");
     const [fallbackUrl] = fetchMock.mock.calls[1] as unknown as [URL];
     expect(fallbackUrl.searchParams.get("filter[category_id][_eq]")).toBeNull();
     expect(fallbackUrl.searchParams.get("filter[id][_neq]")).toBe("a1");
+    expect(fallbackUrl.searchParams.get("sort")).toBe("-published_at,-id");
     expect(fallbackUrl.searchParams.get("limit")).toBe("4");
   });
 
@@ -800,6 +806,7 @@ describe("pola zapytań i paginacja Directusa", () => {
     expect(items.map((item) => item.id)).toEqual(["a2"]);
     const [url] = fetchMock.mock.calls[0] as unknown as [URL];
     expect(url.searchParams.get("filter[category_id][_eq]")).toBeNull();
+    expect(url.searchParams.get("sort")).toBe("-published_at,-id");
     expect(url.searchParams.get("limit")).toBe("2");
   });
 });
@@ -821,6 +828,7 @@ describe("fetchAllPublishedArticlesForSitemap", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url] = fetchMock.mock.calls[0] as unknown as [URL];
     expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
+    expect(url.searchParams.get("sort")).toBe("-published_at,-id");
     expect(url.searchParams.get("fields")).toBe("slug,category_id,published_at,created_at");
     expect(url.searchParams.get("fields")).not.toContain("text_content");
     expect(url.searchParams.get("limit")).toBe(String(SITEMAP_FETCH_PAGE_SIZE));
@@ -899,11 +907,23 @@ describe("fetchHomeArticlesPage (HERO-1: hero wykluczony z listy „Najnowsze wp
   const ids = (from: number, to: number) =>
     Array.from({ length: Math.max(0, to - from + 1) }, (_, index) => `a${from + index}`);
 
-  /** Atrapa Directusa: sortuje malejąco po `published_at`, tnie wg offset/limit, `filter_count` = wszystkie. */
+  /** Atrapa Directusa: respektuje parametr `sort` (w tym tiebreaker `-id`), tnie wg offset/limit, `filter_count` = wszystkie. */
   function mockDirectus(all: ReturnType<typeof makeArticles>) {
-    const sorted = [...all].sort((a, b) => String(b.published_at).localeCompare(String(a.published_at)));
     const fn = vi.fn(async (input: unknown) => {
       const url = new URL(String(input));
+      const sortFields = (url.searchParams.get("sort") ?? "")
+        .split(",")
+        .map((field) => field.trim())
+        .filter(Boolean);
+      const sorted = [...all].sort((a, b) => {
+        for (const rawField of sortFields) {
+          const desc = rawField.startsWith("-");
+          const field = (desc ? rawField.slice(1) : rawField) as keyof typeof a;
+          const cmp = String(a[field] ?? "").localeCompare(String(b[field] ?? ""));
+          if (cmp !== 0) return desc ? -cmp : cmp;
+        }
+        return 0;
+      });
       const offset = Number(url.searchParams.get("offset") ?? "0");
       const limit = Number(url.searchParams.get("limit") ?? "100");
       return jsonResponse({
@@ -924,7 +944,7 @@ describe("fetchHomeArticlesPage (HERO-1: hero wykluczony z listy „Najnowsze wp
     expect(url.searchParams.get("limit")).toBe(String(PAGE + 1));
     expect(url.searchParams.get("offset")).toBe("0");
     expect(url.searchParams.get("meta")).toBe("filter_count");
-    expect(url.searchParams.get("sort")).toBe("-published_at");
+    expect(url.searchParams.get("sort")).toBe("-published_at,-id");
     expect(url.searchParams.get("filter[status][_eq]")).toBe("published");
     expect(url.searchParams.get("fields")).not.toContain("external_refs");
     expect(page.hero?.id).toBe("a1");
@@ -1060,6 +1080,39 @@ describe("fetchHomeArticlesPage (HERO-1: hero wykluczony z listy „Najnowsze wp
       name: "DirectusError",
       status: 403,
     });
+  });
+
+  it("identyczny published_at na granicy stron: deterministyczne sortowanie po -id bez duplikatów i pominięć", async () => {
+    const sameHour = "2026-10-20T12:00:00Z";
+    const fixture = [
+      { ...ARTICLE, id: "a-02", slug: "wpis-02", published_at: sameHour },
+      { ...ARTICLE, id: "a-04", slug: "wpis-04", published_at: sameHour },
+      { ...ARTICLE, id: "a-01", slug: "wpis-01", published_at: sameHour },
+      { ...ARTICLE, id: "a-05", slug: "wpis-05", published_at: "2026-10-20T14:00:00Z" },
+      { ...ARTICLE, id: "a-03", slug: "wpis-03", published_at: sameHour },
+    ];
+    const fetchMock = mockDirectus(fixture);
+
+    const listPage1 = await fetchPublishedArticlesPage(CONFIG, { page: 1, pageSize: 2 });
+    const listPage2 = await fetchPublishedArticlesPage(CONFIG, { page: 2, pageSize: 2 });
+    const listPage3 = await fetchPublishedArticlesPage(CONFIG, { page: 3, pageSize: 2 });
+    const listIds = [...listPage1.items, ...listPage2.items, ...listPage3.items].map((a) => a.id);
+    expect(listIds).toEqual(["a-05", "a-04", "a-03", "a-02", "a-01"]);
+    expect(new Set(listIds).size).toBe(fixture.length);
+
+    const homePage1 = await fetchHomeArticlesPage(CONFIG, { page: 1, pageSize: 2 });
+    const homePage2 = await fetchHomeArticlesPage(CONFIG, { page: 2, pageSize: 2 });
+    expect(homePage1.hero?.id).toBe("a-05");
+    expect(homePage1.items.map((a) => a.id)).toEqual(["a-04", "a-03"]);
+    expect(homePage2.items.map((a) => a.id)).toEqual(["a-02", "a-01"]);
+    const homeIds = [homePage1.hero?.id, ...homePage1.items.map((a) => a.id), ...homePage2.items.map((a) => a.id)];
+    expect(homeIds).toEqual(["a-05", "a-04", "a-03", "a-02", "a-01"]);
+    expect(new Set(homeIds).size).toBe(fixture.length);
+
+    for (const call of fetchMock.mock.calls) {
+      const url = new URL(String(call[0]));
+      expect(url.searchParams.get("sort")).toBe("-published_at,-id");
+    }
   });
 
   it("homeEmptyListMessage: przy samym hero czytelny pusty stan inny niż przy zerze artykułów", () => {

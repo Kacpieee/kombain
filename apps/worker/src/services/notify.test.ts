@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   completionWebhookConfigFromConfig,
   formatRunSummary,
+  formatScheduledPublishMessage,
   notify,
   notifyDepsFromConfig,
   pingHealthcheck,
@@ -736,5 +737,62 @@ describe("completion webhook i redakcja sekretów", () => {
         slug: "john-deere-9rx",
       },
     ]);
+  });
+
+  it("DR-15: redaguje CF_CACHE_PURGE_TOKEN w config helperach i domyślnym envSecrets()", () => {
+    const cfToken = "cf-purge-secret-token-xyz";
+    const notifyDeps = notifyDepsFromConfig({ CF_CACHE_PURGE_TOKEN: cfToken });
+    const whCfg = completionWebhookConfigFromConfig({ CF_CACHE_PURGE_TOKEN: cfToken });
+    expect(notifyDeps.secrets).toContain(cfToken);
+    expect(whCfg.secrets).toContain(cfToken);
+    expect(redactText(`err ${cfToken}`, notifyDeps.secrets)).toBe("err [redacted]");
+
+    const prev = process.env.CF_CACHE_PURGE_TOKEN;
+    process.env.CF_CACHE_PURGE_TOKEN = "cf-env/purge+tok";
+    try {
+      const out = redactText(`raw=cf-env/purge+tok enc=${encodeURIComponent("cf-env/purge+tok")}`);
+      expect(out).toBe("raw=[redacted] enc=[redacted]");
+    } finally {
+      restore("CF_CACHE_PURGE_TOKEN", prev);
+    }
+  });
+});
+
+describe("formatScheduledPublishMessage", () => {
+  it("formatuje wypromowane i zablokowane artykuły", () => {
+    const text = formatScheduledPublishMessage({
+      promoted: [{ article_no: 14, title: "Nowy opryskiwacz", slug: "nowy-opryskiwacz" }],
+      blocked: [
+        {
+          article_no: 15,
+          title: "Ciągnik bez sluga",
+          slug: null,
+          missing_reasons: ["slug", "pending_media"],
+        },
+      ],
+    });
+    expect(text).toContain("Opublikowano zaplanowane artykuły (1):");
+    expect(text).toContain("- #14 Nowy opryskiwacz (nowy-opryskiwacz)");
+    expect(text).toContain("Zablokowane zaplanowane publikacje (1):");
+    expect(text).toContain("- #15 Ciągnik bez sluga [powody: slug, pending_media]");
+  });
+
+  it("zwraca tylko właściwą sekcję dla samych promoted lub samych blocked oraz pusty string dla 0/0", () => {
+    const onlyPromoted = formatScheduledPublishMessage({
+      promoted: [{ title: "Test A", slug: "test-a" }],
+      blocked: [],
+    });
+    expect(onlyPromoted).toContain("Opublikowano");
+    expect(onlyPromoted).not.toContain("Zablokowane");
+
+    const onlyBlocked = formatScheduledPublishMessage({
+      promoted: [],
+      blocked: [{ title: "Test B", slug: "test-b", missing_reasons: ["needs_human_check"] }],
+    });
+    expect(onlyBlocked).not.toContain("Opublikowano");
+    expect(onlyBlocked).toContain("Zablokowane");
+    expect(onlyBlocked).toContain("needs_human_check");
+
+    expect(formatScheduledPublishMessage({ promoted: [], blocked: [] })).toBe("");
   });
 });
